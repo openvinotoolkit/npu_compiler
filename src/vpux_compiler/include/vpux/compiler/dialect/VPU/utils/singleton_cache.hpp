@@ -7,6 +7,7 @@
 
 #include "vpux/compiler/dialect/VPU/interfaces/cost_model_factory.hpp"
 #include "vpux/compiler/dialect/VPU/interfaces/cost_model_shave_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/op_tiling_cache.hpp"
 #include "vpux/compiler/dialect/VPU/utils/precomputed_strategy_table_cache.hpp"
 
 #include <mlir/IR/DialectInterface.h>
@@ -19,6 +20,7 @@ class SingletonCache final : public mlir::DialectInterface::Base<SingletonCache>
     std::unique_ptr<ICostModelFactory> _costModelFactory;
     std::unique_ptr<CostModelShaveUtil> _shaveCostModelUtils;
     PrecomputedStrategyTable _ptcTable;
+    OpTilingCache _opTilingCache;
 
 public:
     // required by MLIR's internal type-id infrastructure:
@@ -47,6 +49,10 @@ public:
 
     PrecomputedStrategyTable& getPrecomputedStrategyTable() {
         return _ptcTable;
+    }
+
+    OpTilingCache& getOpTilingCache() {
+        return _opTilingCache;
     }
 };
 

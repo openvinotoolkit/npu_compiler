@@ -15,6 +15,7 @@
 #include "vpux/utils/core/error.hpp"
 #include "vpux/utils/logger/logger.hpp"
 
+#include <llvm/ADT/SetVector.h>
 #include <mlir/Dialect/MemRef/IR/MemRef.h>
 
 #include <optional>
@@ -401,44 +402,69 @@ mlir::Operation* vpux::ELF::lookupNearestSymbolFrom(mlir::Operation* from, mlir:
     return mlir::SymbolTable::lookupNearestSymbolFrom(start, symbol);
 }
 
-mlir::SmallVector<mlir::SymbolTable::SymbolUse> vpux::ELF::getSymbolUses(mlir::Operation* symbol, ELF::MainOp from) {
-    mlir::SmallVector<mlir::SymbolTable::SymbolUse> uses;
+namespace {
+[[maybe_unused]] bool isFlat(mlir::Operation* table) {
+    auto nestedOps = table->getRegion(0).getOps();
+    return llvm::all_of(nestedOps, [](auto& op) {
+        return op.getRegions().empty();
+    });
+}
 
-    const auto appendSymbolUses = [&uses](auto symbol, auto scope) {
-        if (auto maybeNestedUses = mlir::SymbolTable::getSymbolUses(symbol, scope)) {
-            auto& nestedUses = maybeNestedUses.value();
-            uses.append(std::begin(nestedUses), std::end(nestedUses));
+mlir::SymbolRefAttr makeFullyQualifiedSymbol(mlir::Operation* op) {
+    const auto opSymbol = mlir::FlatSymbolRefAttr::get(mlir::SymbolTable::getSymbolName(op));
+    const auto parentOp = op->getParentOp();
+    assert(parentOp != nullptr && "A symbol must be a valid part of the IR");
+    if (bool isOpTopLevel = mlir::isa<ELF::MainOp>(parentOp); isOpTopLevel) {
+        // a fully-qualified symbol for a top-level op (the op directly inside
+        // ELF::Main) is its own symbol
+        return opSymbol;
+    }
+
+    // nested ops have to use the parent symbol as the root reference - there's
+    // never a case where a symbol is used with a "relative" symbol (at least at
+    // this point) as mlir::SymbolTable::getSymbolUses() asserts in that case.
+    const auto parentSymName = mlir::SymbolTable::getSymbolName(parentOp);
+    return mlir::SymbolRefAttr::get(parentSymName, {opSymbol});
+}
+}  // namespace
+
+vpux::ELF::SymbolUserMap::SymbolUserMap(ELF::MainOp from) {
+    const auto appendSymbolUses = [&](mlir::Operation* op) {
+        const auto maybeUses = mlir::SymbolTable::getSymbolUses(op);
+        if (!maybeUses.has_value()) {
+            return;
         }
-    };
-
-    [[maybe_unused]] const auto isFlat = [](mlir::SymbolTable table) {
-        auto nestedOps = table.getOp()->getRegion(0).getOps();
-        return llvm::all_of(nestedOps, [](auto& op) {
-            return op.getRegions().empty();
-        });
+        for (const mlir::SymbolTable::SymbolUse& use : *maybeUses) {
+            const auto symbol = use.getSymbolRef();
+            _symbolUserMap[symbol].push_back(use.getUser());
+        }
     };
 
     // see https://discourse.llvm.org/t/nested-symbol-symboltable-usages/89879/3
     // ELF::MainOp itself is not expected to have any symbol references
     for (auto& operation : from.getOps()) {
-        if (symbol == &operation) {
-            // don't look for uses of the symbol inside itself
-            // mlir::SymbolTable::getSymbolUses asserts on that
-            continue;
-        }
-
-        appendSymbolUses(symbol, &operation);
+        appendSymbolUses(&operation);
 
         if (operation.hasTrait<mlir::OpTrait::SymbolTable>()) {
             // SymbolTable::getSymbolUses will not traverse into a region of SymbolTable
             // if it does not define the scope that symbol is defined in
             // pass the region of the SymbolTable directly to enforce the traversal into it
+            assert(operation.getNumRegions() == 1 && "ELF operation can have only one region");
             assert(isFlat(&operation) && "ELF MainOp is not expected to have SymbolTable with nested regions");
-            appendSymbolUses(symbol, &operation.getRegion(0));
+            for (auto& nestedOp : operation.getRegion(0).getOps()) {
+                appendSymbolUses(&nestedOp);
+            }
         }
     }
+}
 
-    return uses;
+ArrayRef<mlir::Operation*> vpux::ELF::SymbolUserMap::getDirectUsers(mlir::Operation* symbol) const {
+    const auto symbolRef = makeFullyQualifiedSymbol(symbol);
+    auto it = _symbolUserMap.find(symbolRef);
+    if (it == _symbolUserMap.end()) {
+        return {};
+    }
+    return it->second;
 }
 
 void ELF::getCanonicalDmaForm(MemShape& dmaBufferShape, MemStrides& dmaBufferStrides, ShapeRef argumentShape,

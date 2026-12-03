@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "vpux/compiler/core/schedule_builder_utils.hpp"
 #include "vpux/compiler/dialect/VPU/IR/dialect.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/data_movement.hpp"
 #include "vpux/compiler/dialect/VPU/transforms/passes.hpp"
+#include "vpux/compiler/dialect/VPU/utils/generate_tiling.hpp"
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/precomputed_strategy_table_cache.hpp"
 #include "vpux/compiler/dialect/VPU/utils/tiling_algorithm/tiling_context.hpp"
@@ -118,12 +120,39 @@ void ApplyTilingPass::safeRunOnFunc() {
         VPU::setDynamicDimAlignment(funcOp);
     }
 
+    funcOp->walk([](mlir::Operation* op) {
+        if (op->hasAttr(VF_LOOP_INDEX_ATTR_NAME)) {
+            op->removeAttr(TILING_LOOP_INDEX_ATTR_NAME);
+        }
+    });
+
     funcOp->walk([&](VPU::TilingInfoOpInterface iface) {
-        if (iface->hasAttr(tilingStrategy)) {
+        // Keep VF loop metadata regardless of tile count; standalone identity is cleared above.
+        if (iface->hasAttr(VF_LOOP_INDEX_ATTR_NAME)) {
+            return;
+        }
+        const auto strategyAttr = iface->getAttrOfType<mlir::ArrayAttr>(tilingStrategy);
+        if (strategyAttr == nullptr) {
+            return;
+        }
+
+        // Multiply the tile counts across all axes to get the total number of new tiles.
+        // At or above MIN_TILING_LOOP_OPS, assign a new tiling loop ID and clear old tile coordinates.
+        // Below the threshold, keep the existing loop ID, or allocate one if missing;
+        // the tiling rewrite combines existing coordinates with the new tile coordinates.
+        // A loop ID does not guarantee loop scheduling; the scheduler checks eligibility later.
+        const auto separateTilingGroup = Shape(parseIntArrayAttr<int64_t>(strategyAttr)).totalSize() >=
+                                         checked_cast<int64_t>(MIN_TILING_LOOP_OPS);
+        if (separateTilingGroup) {
+            iface->removeAttr(LOOP_TILE_COORD);
+        }
+        if (separateTilingGroup || !iface->hasAttr(TILING_LOOP_INDEX_ATTR_NAME)) {
             const auto loopIndex = loopIndexAllocator.getNextTilingLoopIndex();
             iface->setAttr(TILING_LOOP_INDEX_ATTR_NAME, TilingLoopIndexAttr::get(iface->getContext(), loopIndex));
         }
     });
+
+    VPU::normalizeRetainedTileCoordinates(funcOp, _enableSCFTiling);
 
     mlir::ConversionTarget target(ctx);
     target.addLegalOp<VPU::SliceOp, VPU::ConcatOp>();

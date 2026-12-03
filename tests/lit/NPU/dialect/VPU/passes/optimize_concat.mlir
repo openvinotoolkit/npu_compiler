@@ -8,6 +8,86 @@
 
 #NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
 
+// CHECK-LABEL: @EliminateConcatInvalidatesTilingGroups
+func.func @EliminateConcatInvalidatesTilingGroups(%input0: tensor<1x16x1x4xf16, {order = #NHWC}>,
+                                                %input1: tensor<1x16x1x4xf16, {order = #NHWC}>)
+        -> (tensor<1x16x1x4xf16, {order = #NHWC}>, tensor<1x16x1x4xf16, {order = #NHWC}>,
+            tensor<1x16x1x4xf16, {order = #NHWC}>, tensor<1x16x1x4xf16, {order = #NHWC}>) {
+    %producer0 = VPU.NCE.Eltwise(%input0, %input1) {
+        op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEStub<>, resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        tiling_loop_index = 11 : i64, loop_tile_coord = {axes = array<i64: 2>, indices = array<i64: 0>}
+    } -> tensor<1x16x1x4xf16, {order = #NHWC}>
+    %producer1 = VPU.NCE.Eltwise(%input1, %input0) {
+        op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEStub<>, resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        tiling_loop_index = 11 : i64, loop_tile_coord = {axes = array<i64: 2>, indices = array<i64: 1>}
+    } -> tensor<1x16x1x4xf16, {order = #NHWC}>
+    %concat = VPU.Concat(%producer0, %producer1) {static_offsets = [[0, 0, 0, 0], [0, 0, 1, 0]]}
+        : tensor<1x16x1x4xf16, {order = #NHWC}>, tensor<1x16x1x4xf16, {order = #NHWC}>
+            -> tensor<1x16x2x4xf16, {order = #NHWC}>
+    %slice0 = VPU.Slice %concat [0, 0, 0, 0] [1, 16, 1, 4]
+        : tensor<1x16x2x4xf16, {order = #NHWC}> to tensor<1x16x1x4xf16, {order = #NHWC}>
+    %slice1 = VPU.Slice %concat [0, 0, 1, 0] [1, 16, 1, 4]
+        : tensor<1x16x2x4xf16, {order = #NHWC}> to tensor<1x16x1x4xf16, {order = #NHWC}>
+    %consumer0 = VPU.NCE.Eltwise(%slice0, %input0) {
+        op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEStub<>, resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        tiling_loop_index = 12 : i64, loop_tile_coord = {axes = array<i64: 2>, indices = array<i64: 0>}
+    } -> tensor<1x16x1x4xf16, {order = #NHWC}>
+    %consumer1 = VPU.NCE.Eltwise(%slice1, %input1) {
+        op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEStub<>, resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        tiling_loop_index = 12 : i64, loop_tile_coord = {axes = array<i64: 2>, indices = array<i64: 1>}
+    } -> tensor<1x16x1x4xf16, {order = #NHWC}>
+    %same_group = VPU.NCE.Eltwise(%input0, %input1) {
+        op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEStub<>, resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        tiling_loop_index = 11 : i64, loop_tile_coord = {axes = array<i64: 2>, indices = array<i64: 2>}
+    } -> tensor<1x16x1x4xf16, {order = #NHWC}>
+    %unrelated = VPU.NCE.Eltwise(%input0, %input1) {
+        op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEStub<>, resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        tiling_loop_index = 13 : i64, loop_tile_coord = {axes = array<i64: 2>, indices = array<i64: 0>}
+    } -> tensor<1x16x1x4xf16, {order = #NHWC}>
+    return %consumer0, %consumer1, %same_group, %unrelated
+        : tensor<1x16x1x4xf16, {order = #NHWC}>, tensor<1x16x1x4xf16, {order = #NHWC}>,
+          tensor<1x16x1x4xf16, {order = #NHWC}>, tensor<1x16x1x4xf16, {order = #NHWC}>
+
+    // CHECK-COUNT-5: VPU.NCE.Eltwise({{.*}}) {op_type = {{.*}}resultSegmentSizes = array<i32: 1, 0, 0, 0>} ->
+    // CHECK-NOT: VPU.Concat
+    // CHECK-NOT: VPU.Slice
+    // CHECK: VPU.NCE.Eltwise
+    // CHECK-SAME: loop_tile_coord = {axes = array<i64: 2>, indices = array<i64: 0>}
+    // CHECK-SAME: tiling_loop_index = 13 : i64
+    // CHECK: return
+}
+
+// -----
+
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
+// CHECK-LABEL: @RetainTilingGroupsWhenConcatCannotBeEliminated
+func.func @RetainTilingGroupsWhenConcatCannotBeEliminated(%input0: tensor<1x16x2x4xf16, {order = #NHWC}>,
+                                                        %input1: tensor<1x16x2x4xf16, {order = #NHWC}>)
+        -> tensor<1x16x3x4xf16, {order = #NHWC}> {
+    %producer = VPU.NCE.Eltwise(%input0, %input1) {
+        op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEStub<>, resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        tiling_loop_index = 21 : i64, loop_tile_coord = {axes = array<i64: 2>, indices = array<i64: 0>}
+    } -> tensor<1x16x2x4xf16, {order = #NHWC}>
+    %concat = VPU.Concat(%producer, %input1) {static_offsets = [[0, 0, 0, 0], [0, 0, 2, 0]]}
+        : tensor<1x16x2x4xf16, {order = #NHWC}>, tensor<1x16x2x4xf16, {order = #NHWC}>
+            -> tensor<1x16x4x4xf16, {order = #NHWC}>
+    %slice = VPU.Slice %concat [0, 0, 0, 0] [1, 16, 3, 4]
+        : tensor<1x16x4x4xf16, {order = #NHWC}> to tensor<1x16x3x4xf16, {order = #NHWC}>
+    return %slice : tensor<1x16x3x4xf16, {order = #NHWC}>
+
+    // CHECK: VPU.NCE.Eltwise
+    // CHECK-SAME: loop_tile_coord = {axes = array<i64: 2>, indices = array<i64: 0>}
+    // CHECK-SAME: tiling_loop_index = 21 : i64
+    // CHECK: VPU.Concat
+    // CHECK: VPU.Slice
+    // CHECK: return
+}
+
+// -----
+
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
 // CHECK-LABEL: OptimizeConcatNonHighestDimWithoutCheck
 func.func @OptimizeConcatNonHighestDimWithoutCheck(%arg0: tensor<1x32x125x250xf16, {order = #NHWC}>,
                          %arg1: tensor<1x32x125x250xf16, {order = #NHWC}>)

@@ -29,7 +29,13 @@ function(prepare_cost_model_binary SOURCE_FILE HEADER_FILE VARIABLE_NAME)
     string(REGEX REPLACE "([0-9a-f][0-9a-f])" "static_cast<char>(0x\\1), " hex_array "${hex_string}")
     math(EXPR hex_array_size "${hex_string_length} / 2")
 
-    if (hex_array_size LESS "1000")
+    # Only an omitted value selects the default: if(NOT ...) would also replace an explicit 0.
+    if("${MINIMUM_SIZE}" STREQUAL "")
+        set(MINIMUM_SIZE 1000)
+    elseif(NOT "${MINIMUM_SIZE}" MATCHES "^[0-9]+$")
+        message(FATAL_ERROR "MINIMUM_SIZE must be a non-negative integer, got '${MINIMUM_SIZE}'")
+    endif()
+    if (hex_array_size LESS "${MINIMUM_SIZE}")
         message(FATAL_ERROR "File '${SOURCE_FILE}' too small, check that git-lfs pull step has been done.")
     endif()
 

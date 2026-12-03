@@ -4,6 +4,7 @@
 //
 
 #include "vpux/compiler/core/feasible_memory_scheduler_spilling.hpp"
+#include "vpux/compiler/core/attributes/stride_reqs.hpp"
 #include "vpux/compiler/core/cost_model_utils.hpp"
 #include "vpux/compiler/dialect/VPUIP/IR/dialect.hpp"
 #include "vpux/compiler/dialect/VPUIP/IR/ops.hpp"
@@ -1290,7 +1291,11 @@ mlir::async::ExecuteOp FeasibleMemorySchedulerSpilling::insertSpillWriteDmaOp(ml
         }
 
         auto secondLvlMemAttr = IndexedSymbolAttr::get(spillType.getContext(), stringifyEnum(_secondLvlMemKind));
-        return spillType.changeMemSpace(secondLvlMemAttr);
+        spillType = spillType.changeMemSpace(secondLvlMemAttr);
+        if (StrideReqs::compact(spillType.getShape().size()).checkStrides(spillType)) {
+            spillType = spillType.changeStrides({});
+        }
+        return spillType;
     };
     auto spillBufferType = getSpillBufferType(bufferToSpill.getType());
 

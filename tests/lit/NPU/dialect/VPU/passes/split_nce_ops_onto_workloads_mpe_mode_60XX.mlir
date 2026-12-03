@@ -139,3 +139,72 @@ func.func @GroupedMatMulPreservesCuboidFallbackForSCL(
     // CHECK-SAME:  mpe_engine = #VPU.MPEEngine60XX<mode = <SCL>
     // CHECK:       VPU.DPU.Workload outOffsets [0, 0, 0, 0, 0] outSizes [2, 1, 256, 16, 1] pad [0, 0, 0, 0] <CUBOID_16x16>
 }
+
+// -----
+
+#GNHWC = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d3, d4, d2)>
+
+// CHECK-LABEL: @GroupedMatMulSelectsFourBySixteenForSinglePosition
+func.func @GroupedMatMulSelectsFourBySixteenForSinglePosition(
+        %input: tensor<280x1x64x1x1xf16, {order = #GNHWC}>,
+        %weights: tensor<280x5120x64x1x1xf16, {order = #GNHWC}>)
+        -> tensor<280x1x5120x1x1xf16, {order = #GNHWC}> {
+    %0 = VPU.NCE.MatMul(%input, %weights) rawFilterShape [280, 5120, 64, 1, 1] {
+        resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        mpe_engine = #VPU.MPEEngine60XX<mode = <SCL>>,
+        ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64, prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64>,
+        pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
+        strides = [1, 1]
+    } : tensor<280x1x64x1x1xf16, {order = #GNHWC}>, tensor<280x5120x64x1x1xf16, {order = #GNHWC}> -> tensor<280x1x5120x1x1xf16, {order = #GNHWC}>
+    return %0 : tensor<280x1x5120x1x1xf16, {order = #GNHWC}>
+
+    // CHECK:       VPU.NCE.MatMul
+    // CHECK-SAME:  mpe_engine = #VPU.MPEEngine60XX<mode = <SCL>
+    // CHECK: VPU.DPU.Workload outOffsets [0, 0, 0, 0, 0] outSizes [280, 1, 5120, 1, 1] pad [0, 0, 0, 0] <CUBOID_4x16>
+}
+
+// -----
+
+#GNHWC = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d3, d4, d2)>
+
+// CHECK-LABEL: @GroupedMatMulPreservesSixteenBySixteenForMultipleColumns
+func.func @GroupedMatMulPreservesSixteenBySixteenForMultipleColumns(
+        %input: tensor<2x1x64x1x2xf16, {order = #GNHWC}>,
+        %weights: tensor<2x480x64x1x1xf16, {order = #GNHWC}>)
+        -> tensor<2x1x480x1x2xf16, {order = #GNHWC}> {
+    %0 = VPU.NCE.MatMul(%input, %weights) rawFilterShape [2, 480, 64, 1, 1] {
+        resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        mpe_engine = #VPU.MPEEngine60XX<mode = <SCL>>,
+        ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64, prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64>,
+        pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
+        strides = [1, 1]
+    } : tensor<2x1x64x1x2xf16, {order = #GNHWC}>, tensor<2x480x64x1x1xf16, {order = #GNHWC}> -> tensor<2x1x480x1x2xf16, {order = #GNHWC}>
+    return %0 : tensor<2x1x480x1x2xf16, {order = #GNHWC}>
+
+    // CHECK:       VPU.NCE.MatMul
+    // CHECK-SAME:  mpe_engine = #VPU.MPEEngine60XX<mode = <SCL>
+    // CHECK: VPU.DPU.Workload outOffsets [0, 0, 0, 0, 0] outSizes [2, 1, 480, 1, 2] pad [0, 0, 0, 0] <CUBOID_16x16>
+}
+
+// -----
+
+#GNHWC = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d3, d4, d2)>
+
+// CHECK-LABEL: @EncoderGroupedMatMulPreservesSixteenBySixteen
+func.func @EncoderGroupedMatMulPreservesSixteenBySixteen(
+        %input: tensor<2x1x64x5x5xf16, {order = #GNHWC}>,
+        %weights: tensor<2x480x64x1x1xf16, {order = #GNHWC}>)
+        -> tensor<2x1x480x5x5xf16, {order = #GNHWC}> {
+    %0 = VPU.NCE.MatMul(%input, %weights) rawFilterShape [2, 480, 64, 1, 1] {
+        resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        mpe_engine = #VPU.MPEEngine60XX<mode = <SCL>>,
+        ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64, prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64>,
+        pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
+        strides = [1, 1]
+    } : tensor<2x1x64x5x5xf16, {order = #GNHWC}>, tensor<2x480x64x1x1xf16, {order = #GNHWC}> -> tensor<2x1x480x5x5xf16, {order = #GNHWC}>
+    return %0 : tensor<2x1x480x5x5xf16, {order = #GNHWC}>
+
+    // CHECK:       VPU.NCE.MatMul
+    // CHECK-SAME:  mpe_engine = #VPU.MPEEngine60XX<mode = <SCL>
+    // CHECK: VPU.DPU.Workload outOffsets [0, 0, 0, 0, 0] outSizes [2, 1, 480, 5, 5] pad [0, 0, 0, 0] <CUBOID_16x16>
+}

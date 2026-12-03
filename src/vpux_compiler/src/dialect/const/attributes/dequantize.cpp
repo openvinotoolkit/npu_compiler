@@ -12,6 +12,7 @@
 
 #include "vpux/utils/core/format.hpp"
 
+#include <llvm/Support/MathExtras.h>
 #include <mlir/Dialect/Quant/IR/QuantTypes.h>
 
 using namespace vpux;
@@ -44,6 +45,16 @@ Const::Content vpux::Const::DequantizeAttr::transform(vpux::Const::Content& inpu
     const auto qElemType = mlir::dyn_cast<mlir::quant::QuantizedType>(input.getType().getElementType());
     VPUX_THROW_WHEN(qElemType == nullptr, "Got non quantized type '{0}' in 'DequantizeAttr'");
 
+    const auto quantileStorageType = mlir::dyn_cast<mlir::quant::QuantileType>(qElemType.getStorageType());
+    // Keep only LUT index bits, discarding sign extension from signed quantile values.
+    uint64_t quantileIndexMask = 0;
+    if (quantileStorageType != nullptr) {
+        const auto lutSize = quantileStorageType.getQuantiles().size();
+        VPUX_THROW_UNLESS(llvm::isPowerOf2_64(lutSize),
+                          "Unsupported quantile LUT size '{0}': expected a nonzero power of two", lutSize);
+        quantileIndexMask = lutSize - 1;
+    }
+
     auto output =
             Const::Content::allocTempBuffer(inferOutputType(input.getType()), mlir::Float32Type::get(getContext()),
                                             inferOutputSplat(input.isSplat(), input.getType()));
@@ -58,7 +69,8 @@ Const::Content vpux::Const::DequantizeAttr::transform(vpux::Const::Content& inpu
                 const auto quantilesLUT = quantileStorage.getQuantiles();
                 for (size_t i = 0; i < realVals.size(); ++i) {
                     const auto qVal = checked_cast<int64_t>(qVals[i]);
-                    realVals[i] = dequantizeDouble(quantilesLUT[qVal], scale, zeroPoint);
+                    const auto lutIndex = static_cast<uint64_t>(qVal) & quantileIndexMask;
+                    realVals[i] = dequantizeDouble(quantilesLUT[lutIndex], scale, zeroPoint);
                 }
             } else {
                 for (size_t i = 0; i < realVals.size(); ++i) {
@@ -115,7 +127,8 @@ Const::Content vpux::Const::DequantizeAttr::transform(vpux::Const::Content& inpu
                         const auto scale = scales[quantAxisInd];
                         const auto zp = zeroPoints[quantAxisInd];
                         const auto idx = outerInd * quantAxisTotalSize + quantAxisInd * innerSize + innerInd;
-                        realVals[idx] = dequantizeDouble(quantilesLUT[qVals[idx]], scale, zp);
+                        const auto lutIndex = static_cast<uint64_t>(qVals[idx]) & quantileIndexMask;
+                        realVals[idx] = dequantizeDouble(quantilesLUT[lutIndex], scale, zp);
                     });
 
         } else {

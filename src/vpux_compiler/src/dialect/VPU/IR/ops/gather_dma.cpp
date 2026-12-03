@@ -165,7 +165,7 @@ vpux::VPU::DistributionInfo vpux::VPU::GatherDMAOp::getExplicitDistributionInfoA
                     "Overlapped distribution mode is not supported for GatherDMAOp");
 
     return getNonOverlappedDistributedNative(shape, distributionMode, numTiles, numClusters, alignment,
-                                             uniformDistributedSegments);
+                                             uniformDistributedSegments, getContext());
 }
 
 vpux::NDTypeInterface vpux::VPU::GatherDMAOp::getDistributedTypeForOpOperand(mlir::OpOperand& operand,

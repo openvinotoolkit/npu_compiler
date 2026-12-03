@@ -33,7 +33,6 @@ struct PlannedSkip {
     uint32_t port;
     VPUIP::SkipDMAAttr skipAttr;
     VPUIP::DmaChannelType channelType;
-    VPURT::TaskOp shvTaskOp;
 };
 
 struct SkipDMAData {
@@ -104,6 +103,20 @@ void InsertShaveSubmitSkipDMAsPass::planLegalization(const SmallVector<VPURT::Ta
 
     for (const auto& [logicalIdx, taskIndices] : shvGroups) {
         log.trace("Planning skips for logical task {0} with {1} task(s)", logicalIdx, taskIndices.size());
+        VPUX_THROW_WHEN(taskIndices.empty(), "Expected at least one SHV task for logical task {0}", logicalIdx);
+
+        // A logical task can be split over several SHV lists.  Use one common insertion anchor so that unrelated
+        // DMA tasks which happen to be located between those SHV tasks cannot split the SkipDMA loop on a DMA FIFO.
+        auto insertionPointTask = taskIndices.front();
+        for (size_t taskIdx = 1; taskIdx < taskIndices.size(); ++taskIdx) {
+            auto taskOp = taskIndices[taskIdx];
+            VPUX_THROW_UNLESS(taskOp->getBlock() == insertionPointTask->getBlock(),
+                              "SHV tasks for logical task {0} must belong to the same block", logicalIdx);
+            if (insertionPointTask->isBeforeInBlock(taskOp)) {
+                insertionPointTask = taskOp;
+            }
+        }
+
         std::map<VPURT::TaskQueueType, SmallVector<PlannedSkip>> plannedSkipsByQueue;
 
         for (auto swTaskOp : taskIndices) {
@@ -131,7 +144,7 @@ void InsertShaveSubmitSkipDMAsPass::planLegalization(const SmallVector<VPURT::Ta
                     plannedSkipsByQueue[queueType].push_back(
                             PlannedSkip{VPURT::getTileIndexForDpuOrShv(swTaskOp, taskQueueType),
                                         VPURT::getListIndexForDpuOrShv(swTaskOp), port,
-                                        buildSkipDMAAttr(swTaskOp, logicalIdx, descId), channel, swTaskOp});
+                                        buildSkipDMAAttr(swTaskOp, logicalIdx, descId), channel});
                 }
             }
         }
@@ -149,7 +162,7 @@ void InsertShaveSubmitSkipDMAsPass::planLegalization(const SmallVector<VPURT::Ta
             for (const auto& planned : plannedSkips) {
                 SkipDMAData skip;
                 preparedInsertions.newDmaIndex++;
-                skip.insertionPointTask = planned.shvTaskOp;
+                skip.insertionPointTask = insertionPointTask;
                 skip.port = planned.port;
                 skip.channelType = planned.channelType;
                 skip.skipDmaAttr = planned.skipAttr;
@@ -182,10 +195,17 @@ void InsertShaveSubmitSkipDMAsPass::realizePlannedInsertions(mlir::OpBuilder& bu
     mlir::Value outBuffer = VPUIP::createDummyBuffer(builder, preparedInsertions.bufferInsertionPoint);
     log.trace("Created output dummy buffer");
     DenseMap<std::pair<uint32_t, VPUIP::DmaChannelType>, mlir::Value> taskQueueBufferMap;
+    DenseMap<mlir::Operation*, mlir::Operation*> lastInsertionByAnchor;
     size_t skipIdx = 0;
     for (const auto& value : preparedInsertions.dmasToInsert) {
         auto insertionPointOp = value.insertionPointTask;
-        builder.setInsertionPointAfter(insertionPointOp);
+        // Insert after the previous SkipDMA of the same anchor to keep the planned order
+        auto* insertAfterOp = insertionPointOp.getOperation();
+        auto lastInsertionIt = lastInsertionByAnchor.find(insertAfterOp);
+        if (lastInsertionIt != lastInsertionByAnchor.end() && lastInsertionIt->second != nullptr) {
+            insertAfterOp = lastInsertionIt->second;
+        }
+        builder.setInsertionPointAfter(insertAfterOp);
 
         std::pair<uint32_t, VPUIP::DmaChannelType> key{value.port, value.channelType};
         auto it = taskQueueBufferMap.find(key);
@@ -203,6 +223,7 @@ void InsertShaveSubmitSkipDMAsPass::realizePlannedInsertions(mlir::OpBuilder& bu
 
         auto skipDMA = VPURT::createSkipDMA(builder, inBuffer, outBuffer, value.port, value.skipDmaAttr,
                                             "shv_submit_skip_dma");
+        lastInsertionByAnchor[insertionPointOp.getOperation()] = skipDMA.getOperation();
         // barrierInfo.addNewTaskOp(skipDMA);
         if (auto pageOpt = insertionPointOp.getWlmPage()) {
             skipDMA.setWlmPage(pageOpt.value());

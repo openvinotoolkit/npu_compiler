@@ -44,13 +44,13 @@ public:
     }
 
 private:
-    void safeRunOnFunc() final;
+    void safeRunOnModule() final;
 };
 
-void UnrollShaveCacheOps::safeRunOnFunc() {
-    auto func = getOperation();
+void UnrollShaveCacheOps::safeRunOnModule() {
+    auto module = getOperation();
 
-    func.walk([&](VPUIP::SwKernelOp origOp) {
+    module.walk([&](VPUIP::SwKernelOp origOp) {
         auto moduleOp = origOp->getParentOfType<mlir::ModuleOp>();
         mlir::OpBuilder builder(origOp);
         OpBuilderLogger builderLog(_log);

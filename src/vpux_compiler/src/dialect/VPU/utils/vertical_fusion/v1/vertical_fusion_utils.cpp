@@ -6,7 +6,7 @@
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v1/vertical_fusion_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v1/vertical_fusion_config.hpp"
-#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vf_axis_increment.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v1/vf_axis_increment.hpp"
 #include "vpux/compiler/utils/attributes.hpp"
 
 namespace vpux::VPU::VF::v1 {
@@ -68,7 +68,7 @@ mlir::FailureOr<SmallVector<int64_t>> getValidTilingStrategyFromRange(
         return closeToUpperLimit ? value >= lowerLimit : value <= upperLimit;
     };
 
-    auto axisIncrement = VPU::getVFAxisIncrement(tilingAxis);
+    auto axisIncrement = getVFAxisIncrement(tilingAxis);
     VPUX_THROW_WHEN(axisIncrement == nullptr, "Cannot get functions to get values for axis {0}", tilingAxis);
 
     while (notBeyondBoundary(validTilingStrategy[tilingAxis.ind()], lowerTilingStrategy[tilingAxis.ind()],

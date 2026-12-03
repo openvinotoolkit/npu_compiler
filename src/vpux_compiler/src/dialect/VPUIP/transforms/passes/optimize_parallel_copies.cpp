@@ -884,7 +884,10 @@ mlir::LogicalResult ParallelCopiesRewriter::matchAndRewrite(VPUIP::CopyOp origin
     // Optimize pattern: SharedBuffer -> ParentOp(SubView) -> CopyOp
     if (auto subViewOp = mlir::dyn_cast_or_null<VPUIP::SubViewOp>(sharedBuffer.getDefiningOp())) {
         auto parentOpusers = to_small_vector(subViewOp.getSource().getUsers());
-        for (auto* siblingOp : llvm::make_early_inc_range(parentOpusers | reversed)) {
+        llvm::sort(parentOpusers, [](mlir::Operation* lhs, mlir::Operation* rhs) {
+            return lhs->isBeforeInBlock(rhs);
+        });
+        for (auto* siblingOp : llvm::make_early_inc_range(parentOpusers)) {
             auto siblingSubViewOp = mlir::dyn_cast<VPUIP::SubViewOp>(siblingOp);
             if (siblingSubViewOp == nullptr || !isSubViewSameFunc(subViewOp, siblingSubViewOp)) {
                 continue;
@@ -928,6 +931,9 @@ mlir::LogicalResult ParallelCopiesRewriter::matchAndRewrite(VPUIP::CopyOp origin
     prevCopyOp = nullptr;
     prevComputePostion = std::numeric_limits<uint32_t>::max();
     auto parentOpUsers = to_small_vector(sharedBuffer.getUsers());
+    llvm::sort(parentOpUsers, [](mlir::Operation* lhs, mlir::Operation* rhs) {
+        return lhs->isBeforeInBlock(rhs);
+    });
     isRootCopyTilingOnTwoAxis = isTilingOnTwoAxis(newRootCopyOp);
     if (isRootCopyTilingOnTwoAxis) {
         auto originCopyOpComputePosition = getComputeOpPosition(newRootCopyOp.getOperation());
@@ -935,7 +941,7 @@ mlir::LogicalResult ParallelCopiesRewriter::matchAndRewrite(VPUIP::CopyOp origin
             prevComputePostion4TwoAxis = originCopyOpComputePosition.value();
         }
     }
-    for (auto* siblingOp : llvm::make_early_inc_range(parentOpUsers | reversed)) {
+    for (auto* siblingOp : llvm::make_early_inc_range(parentOpUsers)) {
         if (!areEquivalentCopies(newRootCopyOp, siblingOp) ||
             !isWithinCostDistance(siblingOp, isRootCopyTilingOnTwoAxis, nearestDistanceForTilingOnTwoAxis) ||
             isIdenticalCopyOp(newRootCopyOp, siblingOp)) {

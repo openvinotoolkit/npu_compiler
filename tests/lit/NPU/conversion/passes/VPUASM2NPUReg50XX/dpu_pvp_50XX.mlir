@@ -8,7 +8,7 @@
 //   - the resulting NPUReg50XX.ManagedMappedInference carries no dpuPvpTask reference;
 //   - the now-empty @dpu.pvp section is dropped by the empty-section cleanup pass.
 
-// RUN: vpux-opt --split-input-file --init-compiler="platform=%platform%" --cmx-stack-frames-reserve-mem --convert-VPUASM-to-NPUReg50XX --remove-empty-ELF-sections %s | FileCheck %s
+// RUN: vpux-opt --split-input-file --init-compiler="platform=%platform%" --cmx-stack-frames-reserve-mem --convert-VPUASM-to-NPUReg50XX --remove-redundant-sections %s | FileCheck %s
 // REQUIRES: dev-build && platform-NPU5010
 
 module @DpuPvpErasedOnNpu50XX {

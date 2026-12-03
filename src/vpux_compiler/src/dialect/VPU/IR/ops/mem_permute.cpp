@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "vpux/compiler/dialect/IE/utils/dynamic_shape_utils.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/data_movement.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/specialized.hpp"
 #include "vpux/compiler/dialect/VPU/utils/const_utils.hpp"
@@ -161,4 +162,31 @@ bool vpux::VPU::MemPermuteOp::fitIntoCMX(llvm::ArrayRef<vpux::NDTypeInterface> b
 
 bool vpux::VPU::MemPermuteOp::supportCycleCostCalculation() {
     return false;
+}
+
+// The whole MemPermute may not fit into CMX and not be lowered as DMA, while its tile in VF is converted to
+// PermuteDMA, e.g. permutation of quantized weights before DynamicDequantize.
+// The tile is checked as the lowering does it, see VPUIP::isLegalAndBeneficialConvertToDMA.
+bool vpux::VPU::MemPermuteOp::supportTileLoweringAsDMA(const vpux::TileInfo& inputTile,
+                                                       const vpux::TileInfo& outputTile) {
+    auto operation = getOperation();
+    if (IE::hasDynamicTensors(operation)) {
+        return false;
+    }
+    // PermuteDMA does not support the segmented input of the multi-cluster permutation, the permutation
+    // split over clusters is executed on SHAVE, see VPUIP::isBeneficialForUsingPermuteDMA
+    const auto strategy = getMultiClusterStrategy();
+    if (strategy.has_value() && strategy.value() != VPU::MultiClusterStrategy::Clustering) {
+        return false;
+    }
+    if (supportSwOpLoweringAsDMA(operation)) {
+        return true;
+    }
+
+    auto inputType =
+            mlir::cast<NDTypeInterface>(getInput().getType()).extractDenseTile(inputTile.offsets, inputTile.shape);
+    auto outputType =
+            mlir::cast<NDTypeInterface>(getOutput().getType()).extractDenseTile(outputTile.offsets, outputTile.shape);
+    return VPUIP::isBeneficialForUsingPermuteDMA(config::getArch(operation), inputType, outputType, getMemPerm(),
+                                                 config::getNumOfDMAPorts(operation), Logger::global().nest());
 }

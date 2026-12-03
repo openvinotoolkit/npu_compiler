@@ -144,10 +144,11 @@ TEST(MLIR_SymbolUses, SymbolInParent) {
     });
     ASSERT_NE(nested_symbol_table, nullptr) << "Nested symbol table not found in IR";
 
-    const auto searchMain = ELF::getSymbolUses(symbol, mainOp);
-    ASSERT_EQ(searchMain.size(), 2);
-    ASSERT_EQ(searchMain[0].getUser(), reference0);
-    ASSERT_EQ(searchMain[1].getUser(), reference1);
+    ELF::SymbolUserMap searchMain(mainOp);
+    auto singleSymbolUsers = searchMain.getDirectUsers(symbol);
+    ASSERT_EQ(singleSymbolUsers.size(), 2);
+    ASSERT_EQ(singleSymbolUsers[0], reference0);
+    ASSERT_EQ(singleSymbolUsers[1], reference1);
 
     const auto searchSymbolTable = mlir::SymbolTable::getSymbolUses(symbol, nested_symbol_table);
     ASSERT_TRUE(searchSymbolTable.has_value());
@@ -190,6 +191,14 @@ TEST(MLIR_SymbolUses, SymbolInNestedSymbolTable) {
     });
     ASSERT_NE(mainOp, nullptr);
 
+    ELF::CreateSymbolTableSectionOp targetSymTable = nullptr;
+    module->walk([&](ELF::CreateSymbolTableSectionOp op) {
+        if (op.getSymName() == "target_symbol_table") {
+            targetSymTable = op;
+        }
+    });
+    ASSERT_NE(targetSymTable, nullptr);
+
     VPUASM::DeclareBufferOp symbol = nullptr;
     module->walk([&](VPUASM::DeclareBufferOp op) {
         symbol = op;
@@ -210,9 +219,13 @@ TEST(MLIR_SymbolUses, SymbolInNestedSymbolTable) {
     ASSERT_NE(reference1, nullptr);
     ASSERT_NE(reference2, nullptr);
 
-    const auto searchMain = ELF::getSymbolUses(symbol, mainOp);
-    ASSERT_EQ(searchMain.size(), 3);
-    ASSERT_EQ(searchMain[0].getUser(), reference0);
-    ASSERT_EQ(searchMain[1].getUser(), reference1);
-    ASSERT_EQ(searchMain[2].getUser(), reference2);
+    ELF::SymbolUserMap searchMain(mainOp);
+
+    auto bufferUsers = searchMain.getDirectUsers(symbol);
+    ASSERT_EQ(bufferUsers[0], reference0);
+    ASSERT_EQ(bufferUsers[1], reference1);
+    ASSERT_EQ(bufferUsers[2], reference2);
+
+    auto targetSymTableUsers = searchMain.getDirectUsers(targetSymTable);
+    ASSERT_EQ(targetSymTableUsers.size(), 0);
 }

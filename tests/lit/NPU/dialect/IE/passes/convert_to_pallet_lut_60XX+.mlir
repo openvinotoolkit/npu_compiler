@@ -58,9 +58,51 @@ func.func @ConvertI8ActU2WeightsAsInput(%arg0: tensor<1x1536x1x1xf32>, %arg1: te
 
 // -----
 
-!wgtTypeU4PerAxis = !quant.uniform<u4:f16:0, {2.000000e+00:5, 3.000000e+00:10}>
+!wgtTypeU4PerAxis = !quant.uniform<u4:f16:0, {2.000000e+00:8, 3.000000e+00:8}>
 
-// CHECK: !qElemType = !quant.uniform<!quant.quantile<ui4:ui8, {0.000000e+00,1.000000e+00,2.000000e+00,3.000000e+00,4.000000e+00,5.000000e+00,6.000000e+00,7.000000e+00,8.000000e+00,9.000000e+00,1.000000e+01,1.100000e+01,1.200000e+01,1.300000e+01,1.400000e+01,1.500000e+01}>:f16:0, {2.000000e+00:5,3.000000e+00:10}>
+// CHECK-DAG: [[$QELEM_TYPE:!.+]] = !quant.uniform<!quant.quantile<ui4:si8, {0.000000e+00,1.000000e+00,2.000000e+00,3.000000e+00,4.000000e+00,5.000000e+00,6.000000e+00,7.000000e+00,8.000000e+00,9.000000e+00,1.000000e+01,1.100000e+01,1.200000e+01,1.300000e+01,1.400000e+01,1.500000e+01}>:f16:0, {2.000000e+00:8,3.000000e+00:8}>
+
+// CHECK-LABEL: @ConvertFP16ActU4PerAxisEqualZPWeights
+// CHECK-SAME: ([[ARG0:%.+]]: tensor<1x16x16x16xf16>)
+func.func @ConvertFP16ActU4PerAxisEqualZPWeights(%arg0: tensor<1x16x16x16xf16>) -> tensor<1x2x16x16xf16> {
+  %weights = const.Declare tensor<2x16x1x1x!wgtTypeU4PerAxis> = dense<7.0> : tensor<2x16x1x1xf16>, [#const.CastElemType<f16>, #const.CastElemType<ui4>, #const.CastElemType<!wgtTypeU4PerAxis>]
+  %wgtDequant = IE.Dequantize(%weights) {dstElemType = f16} : tensor<2x16x1x1x!wgtTypeU4PerAxis> -> tensor<2x16x1x1xf16>
+  %result = IE.Convolution(%arg0, %wgtDequant) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x16x16x16xf16>, tensor<2x16x1x1xf16> -> tensor<1x2x16x16xf16>
+
+  return %result : tensor<1x2x16x16xf16>
+
+  //CHECK: [[CST:%.+]] = const.Declare tensor<2x16x1x1x[[$QELEM_TYPE]]>
+  //CHECK: [[DEQUANT:%.+]] = IE.Dequantize([[CST]]) {dstElemType = f16} : tensor<2x16x1x1x[[$QELEM_TYPE]]> -> tensor<2x16x1x1xf16>
+  //CHECK: [[CONV:%.+]] = IE.Convolution([[ARG0]], [[DEQUANT]]) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x16x16x16xf16>, tensor<2x16x1x1xf16> -> tensor<1x2x16x16xf16>
+
+  //CHECK: return [[CONV]]
+}
+
+// -----
+
+!wgtTypeU4PerAxis = !quant.uniform<u4:f16:0, {0.125:7,0.125:8}>
+// CHECK-DAG: [[$QELEM_TYPE:!.+]] = !quant.uniform<u4:f16:0, {1.250000e-01:7,1.250000e-01:8}>
+// CHECK-DAG: [[$QELEM_TYPE1:!.+]] = !quant.uniform<!quant.quantile<ui4:ui8, {0.000000e+00,1.000000e+00,2.000000e+00,3.000000e+00,4.000000e+00,5.000000e+00,6.000000e+00,7.000000e+00,8.000000e+00,9.000000e+00,1.000000e+01,1.100000e+01,1.200000e+01,1.300000e+01,1.400000e+01,1.500000e+01}>:f16:0, {1.250000e-01:7,1.250000e-01:8}>
+
+
+// CHECK-LABEL: @DontConvertFP16ActU4UnrepresentableZeroPoint
+// CHECK-SAME: [[INPUT:%[^:]+]]: tensor<1x16x4x4xf16>, [[WEIGHTS:%[^:]+]]: tensor<2x16x1x1x[[$QELEM_TYPE]]>)
+func.func @DontConvertFP16ActU4UnrepresentableZeroPoint(%input: tensor<1x16x4x4xf16>, %weights: tensor<2x16x1x1x!wgtTypeU4PerAxis>) -> tensor<1x2x4x4xf16> {
+  %dequantized = IE.Dequantize(%weights) {dstElemType = f16} : tensor<2x16x1x1x!wgtTypeU4PerAxis> -> tensor<2x16x1x1xf16>
+  %result = IE.Convolution(%input, %dequantized) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x16x4x4xf16>, tensor<2x16x1x1xf16> -> tensor<1x2x4x4xf16>
+  return %result : tensor<1x2x4x4xf16>
+  
+  // CHECK: [[QUANTIZECAST:%.+]] = IE.QuantizeCast([[WEIGHTS]]) {dstElemType = [[$QELEM_TYPE1]]} : tensor<2x16x1x1x[[$QELEM_TYPE]]> -> tensor<2x16x1x1x[[$QELEM_TYPE1]]>
+  // CHECK: [[DEQUANTIZED:%.+]] = IE.Dequantize([[QUANTIZECAST]]) {dstElemType = f16} : tensor<2x16x1x1x[[$QELEM_TYPE1]]> -> tensor<2x16x1x1xf16>
+  // CHECK: [[CONV:%.+]] = IE.Convolution([[INPUT]], [[DEQUANTIZED]]) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x16x4x4xf16>, tensor<2x16x1x1xf16> -> tensor<1x2x4x4xf16>
+  // CHECK: return [[CONV]]
+}
+
+// -----
+
+!wgtTypeU4PerAxis = !quant.uniform<u4:f16:0, {2.000000e+00:0, 3.000000e+00:7}>
+
+// CHECK-DAG: [[$QELEM_TYPE:!.+]] = !quant.uniform<!quant.quantile<ui4:si8, {0.000000e+00,1.000000e+00,2.000000e+00,3.000000e+00,4.000000e+00,5.000000e+00,6.000000e+00,7.000000e+00,8.000000e+00,9.000000e+00,1.000000e+01,1.100000e+01,1.200000e+01,1.300000e+01,1.400000e+01,1.500000e+01}>:f16:0, {2.000000e+00,3.000000e+00:7}>
 
 // CHECK-LABEL: @ConvertFP16ActU4PerAxisWeights
 // CHECK-SAME: ([[ARG0:%.+]]: tensor<1x16x16x16xf16>)
@@ -71,8 +113,8 @@ func.func @ConvertFP16ActU4PerAxisWeights(%arg0: tensor<1x16x16x16xf16>) -> tens
 
   return %result : tensor<1x2x16x16xf16>
 
-  //CHECK: [[CST:%.+]] = const.Declare tensor<2x16x1x1x!qElemType>
-  //CHECK: [[DEQUANT:%.+]] = IE.Dequantize([[CST]]) {dstElemType = f16} : tensor<2x16x1x1x!qElemType> -> tensor<2x16x1x1xf16>
+  //CHECK: [[CST:%.+]] = const.Declare tensor<2x16x1x1x[[$QELEM_TYPE]]>
+  //CHECK: [[DEQUANT:%.+]] = IE.Dequantize([[CST]]) {dstElemType = f16} : tensor<2x16x1x1x[[$QELEM_TYPE]]> -> tensor<2x16x1x1xf16>
   //CHECK: [[CONV:%.+]] = IE.Convolution([[ARG0]], [[DEQUANT]]) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x16x16x16xf16>, tensor<2x16x1x1xf16> -> tensor<1x2x16x16xf16>
 
   //CHECK: return [[CONV]]

@@ -362,9 +362,6 @@ Dim getSwKernelTileDim(VPUIP::SwKernelOp swKernelOp) {
             }
         }
     } else if (kernelEntryName == "group_quant_correction") {
-        if (getShape(swKernelOp.getResult(0))[Dims4D::Act::N] > 1 && hasOnlyOneOffset(swKernelOp, Dims4D::Act::N)) {
-            return Dims4D::Act::N;
-        }
         return Dims4D::Act::C;
     }
 
@@ -791,7 +788,7 @@ bool doesSwKernelSupportTiling(VPUIP::SwKernelOp swKernelOp, vpux::Logger log) {
         if (isOpTileOverWidthDim(swKernelOp)) {
             return false;
         }
-    } else if (kernelEntryName == "dynamic_dequantize") {
+    } else if (kernelEntryName == "dynamic_dequantize" || kernelEntryName == "dynamic_dequantize_p00") {
         const auto outputType = mlir::cast<vpux::NDTypeInterface>(swKernelOp->getResult(0).getType());
         auto highestDim = getHighestNonTrivialDim(outputType.getShape(), outputType.getDimsOrder()).value_or(Dim(0));
         // Tile on W dim may lead to use slow C algo
@@ -882,9 +879,12 @@ bool doesSwKernelSupportTiling(VPUIP::SwKernelOp swKernelOp, vpux::Logger log) {
 int64_t getSwKernelByteAddressableTileAlignment(VPUIP::SwKernelOp swKernelOp, Dim tileDim) {
     int64_t alignment = 1;
 
+    const auto isP00 = getSwKernelEntryName(swKernelOp) == "dynamic_dequantize_p00";
     auto allOperands = llvm::concat<mlir::Value>(swKernelOp.getInputs(), swKernelOp.getOutputs());
     for (auto operand : allOperands) {
-        alignment = std::lcm(alignment, getByteAddressableTileAlignment(operand, tileDim));
+        const auto operandDim =
+                isP00 && operand == swKernelOp.getInputs()[2] ? swapActChannelAndHeight(tileDim) : tileDim;
+        alignment = std::lcm(alignment, getByteAddressableTileAlignment(operand, operandDim));
         if (alignment == CHAR_BIT) {
             return alignment;
         }
@@ -1369,7 +1369,6 @@ bool SwKernelRewriterBase::needInsertSubviewOnly(VPUIP::SwKernelOp swKernelOp) c
     }
 
     const auto tileDim = getSwKernelTileDim(swKernelOp);
-
     auto isSplitOnTheHighestDimension = [&](auto type) {
         return tileDim == getHighestNonTrivialDim(type.getShape(), type.getDimsOrder()).value_or(Dim(0)) ||
                type.getShape().totalSize() == 1;
@@ -3229,7 +3228,10 @@ vpux::NDTypeInterface ClusterSwKernelRewriter::getNewTiledDistributedType(
     if (mode != VPU::DistributionMode::DUPLICATED && distributionAttr.getNumTiles() != nullptr) {
         const auto tilingScheme = parseIntArrayAttr<int64_t>(distributionAttr.getNumTiles());
         const auto axis = VPU::getDistributedTilingAxis(tilingScheme);
-        const auto axisAlignment = getSwKernelByteAddressableTileAlignment(swKernelOp, Dim(axis));
+        const auto isP00ZeroPoint = getSwKernelEntryName(swKernelOp) == "dynamic_dequantize_p00" &&
+                                    outerOperand == swKernelOp.getInputs()[2];
+        const auto alignmentTileDim = isP00ZeroPoint ? swapActChannelAndHeight(Dim(axis)) : Dim(axis);
+        const auto axisAlignment = getSwKernelByteAddressableTileAlignment(swKernelOp, alignmentTileDim);
         if (axisAlignment > 1) {
             SmallVector<int64_t> alignment(dimSize, 1);
             alignment[axis] = axisAlignment;
@@ -3324,6 +3326,9 @@ std::pair<mlir::ArrayAttr, mlir::ArrayAttr> ClusterSwKernelRewriter::getStrideOn
     // All currently strided operations except memPermute can just use outputStrides for both input/output
     if (isMemPermSwKernel(swKernelOp)) {
         inputOutputStrides.first = getStrideOnEachClusterImpl(inputDistributedType, ctx);
+    } else if (getSwKernelEntryName(swKernelOp) == "dynamic_dequantize_p00") {
+        auto zeroPointDistributedType = getDistributedBufferTypeFromType(swKernelOp.getInputs()[2].getType());
+        inputOutputStrides.first = getStrideOnEachClusterImpl(zeroPointDistributedType, ctx);
     }
     return inputOutputStrides;
 }

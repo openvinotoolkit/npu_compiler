@@ -1387,7 +1387,7 @@ func.func @ReifyAttentionDMADynSSL(%Q: !QType, %K: !KType, %V: !VType) -> (!OutT
     %IDX_2 = arith.constant 2 : index
     // CHECK: [[IDX_2:%.+]] = arith.constant 2 : index
 
-    %ATTN = IE.AttentionDMA(%Q, %K, %V) {operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0>} : !QType, !KType, !VType -> !OutType_Attn
+    %ATTN = IE.AttentionDMA(%Q, %K, %V) {operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>} : !QType, !KType, !VType -> !OutType_Attn
     // CHECK: [[ATTN:%.+]] = IE.AttentionDMA
 
     %DIM_2 = tensor.dim %ATTN, %IDX_2 : !OutType_Attn

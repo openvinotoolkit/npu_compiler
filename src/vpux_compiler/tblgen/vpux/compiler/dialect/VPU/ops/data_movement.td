@@ -566,7 +566,7 @@ def VPU_MemPermuteOp :
             "MemPermute",
             [
                 DeclareOpInterfaceMethods<VPU_TilingBuilderOpInterface>,
-                DeclareOpInterfaceMethods<VPU_SWOpInterface>,
+                DeclareOpInterfaceMethods<VPU_SWOpInterface, ["supportTileLoweringAsDMA"]>,
                 DeclareOpInterfaceMethods<VPU_ClusteredOpInterface>,
                 DeclareOpInterfaceMethods<VPU_VerticalFusionOpInterface>
             ]

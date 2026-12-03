@@ -17,13 +17,19 @@ namespace {
 // The MINIMAL acts as a fallback and should be always feasible
 // if VF tiling was done sufficiently with respect to memory constraints
 constexpr VfStrategyRecipe vfStrategyRecipes[] = {
+        {VPU::VFScenario::VF_DPU_SHV_DOUBLE_BUFFERING, VfSchedStrategyDescriptor::IntraIterFetch::DISABLED,
+         VfSchedStrategyDescriptor::LastComputeOverlapWithNextIterInputs::DISABLED,
+         VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED},
         {VPU::VFScenario::VF_PIPELINING, VfSchedStrategyDescriptor::IntraIterFetch::ENABLED,
-         VfSchedStrategyDescriptor::LastComputeOverlapWithNextIterInputs::DISABLED},
+         VfSchedStrategyDescriptor::LastComputeOverlapWithNextIterInputs::DISABLED,
+         VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::DISABLED},
         {VPU::VFScenario::LASTOP_PREFETCHING, VfSchedStrategyDescriptor::IntraIterFetch::ENABLED,
-         VfSchedStrategyDescriptor::LastComputeOverlapWithNextIterInputs::ENABLED},
+         VfSchedStrategyDescriptor::LastComputeOverlapWithNextIterInputs::ENABLED,
+         VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::DISABLED},
         // Minimal is last so any earlier feasible recipe short-circuits the search.
         {VPU::VFScenario::MINIMAL, VfSchedStrategyDescriptor::IntraIterFetch::ENABLED,
-         VfSchedStrategyDescriptor::LastComputeOverlapWithNextIterInputs::DISABLED},
+         VfSchedStrategyDescriptor::LastComputeOverlapWithNextIterInputs::DISABLED,
+         VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::DISABLED},
 };
 
 // Create a map which associates each buffer value in the template body with
@@ -81,7 +87,7 @@ mlir::Value findIterationBufferMatchingTemplateBuffer(mlir::Value templateValue,
 
 // Replicate the single iteration template emitted by VfAllocateLinear across
 // every iteration body in the region. Use same offsets as in template body but use
-// given iteration buffers
+// given iteration buffers.
 PredefinedSchedule replicateTemplateScheduleAcrossAllLoopIterations(const VfAllocateResult& result,
                                                                     const SchedulingLoop& loop,
                                                                     AddressType oddIterationBankOffset) {
@@ -141,14 +147,308 @@ PredefinedSchedule replicateTemplateScheduleAcrossAllLoopIterations(const VfAllo
                               bodyK.size(), k, opPos);
             const auto& srcAlloc = bodyK[srcPos];
 
-            entryK.emplace_back(/*allocInfo=*/srcAlloc, std::move(deallocs), std::move(allocs));
+            entryK.emplace_back(/*allocInfo=*/srcAlloc, std::move(deallocs), std::move(allocs),
+                                templateEntry.templatePos);
         }
         out.push_back(std::move(entryK));
     }
     return out;
 }
 
-LoopScheduleResult buildLoopScheduleResult(const VfAllocateResult& result, const ComputeRegion& region,
+// In case both banks (DPU and SHV) are not used because there is only 1 SHV and 1 DPU task
+// then switch banks in odd iterations to improve cross iteration overlap
+bool alternateBothDpuAndShvBanksInOddIterations(PredefinedSchedule& schedule, VfAllocateResult& result,
+                                                const Logger& log) {
+    // If there are carry-over pools used skip alternating as nevertheless
+    // cross-iteration overlap will be blocked by carryover pool usage
+    if (result.executorKindToPoolRanges.contains(config::ExecutorKind::UNKNOWN)) {
+        return false;
+    }
+
+    const auto& templateSchedule = result.iterationSchedule;
+
+    // In case there is only 1 DPU and 1 SHV there then 1 DPU bank and 1 SHV bank is free
+    // thus there is a possibility to alternate the pools for double buffering.
+    SmallVector<const OpAllocationInfo*> computeOps;
+    for (const auto& entry : templateSchedule) {
+        if (entry.allocInfo.allocationType == AllocationType::COMPUTE) {
+            computeOps.push_back(&entry.allocInfo);
+        }
+    }
+
+    // Check if there are two compute ops, one DPU and one SHV
+    if (computeOps.size() != 2) {
+        return false;
+    }
+
+    if (llvm::find_if(computeOps, [](const auto* op) {
+            return op->queueType.type == config::ExecutorKind::DPU;
+        }) == computeOps.end()) {
+        return false;
+    }
+
+    if (llvm::find_if(computeOps, [](const auto* op) {
+            return op->queueType.type == config::ExecutorKind::SHAVE_ACT;
+        }) == computeOps.end()) {
+        return false;
+    }
+
+    const auto& dpuPools = result.executorKindToPoolRanges.at(config::ExecutorKind::DPU);
+    const auto& shvPools = result.executorKindToPoolRanges.at(config::ExecutorKind::SHAVE_ACT);
+    if (dpuPools.size() == 2 && shvPools.size() == 2) {
+        const auto relocationOffset = [&](const auto& allocation) -> std::optional<AddressType> {
+            const auto size = checked_cast<AddressType>(getTotalSize(allocation.first).count());
+            for (const auto* pools : {&dpuPools, &shvPools}) {
+                const auto& source = pools->front();
+                const auto& target = pools->back();
+                if (allocation.second < source.begin || allocation.second >= source.end ||
+                    size > source.end - allocation.second || target.begin < source.begin) {
+                    continue;
+                }
+                const auto offset = target.begin - source.begin;
+                const auto address = allocation.second + offset;
+                if (address <= target.end && size <= target.end - address &&
+                    address % getAlignment(allocation.first) == 0) {
+                    return offset;
+                }
+            }
+            return std::nullopt;
+        };
+        const bool canAlternatePools = llvm::all_of(templateSchedule, [&](const auto& entry) {
+            return llvm::all_of(entry.allocations, [&](const auto& allocation) {
+                return result.sharedExternalBuffers.count(allocation.first) != 0 ||
+                       relocationOffset(allocation).has_value();
+            });
+        });
+        if (canAlternatePools) {
+            for (size_t iteration = 1; iteration < schedule.size(); iteration += 2) {
+                for (auto& entry : schedule[iteration]) {
+                    for (auto& allocation : entry.allocations) {
+                        if (result.sharedExternalBuffers.count(allocation.first) != 0) {
+                            continue;
+                        }
+                        const auto offset = relocationOffset(allocation);
+                        VPUX_THROW_UNLESS(offset.has_value(), "Iteration allocation differs from template pools");
+                        allocation.second += offset.value();
+                        result.peakUsedBytes = std::max(
+                                result.peakUsedBytes,
+                                allocation.second + checked_cast<AddressType>(getTotalSize(allocation.first).count()) +
+                                        result.persistentReservedBytes);
+                    }
+                }
+            }
+            log.trace("DPU-to-SHAVE iterations alternate both executor pools");
+            return true;
+        }
+    }
+    return false;
+}
+
+// In case only one executor op can be hoisted and it matches free bank then update this task
+// bank assignment for odd iterations
+bool alternateOneExecutorBankInOddIterations(PredefinedSchedule& schedule, VfAllocateResult& result,
+                                             config::ExecutorKind firstComputeExecutor,
+                                             SmallVector<size_t>& opPositionsToHoist, const Logger& log) {
+    const auto& templateSchedule = result.iterationSchedule;
+    // Check if there are two executor pools for the first compute executor
+    const auto& executorPools = result.executorKindToPoolRanges.at(firstComputeExecutor);
+    if (executorPools.size() != 2) {
+        log.trace("Expected exactly two executor pools for the first compute executor");
+        return false;
+    }
+
+    // Check if all operations to hoist are executed on the same compute executor as the first one
+    // that is to be hoisted
+    if (!llvm::all_of(opPositionsToHoist, [&](size_t pos) {
+            const auto& info = templateSchedule[pos].allocInfo;
+            return info.allocationType != AllocationType::COMPUTE || info.queueType.type == firstComputeExecutor;
+        })) {
+        log.trace("Not all operations to hoist are executed on the same compute executor as the first one");
+        return false;
+    }
+
+    // Free memory is what the double-buffering banks reserved but the schedule does not
+    // use: [current peak, top of the highest bank). The hoisted task of an odd iteration
+    // is moved there so it cannot collide with the iteration it is hoisted into, while
+    // even iterations keep the addresses the allocator gave them - the slot of a hoisted
+    // task is vacated in its own iteration, so the next one can reuse it.
+    VPUX_THROW_UNLESS(result.peakUsedBytes >= result.persistentReservedBytes,
+                      "UndefinedVF: peakUsedBytes {0} < persistentReservedBytes {1}", result.peakUsedBytes,
+                      result.persistentReservedBytes);
+
+    const auto temporaryHighWater = result.peakUsedBytes - result.persistentReservedBytes;
+    const auto& usedPool = executorPools[0];
+    const auto& freePool = executorPools[1];
+    if (temporaryHighWater > freePool.begin) {
+        log.trace("Temporary high water {0} exceeds free pool begin {1}", temporaryHighWater, freePool.begin);
+        return false;
+    }
+
+    const auto isInUsedPool = [&](const auto& allocation) {
+        return allocation.second >= usedPool.begin && allocation.second < usedPool.end;
+    };
+    if (!llvm::all_of(opPositionsToHoist, [&](size_t pos) {
+            return llvm::all_of(templateSchedule[pos].allocations, isInUsedPool);
+        })) {
+        log.trace("Hoisting rejected: hoisted allocations span multiple pools");
+        return false;
+    }
+    const auto poolOffset = freePool.begin - usedPool.begin;
+    for (size_t iteration = 1; iteration < schedule.size(); iteration += 2) {
+        for (auto& entry : schedule[iteration]) {
+            for (auto& allocation : entry.allocations) {
+                if (!isInUsedPool(allocation)) {
+                    continue;
+                }
+                allocation.second += poolOffset;
+                result.peakUsedBytes =
+                        std::max(result.peakUsedBytes,
+                                 allocation.second + checked_cast<AddressType>(getTotalSize(allocation.first).count()) +
+                                         result.persistentReservedBytes);
+            }
+        }
+    }
+    log.trace("Hoisting approved: odd iterations relocate executor {0} pool [{1}, {2}) to [{3}, {4})",
+              firstComputeExecutor, usedPool.begin, usedPool.end, freePool.begin, freePool.end);
+    return true;
+}
+
+// Updates iteration allocations and returns the set of ops approved for hoisting for DPU and SHV double buffering.
+// In case of SHV and DPU double buffering and schedule of structure 1 DPU/SHV - sequence of SHV/DPU there is
+// possibility to hoist first task of next iteration including its inputs DMAs and allocated their buffers in available
+// memory. For available memory get the current peakUsed and check largest address previously assumed for double
+// buffering. In this range the first task on next iteration can be hoisted. Update their allocation to be shifted to
+// that space accordingly for odd iterations Example:
+//  Iteration 0: op1(SHV) -> op2(DPU)-> op3(DPU) -> op4(DPU) -> op5(DPU)
+//  Iteration 1: op6(SHV) -> op7(DPU)-> op8(DPU) -> op9(DPU) -> op10(DPU)
+// In above case op6(SHV) and its inputs DMAs can be hoisted from Iteration 1 to Iteration 0.
+// Update their allocations to use free space from corresponding free pool.
+mlir::DenseSet<size_t> updateIterAllocsAndGetOpsForHoistingForDpuAndShvDoubleBuffering(
+        PredefinedSchedule& schedule, VfAllocateResult& result, const ComputeRegion& region,
+        std::optional<size_t>& earliestBankReuseTemplatePos, const Logger& log) {
+    mlir::DenseSet<size_t> templatePosTasksApprovedForHoisting;
+
+    if (!result.feasible || result.iterationSchedule.empty() || schedule.size() < 2) {
+        return templatePosTasksApprovedForHoisting;
+    }
+    if (!result.executorKindToPoolRanges.contains(config::ExecutorKind::DPU) ||
+        !result.executorKindToPoolRanges.contains(config::ExecutorKind::SHAVE_ACT)) {
+        return templatePosTasksApprovedForHoisting;
+    }
+    if (!isScheduleApprovedForDpuAndShvDoubleBuffering(region)) {
+        return templatePosTasksApprovedForHoisting;
+    }
+
+    log.trace("Updating iteration allocations and determining ops for hoisting for DPU and SHV double buffering.");
+
+    // Check if both DPU and SHV banks can be alternated in odd iterations
+    // Such case can happen with 1 DPU and 1 SHV schedules
+    auto banksUsageUpdated = alternateBothDpuAndShvBanksInOddIterations(schedule, result, log);
+
+    // The hoisted task is the first compute op of the body together with the transfers the
+    // pairwise rewrite moves with it. The range comes from findPipelineHoistRange(), the
+    // very function the rewrite uses, so DMA-to-DMA chains (DATA_IN -> DATA_UPDATE ->
+    // compute) and the entries in between are covered: an entry left out here would keep
+    // its template address in odd iterations and overwrite a buffer the preceding
+    // iteration is still using.
+    const auto& templateSchedule = result.iterationSchedule;
+    const auto firstComputeIt = llvm::find_if(templateSchedule, [](const ComputeExplicitSchedule& entry) {
+        return entry.allocInfo.allocationType == AllocationType::COMPUTE;
+    });
+    if (firstComputeIt == templateSchedule.end()) {
+        return templatePosTasksApprovedForHoisting;
+    }
+    const auto firstComputePos = static_cast<size_t>(std::distance(templateSchedule.begin(), firstComputeIt));
+
+    const auto hoistRange = findPipelineHoistRange(templateSchedule, firstComputePos);
+    if (!hoistRange.has_value()) {
+        return templatePosTasksApprovedForHoisting;
+    }
+    SmallVector<size_t> opPositionsToHoist;
+    opPositionsToHoist.reserve(hoistRange->second - hoistRange->first);
+    for (size_t pos = hoistRange->first; pos < hoistRange->second; ++pos) {
+        opPositionsToHoist.push_back(pos);
+    }
+    for (const auto pos : opPositionsToHoist) {
+        templatePosTasksApprovedForHoisting.insert(templateSchedule[pos].templatePos);
+    }
+
+    const auto reuseAnchor = findPipelineBankReuseAnchor(
+            templateSchedule,
+            ArrayRef(templateSchedule).slice(hoistRange->first, hoistRange->second - hoistRange->first));
+    // `reuseAnchor` is the first template position after every allocation whose address
+    // overlaps the hoisted range has been released. If an opposite-executor stage can
+    // accept the hoisted work at or after that position, the next iteration can reuse
+    // the original addresses safely, so no odd-iteration allocation relocation is needed.
+    if (!banksUsageUpdated && reuseAnchor.has_value()) {
+        for (size_t pos = reuseAnchor.value(); pos < templateSchedule.size(); ++pos) {
+            const auto& info = templateSchedule[pos].allocInfo;
+            if (info.allocationType != AllocationType::COMPUTE ||
+                info.queueType.type == firstComputeIt->allocInfo.queueType.type) {
+                continue;
+            }
+            const auto anchorRange = findPipelineHoistRange(templateSchedule, pos);
+            if (anchorRange.has_value() && anchorRange->first >= reuseAnchor.value()) {
+                earliestBankReuseTemplatePos = templateSchedule[reuseAnchor.value()].templatePos;
+                log.trace("Hoisting approved with existing bank reuse from template position {0}", reuseAnchor.value());
+                return templatePosTasksApprovedForHoisting;
+            }
+        }
+    }
+
+    const auto firstComputeExecutor = firstComputeIt->allocInfo.queueType.type;
+
+    // If banks were not yet updated, try to alternate one executor bank in odd iterations
+    if (banksUsageUpdated ||
+        alternateOneExecutorBankInOddIterations(schedule, result, firstComputeExecutor, opPositionsToHoist, log)) {
+        return templatePosTasksApprovedForHoisting;
+    }
+
+    return {};
+}
+
+void AddRemainingDeallocationsForTempBufs(const VfAllocateResult& result, const SchedulingLoop& loop,
+                                          LoopScheduleResult& scheduleResult, const Logger& log) {
+    ValueOrderedSet liveTemplateBuffers;
+    for (const auto& entry : result.iterationSchedule) {
+        for (auto buffer : entry.deallocations) {
+            liveTemplateBuffers.erase(buffer);
+        }
+        for (const auto& [buffer, offset] : entry.allocations) {
+            if (result.sharedExternalBuffers.find(buffer) == result.sharedExternalBuffers.end()) {
+                liveTemplateBuffers.insert(buffer);
+            }
+        }
+    }
+    log.trace("Adding remaining deallocations for {0} temporary template buffers", liveTemplateBuffers.size());
+    if (liveTemplateBuffers.empty() || scheduleResult.schedule.size() < 2) {
+        return;
+    }
+
+    const auto posMap = buildBufferPositionMap(loop.loopBodies.front());
+    for (size_t iteration = 0; iteration + 1 < scheduleResult.schedule.size(); ++iteration) {
+        size_t nextIteration = iteration + 1;
+        while (nextIteration < scheduleResult.schedule.size() && scheduleResult.schedule[nextIteration].empty()) {
+            ++nextIteration;
+        }
+        if (nextIteration == scheduleResult.schedule.size()) {
+            break;
+        }
+        auto& deallocations = scheduleResult.schedule[nextIteration].front().deallocations;
+        for (auto templateBuffer : liveTemplateBuffers) {
+            const auto buffer =
+                    findIterationBufferMatchingTemplateBuffer(templateBuffer, posMap, loop.loopBodies[iteration]);
+            if (scheduleResult.sharedExternalBuffers.find(buffer) == scheduleResult.sharedExternalBuffers.end() &&
+                !llvm::is_contained(deallocations, buffer)) {
+                deallocations.push_back(buffer);
+                log.trace("Iteration {0}: release temporary buffer {1} from iteration {2} at the first operation",
+                          nextIteration, buffer, iteration);
+            }
+        }
+    }
+}
+
+LoopScheduleResult buildLoopScheduleResult(VfAllocateResult& result, const ComputeRegion& region,
                                            const SearchOutcome& outcome, const Logger& log) {
     LoopScheduleResult out;
 
@@ -165,7 +465,9 @@ LoopScheduleResult buildLoopScheduleResult(const VfAllocateResult& result, const
 
     AddressType oddIterationBankOffset = 0;
     auto selectedVFStrategy = outcome.selectedVFStrategy;
-    if (selectedVFStrategy.has_value() && selectedVFStrategy.value() == VPU::VFScenario::VF_PIPELINING) {
+    if (selectedVFStrategy.has_value() && selectedVFStrategy->id == VPU::VFScenario::VF_PIPELINING &&
+        selectedVFStrategy->separateDpuAndShvDoubleBuffering ==
+                VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::DISABLED) {
         // For pipelining, tryStrategy() stores doubled footprint as
         // persistent + 2 * bankSize. Convert that back to bankSize so
         // replication can place odd iterations into the upper bank.
@@ -183,18 +485,33 @@ LoopScheduleResult buildLoopScheduleResult(const VfAllocateResult& result, const
 
     out.schedule =
             replicateTemplateScheduleAcrossAllLoopIterations(result, *region.schedulingLoop, oddIterationBankOffset);
-    if (selectedVFStrategy.has_value() && selectedVFStrategy.value() == VPU::VFScenario::VF_PIPELINING) {
+    if (selectedVFStrategy.has_value() && (selectedVFStrategy->id == VPU::VFScenario::VF_PIPELINING ||
+                                           selectedVFStrategy->id == VPU::VFScenario::VF_DPU_SHV_DOUBLE_BUFFERING)) {
         log.trace("UndefinedVF: VF_PIPELINING selected — applying pairwise hoisting rewrite "
                   "(oddIterationBankOffset={0}, iterations={1})",
                   oddIterationBankOffset, out.schedule.size());
         log.trace("UndefinedVF: pipelining feasible and applied for the first VF region");
+
+        std::optional<mlir::DenseSet<size_t>> templatePosTasksApprovedForHoisting = std::nullopt;
+        std::optional<size_t> earliestBankReuseTemplatePos;
+        if (selectedVFStrategy->separateDpuAndShvDoubleBuffering ==
+            VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED) {
+            templatePosTasksApprovedForHoisting = updateIterAllocsAndGetOpsForHoistingForDpuAndShvDoubleBuffering(
+                    out.schedule, result, region, earliestBankReuseTemplatePos, log);
+        }
         // A successful hoist moves stages between adjacent iterations, so the
         // rewritten pairwise schedule already enables iteration overlap. Keep
         // the regular overlap path enabled only when no hoisting was applied.
-        out.enableIterationOverlap = !rewriteVFPipelinedScheduleIntoPairwiseSteps(out.schedule);
+        VFPipelineRewriteStats rewriteStats;
+        out.enableIterationOverlap = !rewriteVFPipelinedScheduleIntoPairwiseSteps(
+                out.schedule, templatePosTasksApprovedForHoisting, earliestBankReuseTemplatePos, &rewriteStats);
+        out.pipelineHoistedEntries = rewriteStats.hoistedEntries;
+        out.pipelineHoistedComputeOps = rewriteStats.hoistedComputeOps;
         // Note: dumpScheduleASCII can be used for visualization as below
         // dumpScheduleASCII(out.schedule, log, "after pairwise rewrite", regionIdx);
     }
+
+    AddRemainingDeallocationsForTempBufs(result, *region.schedulingLoop, out, log);
 
     // `reservedSize` is the local working-area size the outer scheduler must
     // carve out for the loop body — i.e. the bytes occupied by per-iteration
@@ -223,8 +540,8 @@ void verifyLocalSchedule(const LoopScheduleResult& scheduleResult) {
         size_t producerOp = 0;
     };
 
+    llvm::DenseMap<mlir::Value, LocalRange> liveLocalRanges;
     for (size_t iteration = 0; iteration < scheduleResult.schedule.size(); ++iteration) {
-        llvm::DenseMap<mlir::Value, LocalRange> liveLocalRanges;
         const auto& iterationSchedule = scheduleResult.schedule[iteration];
         for (const auto& entry : iterationSchedule) {
             for (const auto& dealloc : entry.deallocations) {
@@ -261,8 +578,12 @@ void verifyLocalSchedule(const LoopScheduleResult& scheduleResult) {
 // Create IterationSchedule if feasible, otherwise return infeasible result
 VfAllocateResult tryStrategy(const VfStrategyRecipe& recipe, const ComputeRegion& region,
                              const ClassifierVFResult& classifier, AddressType memoryLimit, Logger log) {
-    VfSchedStrategyDescriptor params{recipe.intraIterFetch, recipe.lastCompOverlapNextIterIn};
-    if (recipe.id == VPU::VFScenario::VF_PIPELINING) {
+    VfSchedStrategyDescriptor params{recipe.intraIterFetch, recipe.lastCompOverlapNextIterIn,
+                                     recipe.separateDpuAndShvDoubleBuffering};
+
+    if (recipe.id == VPU::VFScenario::VF_PIPELINING &&
+        recipe.separateDpuAndShvDoubleBuffering !=
+                VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED) {
         // Analytical feasibility gate for double-buffered VF pipelining:
         //   2*largestOpLocalBytes + persistentCandidateBytes <= memoryLimit
         // largestOpLocalBytes is the largest COMPUTE op's own (non-shared) footprint;
@@ -281,7 +602,8 @@ VfAllocateResult tryStrategy(const VfStrategyRecipe& recipe, const ComputeRegion
             log.debug("VF_PIPELINING infeasible by analytical budget: 2*largestOpLocalBytes({0}) + "
                       "persistentCandidateBytes({1}) > memoryLimit({2})",
                       largestOpLocalBytes, persistentCandidateBytes, memoryLimit);
-            return VfAllocateResult{};
+            VfAllocateResult infeasibleResult;
+            return infeasibleResult;
         }
 
         // Pipelining is MINIMAL allocation on one bank + bank alternation at replication.
@@ -356,7 +678,8 @@ VfAllocateResult tryStrategy(const VfStrategyRecipe& recipe, const ComputeRegion
             }
             log.debug("VF_PIPELINING infeasible after allocation: doubled peak {0} exceeds memoryLimit {1}",
                       oneBankResult.peakUsedBytes, memoryLimit);
-            return VfAllocateResult{};
+            VfAllocateResult infeasibleResult;
+            return infeasibleResult;
         }
 
         return oneBankResult;
@@ -367,7 +690,10 @@ VfAllocateResult tryStrategy(const VfStrategyRecipe& recipe, const ComputeRegion
 
 }  // namespace
 
-UndefinedVF::UndefinedVF(): _log(Logger::global()) {
+UndefinedVF::UndefinedVF(): UndefinedVF(Logger::global()) {
+}
+
+UndefinedVF::UndefinedVF(Logger log): _log(std::move(log)) {
     _log.setName("UndefinedVF");
 }
 
@@ -377,18 +703,23 @@ llvm::StringRef UndefinedVF::getName() const {
 
 // Perform search for a feasible strategy and build a schedule for the given VF loop region and memory size
 SearchOutcome UndefinedVF::runStrategySearch(const AllocatorFn& allocator) const {
+    return runStrategySearch(allocator, vfStrategyRecipes);
+}
+
+SearchOutcome UndefinedVF::runStrategySearch(const AllocatorFn& allocator,
+                                             ArrayRef<VfStrategyRecipe> acceptedStrategies) const {
     VPUX_THROW_UNLESS(static_cast<bool>(allocator), "Allocator callback is empty");
     // Walk recipes in priority order and pick the FIRST feasible one.
     // TODO: In future more sophisticated approach could be tried where multiple strategies
     // are evaluated and the best one from cost perspective is picked
     SearchOutcome out;
-    for (const auto& recipe : vfStrategyRecipes) {
-        _log.trace("UndefinedVF: trying strategy {0} in VF recipe priority order", stringifyVFScenario(recipe.id));
+    for (const auto& recipe : acceptedStrategies) {
+        _log.trace("UndefinedVF: trying strategy {0} in VF recipe priority order", recipe);
         out.result = allocator(recipe);
         if (out.result.feasible) {
             _log.trace("UndefinedVF: first feasible strategy selected: {0} (peakUsed={1})",
                        stringifyVFScenario(recipe.id), out.result.peakUsedBytes);
-            out.selectedVFStrategy = recipe.id;
+            out.selectedVFStrategy = recipe;
             return out;
         }
 
@@ -400,6 +731,17 @@ SearchOutcome UndefinedVF::runStrategySearch(const AllocatorFn& allocator) const
 
 LoopScheduleResult UndefinedVF::getScheduleStrategy(const ComputeRegion& loopRegion,
                                                     vpux::AddressType memorySize) const {
+    return buildScheduleForStrategies(loopRegion, memorySize, vfStrategyRecipes);
+}
+
+LoopScheduleResult UndefinedVF::getScheduleStrategy(const ComputeRegion& loopRegion, vpux::AddressType memorySize,
+                                                    ArrayRef<VfStrategyRecipe> acceptedStrategies) const {
+    return buildScheduleForStrategies(loopRegion, memorySize, acceptedStrategies);
+}
+
+LoopScheduleResult UndefinedVF::buildScheduleForStrategies(const ComputeRegion& loopRegion,
+                                                           vpux::AddressType memorySize,
+                                                           ArrayRef<VfStrategyRecipe> acceptedStrategies) const {
     VPUX_THROW_WHEN(loopRegion.schedulingLoop == nullptr, "ComputeRegion has no scheduling loop");
     VPUX_THROW_UNLESS(loopRegion.schedulingLoop->type == LoopType::VF, "UndefinedVF invoked on non-VF loop type: {0}",
                       toString(loopRegion.schedulingLoop->type));
@@ -433,33 +775,45 @@ LoopScheduleResult UndefinedVF::getScheduleStrategy(const ComputeRegion& loopReg
         }
     }
 
-    // Pipelining requires mixed DPU+SHV compute in the template body.
+    // Pipelining and DPU/SHV double buffering require mixed DPU+SHV compute in the template body.
     // This is the strategy feasibility gate before allocation is attempted.
-    const bool canUsePipelining = supportsVFPipelining(loopRegion);
-    _log.trace("UndefinedVF: VF region dump (iterations={0}, memoryLimit={1}, pipeliningSupported={2})", numIterations,
-               memorySize, canUsePipelining);
+    const bool hasMixedDpuShvCompute = supportsVFPipelining(loopRegion);
+    // VF_PIPELINING alternates banks between consecutive iterations so it needs at least two of them.
+    // Separate DPU/SHV pools of double buffering are also useful within a single iteration, cross iteration
+    // parts (hoisting, odd iteration relocation) skip themselves for single iteration schedules.
+    const bool canUsePipelining = hasMixedDpuShvCompute && numIterations >= 2;
+    _log.trace(
+            "UndefinedVF: VF region dump (iterations={0}, memoryLimit={1}, mixedDpuShv={2}, pipeliningSupported={3})",
+            numIterations, memorySize, hasMixedDpuShvCompute, canUsePipelining);
 
     // Step 2 — Search best strategy.
     // Allocator callback: evaluates a recipe against the region's constraints.
     const AllocatorFn allocator = [&](const VfStrategyRecipe& recipe) {
-        // If pipelining is structurally unsupported, mark only this recipe as
+        // If a strategy is structurally unsupported, mark only this recipe as
         // infeasible and continue searching for the next strategy.
-        if (recipe.id == VPU::VFScenario::VF_PIPELINING && !canUsePipelining) {
+        if (recipe.id == VPU::VFScenario::VF_DPU_SHV_DOUBLE_BUFFERING && !hasMixedDpuShvCompute) {
             _log.trace("Strategy {0} skipped: region has no mixed DPU+SHV compute", stringifyVFScenario(recipe.id));
-            return VfAllocateResult{};
+            VfAllocateResult infeasibleResult;
+            return infeasibleResult;
+        }
+        if (recipe.id == VPU::VFScenario::VF_PIPELINING && !canUsePipelining) {
+            _log.trace("Strategy {0} skipped: needs mixed DPU+SHV compute and at least 2 iterations (iterations={1})",
+                       stringifyVFScenario(recipe.id), numIterations);
+            VfAllocateResult infeasibleResult;
+            return infeasibleResult;
         }
         return tryStrategy(recipe, loopRegion, classifier, memorySize, _log);
     };
 
-    auto outcome = runStrategySearch(allocator);
+    auto outcome = runStrategySearch(allocator, acceptedStrategies);
 
     auto& chosen = outcome.result;
-    _log.trace(
-            "UndefinedVF: strategy search result: feasible={0}, selectedStrategy={1}, peakUsed={2}, "
-            "memoryLimit={3}",
-            chosen.feasible,
-            outcome.selectedVFStrategy.has_value() ? stringifyVFScenario(outcome.selectedVFStrategy.value()) : "NONE",
-            chosen.peakUsedBytes, memorySize);
+    _log.trace("UndefinedVF: strategy search result: feasible={0}, peakUsed={1}, memoryLimit={2}", chosen.feasible,
+               chosen.peakUsedBytes, memorySize);
+    if (outcome.selectedVFStrategy.has_value()) {
+        _log.trace("UndefinedVF: Selected strategy: {0}", outcome.selectedVFStrategy.value());
+    }
+
     if (!chosen.feasible) {
         _log.warning("No feasible schedule found (MINIMAL infeasible) for region (peakUsed={0}, memoryLimit={1}). "
                      "Single-iteration fit precondition violated.",
@@ -472,6 +826,27 @@ LoopScheduleResult UndefinedVF::getScheduleStrategy(const ComputeRegion& loopReg
 
     // Step 4 — Verify.
     verifyLocalSchedule(scheduleResult);
+
+#ifdef VPUX_DEVELOPER_BUILD
+    llvm::DenseSet<mlir::Value> uniqueSpilledBuffers(chosen.spilledBuffers.begin(), chosen.spilledBuffers.end());
+    const auto requestedStrategy = loopRegion.requestedVfStrategy.empty() ? "UNKNOWN" : loopRegion.requestedVfStrategy;
+    const auto allocatedStrategy = stringifyVFScenario(outcome.selectedVFStrategy.value().id);
+    const auto& stats = chosen.stats;
+    const auto downgradedPersistent = saturatingSub(stats.persistentCandidates, stats.persistentRetained);
+    const auto loopIndex = loopRegion.vfLoopIndex == std::numeric_limits<size_t>::max()
+                                   ? std::string("UNKNOWN")
+                                   : std::to_string(loopRegion.vfLoopIndex);
+    _log.info("VF scheduling loop={0}: requested={1}, classifier={2}, "
+              "allocated={3}, iterations={4}, opsPerIteration={5}, intraIterPrefetch={6}/{7} "
+              "(cancelled={8}), spilledBuffers={9} (events={10}), persistentRetained={11}/{12} "
+              "(initiallyAdmitted={13}, downgraded={14}), hoistedComputeOps={15} "
+              "(entries={16})",
+              loopIndex, requestedStrategy, stringifyPrefetchHint(classifier.prefetchHint), allocatedStrategy,
+              numIterations, classifier.opsPerIteration, stats.intraIterPrefetched, stats.intraIterPrefetchCandidates,
+              stats.intraIterPrefetchCancelled, uniqueSpilledBuffers.size(), chosen.spilledBuffers.size(),
+              stats.persistentRetained, stats.persistentCandidates, stats.persistentInitiallyAdmitted,
+              downgradedPersistent, scheduleResult.pipelineHoistedComputeOps, scheduleResult.pipelineHoistedEntries);
+#endif
 
     return scheduleResult;
 }

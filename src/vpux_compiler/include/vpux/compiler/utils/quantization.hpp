@@ -202,6 +202,14 @@ bool isLowFpTypeQuantized(mlir::Type type);
 // Returns true if the given type is a quantized NF4 using Spec quantiles.
 bool isNF4SpecQuantized(mlir::Type type);
 
+// Innermost group size of the DynamicDequantize transposeZp layout handled by dynamic_dequantize_p00.
+constexpr int64_t TRANSPOSED_ZP_GROUP_SIZE = 64;
+
+// Returns true for the DynamicDequantize transposeZp layout: U2 input [1,G,T,64], F16 scale [1,G,T,1],
+// U2 zero point [1,T,G,1] and F16 output.
+bool isTransposedU2ZpLayout(ShapeRef inputShape, mlir::Type inputElemType, ShapeRef scaleShape,
+                            mlir::Type scaleElemType, ShapeRef zpShape, mlir::Type zpElemType, mlir::Type dstElemType);
+
 /// Returns whether lowVals and highVals represet correct quantization range
 /// specified by quantization levels and sign.
 template <typename Range>

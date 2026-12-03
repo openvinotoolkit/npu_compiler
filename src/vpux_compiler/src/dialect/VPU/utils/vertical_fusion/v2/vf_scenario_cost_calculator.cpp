@@ -6,6 +6,7 @@
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vf_scenario_cost_calculator.hpp"
 #include "vpux/compiler/dialect/IE/utils/slice_utils.hpp"
 #include "vpux/compiler/dialect/VPU/IR/attributes.hpp"
+#include "vpux/compiler/dialect/VPU/IR/ops_interfaces.hpp"
 #include "vpux/compiler/dialect/VPU/utils/hash_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/tile_utils.hpp"
@@ -16,7 +17,9 @@
 #include <llvm/ADT/SmallPtrSet.h>
 
 #include <cmath>
+#include <map>
 #include <numeric>
+#include <set>
 
 // Experimental number for the VF internal slice copy cost ratio
 static constexpr double VF_INTERNAL_SLICE_DMA_COST_RATIO = 0.6;
@@ -150,6 +153,20 @@ bool hasPrefetchedDMA(mlir::Operation* operation, int64_t operandIdx, VFConfig& 
     return config.getSubgraph() != nullptr
                    ? getVFBlockArgument(operand) == getVFBlockArgument(nceOp.getWeightsOperand())
                    : operand == nceOp.getWeightsOperand();
+}
+
+/**
+ * @brief Checks if the tile of SW operation is executed by DMA, see SWOpInterface::supportTileLoweringAsDMA.
+ */
+bool isTileLoweredAsDMA(mlir::Operation* operation, const VPUNNCostParameters& parameters) {
+    auto swOp = mlir::dyn_cast<VPU::SWOpInterface>(operation);
+    if (swOp == nullptr) {
+        return false;
+    }
+    if (parameters._tiling.empty() || parameters._operandsTiling.empty() || parameters._operandsTiling[0].empty()) {
+        return swOp.supportLoweringAsDMA();
+    }
+    return swOp.supportTileLoweringAsDMA(parameters._operandsTiling[0][0], parameters._tiling[0]);
 }
 
 }  // namespace
@@ -510,7 +527,8 @@ SmallVector<TimelineInterval> PerformanceVFScenarioCostCalculator::getTimeInterv
             StrategyCost outputCost = 0;
             StrategyCost correctedOutputCost = 0;
             if (llvm::find(context.config.getOutputs(), operation) != context.config.getOutputs().end() &&
-                context.tilesNumber > 1) {
+                context.tilesNumber > 1 &&
+                isFinalOutputTile(operation, context.tilingInfo, checked_cast<size_t>(index))) {
                 outputCost = context.costFunction->getSpillingTypeCost(
                         context.config
                                 .getOperationTypes(operation, parameters._tiling[0], parameters._operandsTiling[0])
@@ -576,6 +594,12 @@ StrategyCost PipeliningVFScenarioCostCalculator::calculate(VFScenarioCostCalcula
 }
 
 VFPipelineContainer PipeliningVFScenarioCostCalculator::getPipelining(VFScenarioCostCalculationContext& context) const {
+    // VF with operations tiled over a subset of VF tiling dims is executed chain by chain inside the group of tiles
+    if (hasRepeatedTiles(context.config.getVFOperations().getArrayRef(), context.tilingInfo,
+                         checked_cast<size_t>(context.tilesNumber))) {
+        return getGroupedPipelining(context);
+    }
+
     auto operations = context.config.getVFOperations().getArrayRef();
     auto pipelinedStructure = VFPipelineContainer(dmaPrefetchingEnabled);
     ParentVFTilingInfoCache parentVFTilingInfoCache;
@@ -604,7 +628,8 @@ VFPipelineContainer PipeliningVFScenarioCostCalculator::getPipelining(VFScenario
     }
 
     auto addOutputSpill = [&](mlir::Operation* operation, int64_t index, const VPUNNCostParameters& costParameters) {
-        if (llvm::find(context.config.getOutputs(), operation) == context.config.getOutputs().end()) {
+        if (llvm::find(context.config.getOutputs(), operation) == context.config.getOutputs().end() ||
+            !isFinalOutputTile(operation, context.tilingInfo, checked_cast<size_t>(index))) {
             return;
         }
         VPUX_THROW_WHEN(costParameters._tiling.empty() || costParameters._operandsTiling.empty(),
@@ -692,6 +717,269 @@ VFPipelineContainer PipeliningVFScenarioCostCalculator::getPipelining(VFScenario
         pipelinedStructure.addOperation(operation, tileIdx, isolatedCost);
         addOutputSpill(operation, tileIdx, costParameters);
         ++executedOpSize;
+    }
+    return pipelinedStructure;
+}
+
+VFPipelineContainer PipeliningVFScenarioCostCalculator::getGroupedPipelining(
+        VFScenarioCostCalculationContext& context) const {
+    const auto tilesNumber = checked_cast<size_t>(context.tilesNumber);
+    const auto operations =
+            getChainMajorOrder(context.config.getVFOperations().getArrayRef(), context.config.getOutputs());
+    const auto repeatedTiles = getRepeatedTilesMask(operations, context.tilingInfo, tilesNumber);
+    auto pipelinedStructure = VFPipelineContainer(dmaPrefetchingEnabled);
+
+    DenseMap<mlir::Operation*, size_t> opIndices;
+    for (auto item : operations | indexed) {
+        opIndices[item.value()] = item.index();
+    }
+    const auto isRepeatedTile = [&](size_t opIdx, size_t tileIdx) {
+        return repeatedTiles[opIdx][tileIdx];
+    };
+    SmallVector<bool> isGroupInvariant(operations.size(), false);
+    for (auto opIdx : irange(operations.size())) {
+        isGroupInvariant[opIdx] = llvm::is_contained(repeatedTiles[opIdx], true);
+    }
+
+    // group of tiles [first, second) shares the output tiles of group invariant operations
+    SmallVector<std::pair<size_t, size_t>> groups;
+    for (auto tileIdx : irange(tilesNumber)) {
+        const auto isGroupStart = tileIdx == 0 || llvm::any_of(irange(operations.size()), [&](size_t opIdx) {
+                                      return isGroupInvariant[opIdx] && !isRepeatedTile(opIdx, tileIdx);
+                                  });
+        if (isGroupStart) {
+            if (!groups.empty()) {
+                groups.back().second = tileIdx;
+            }
+            groups.push_back({tileIdx, tilesNumber});
+        }
+    }
+
+    // stage - group invariant producers of one chain followed by its consumers
+    struct Stage {
+        SmallVector<size_t> producers;
+        SmallVector<size_t> consumers;
+    };
+    SmallVector<Stage> stages;
+    for (auto opIdx : irange(operations.size())) {
+        if (isGroupInvariant[opIdx]) {
+            if (stages.empty() || !stages.back().consumers.empty()) {
+                stages.emplace_back();
+            }
+            stages.back().producers.push_back(opIdx);
+        } else {
+            if (stages.empty()) {
+                stages.emplace_back();
+            }
+            stages.back().consumers.push_back(opIdx);
+        }
+    }
+
+    auto getIsolatedCost = [&](mlir::Operation* operation, const VPUNNCostParameters& costParameters) {
+        auto isolatedCost = getStrategyCost(context.config, operation, context.costFunction, costParameters);
+        if (isolatedCost >= VPU::INVALID_COST_BASE) {
+            context.log.trace("Op {0} has invalid cost {1}, force to {2}", operation->getLoc(), isolatedCost,
+                              VPU::UNIT_COST);
+            isolatedCost = VPU::UNIT_COST;
+        }
+        // the operation has to be presented in the timeline
+        return std::max<StrategyCost>(isolatedCost, VPU::UNIT_COST);
+    };
+
+    auto addOutputSpill = [&](mlir::Operation* operation, int64_t index, const VPUNNCostParameters& costParameters) {
+        if (!llvm::is_contained(context.config.getOutputs(), operation) ||
+            !isFinalOutputTile(operation, context.tilingInfo, checked_cast<size_t>(index))) {
+            return;
+        }
+        const auto& opTypes = context.config.getOperationTypes(operation, costParameters._tiling[0],
+                                                               costParameters._operandsTiling[0]);
+        VPUX_THROW_WHEN(opTypes.empty(), "getOperationTypes returned empty for operation {0} at {1}",
+                        operation->getName(), operation->getLoc());
+        auto spillCost = context.costFunction->getSpillingTypeCost(opTypes.back(), DmaDirectionType::CMX_TO_DDR,
+                                                                   costParameters._tiling[0].axis);
+        pipelinedStructure.addDMA(operation, index, spillCost, true);
+    };
+
+    // VF inputs are loaded when their tile changes, e.g. activation of Convolution for each tile,
+    // weights table once per group
+    std::map<std::pair<mlir::Operation*, size_t>, std::pair<Shape, Shape>> lastLoadedTiles;
+    const auto getInputsLoadCost = [&](mlir::Operation* operation, const VPUNNCostParameters& costParameters) {
+        StrategyCost loadCost = 0;
+        const auto& operandsTiles = costParameters._operandsTiling[0];
+        SmallVector<NDTypeInterface> operationTypes;
+        for (auto operandIdx : irange(std::min<size_t>(operation->getNumOperands(), operandsTiles.size()))) {
+            auto operand = operation->getOperand(operandIdx);
+            auto* producer = operand.getDefiningOp();
+            if (producer != nullptr && context.config.getVFOperations().contains(producer)) {
+                continue;
+            }
+            const auto& operandTile = operandsTiles[operandIdx];
+            auto loadedTile = std::make_pair(operandTile.offsets, operandTile.shape);
+            auto& lastLoadedTile = lastLoadedTiles[{operation, operandIdx}];
+            if (lastLoadedTile == loadedTile) {
+                continue;
+            }
+            lastLoadedTile = std::move(loadedTile);
+            if (operationTypes.empty()) {
+                operationTypes = to_small_vector(context.config.getOperationTypes(operation, costParameters._tiling[0],
+                                                                                  costParameters._operandsTiling[0]));
+            }
+            if (operandIdx >= operationTypes.size()) {
+                continue;
+            }
+            loadCost += context.costFunction->getSpillingTypeCost(operationTypes[operandIdx],
+                                                                  DmaDirectionType::DDR_TO_CMX, operandTile.axis);
+        }
+        return loadCost;
+    };
+
+    SmallVector<SmallVector<bool>> emitted(operations.size(), SmallVector<bool>(tilesNumber, false));
+    const auto emit = [&](size_t opIdx, size_t tileIdx) {
+        if (emitted[opIdx][tileIdx] || isRepeatedTile(opIdx, tileIdx)) {
+            return;
+        }
+        emitted[opIdx][tileIdx] = true;
+        auto* operation = operations[opIdx];
+        if (!context.tilingInfo->getRef(operation, tileIdx).has_value()) {
+            return;
+        }
+
+        if (mlir::isa<VPU::TilingViewLikeOpInterface>(operation)) {
+            auto copyCost =
+                    getViewLikeOpDMACost(operation, context.config, context.tilingInfo, tileIdx, context.costFunction);
+            if (copyCost.has_value()) {
+                pipelinedStructure.addDMA(operation, tileIdx, copyCost.value());
+            }
+            return;
+        }
+
+        // result of the producer is reused from the first tile of the group, the producer is kept in the timeline
+        // to map its result for the tile when VF is unrolled
+        for (auto operand : operation->getOperands()) {
+            auto* producer = getVFComputeProducer(operand, context.config);
+            if (producer == nullptr) {
+                continue;
+            }
+            const auto producerIdx = opIndices.lookup(producer);
+            if (isRepeatedTile(producerIdx, tileIdx) && !emitted[producerIdx][tileIdx]) {
+                emitted[producerIdx][tileIdx] = true;
+                pipelinedStructure.addTimelineMarker(producer, tileIdx);
+            }
+        }
+
+        const auto costParameters = fillInCostParam(operation, context.tilingInfo, tileIdx);
+        const auto loadCost = getInputsLoadCost(operation, costParameters);
+        if (isTileLoweredAsDMA(operation, costParameters)) {
+            // the DMA reads the input and writes the result, it replaces the load of the input
+            auto dmaCost = loadCost;
+            if (dmaCost == 0) {
+                const auto& opTypes = context.config.getOperationTypes(operation, costParameters._tiling[0],
+                                                                       costParameters._operandsTiling[0]);
+                dmaCost = context.costFunction->getSpillingTypeCost(opTypes.back(), DmaDirectionType::CMX_TO_CMX,
+                                                                    costParameters._tiling[0].axis);
+            }
+            const auto isInput = llvm::is_contained(context.config.getInputs(), operation);
+            pipelinedStructure.addDMAOperation(operation, tileIdx, std::max<StrategyCost>(dmaCost, 1), isInput);
+        } else {
+            pipelinedStructure.addPrefetchDMA(operation, tileIdx, loadCost);
+            pipelinedStructure.addOperation(operation, tileIdx, getIsolatedCost(operation, costParameters));
+        }
+        addOutputSpill(operation, tileIdx, costParameters);
+    };
+
+    // CMX of the operation tile, the size of operands produced by group invariant operations is returned separately,
+    // these operands are shared by all tiles of the group
+    struct TileCMX {
+        Byte total = Byte(0);
+        Byte groupInvariant = Byte(0);
+    };
+    const auto getTileCMX = [&](size_t opIdx, size_t tileIdx) {
+        TileCMX tileCMX;
+        auto* operation = operations[opIdx];
+        if (mlir::isa<VPU::TilingViewLikeOpInterface>(operation) || VPU::isPureViewOp(operation) ||
+            !context.tilingInfo->getRef(operation, tileIdx).has_value()) {
+            return tileCMX;
+        }
+        const auto costParameters = fillInCostParam(operation, context.tilingInfo, tileIdx);
+        const auto& outputTile = costParameters._tiling[0];
+        const auto& operandsTiles = costParameters._operandsTiling[0];
+        tileCMX.total = context.config.getOperationRequiredCMX(operation, outputTile, operandsTiles);
+        const auto& operationTypes = context.config.getOperationTypes(operation, outputTile, operandsTiles);
+        for (auto operandIdx : irange(std::min<size_t>(operation->getNumOperands(), operationTypes.size()))) {
+            auto* producer = getVFComputeProducer(operation->getOperand(operandIdx), context.config);
+            if (producer != nullptr && isGroupInvariant[opIndices.lookup(producer)]) {
+                tileCMX.groupInvariant += operationTypes[operandIdx].getTotalAllocSize();
+            }
+        }
+        return tileCMX;
+    };
+
+    // Producers of the next stage are executed in parallel with the consumers of the current one only when their
+    // buffers fit into CMX together with the double buffered tiles of the consumers. Otherwise the scheduler
+    // postpones the producers until the consumers release CMX.
+    const auto cmxThreshold = getTotalCMXFragmentationAwareSize(operations.front());
+    const auto canOverlapProducers = [&](ArrayRef<size_t> consumers, size_t consumerTile, ArrayRef<size_t> producers,
+                                         size_t producerTile) {
+        int64_t consumersSize = 0;
+        for (auto opIdx : consumers) {
+            const auto tileCMX = getTileCMX(opIdx, consumerTile);
+            const auto notSharedSize = std::max<int64_t>(tileCMX.total.count() - tileCMX.groupInvariant.count(), 0);
+            consumersSize = std::max(consumersSize, 2 * notSharedSize + tileCMX.groupInvariant.count());
+        }
+        int64_t producersSize = 0;
+        for (auto opIdx : producers) {
+            producersSize += getTileCMX(opIdx, producerTile).total.count();
+        }
+        const auto fits = consumersSize + producersSize <= cmxThreshold.count();
+        context.log.trace("Producers of tile {0} {1} in parallel with consumers of tile {2}: {3} + {4} bytes, CMX {5}",
+                          producerTile, fits ? "are executed" : "are postponed", consumerTile, producersSize,
+                          consumersSize, cmxThreshold.count());
+        return fits;
+    };
+
+    for (auto groupIdx : irange(groups.size())) {
+        const auto groupStart = groups[groupIdx].first;
+        const auto groupEnd = groups[groupIdx].second;
+        for (auto stageIdx : irange(stages.size())) {
+            const auto& stage = stages[stageIdx];
+            // the producers postponed by canOverlapProducers wait for the previous tile to release CMX
+            const auto isPostponed = llvm::any_of(stage.producers, [&](size_t opIdx) {
+                return !emitted[opIdx][groupStart] && !isRepeatedTile(opIdx, groupStart);
+            });
+            if (isPostponed && (stageIdx > 0 || groupIdx > 0)) {
+                const auto previousTile = stageIdx > 0 ? groupEnd - 1 : groupStart - 1;
+                if (auto previousEnd = pipelinedStructure.getLastIntervalEnd(previousTile)) {
+                    pipelinedStructure.setTileStart(groupStart, previousEnd.value());
+                }
+            }
+            for (auto tileIdx = groupStart; tileIdx < groupEnd; ++tileIdx) {
+                for (auto opIdx : stage.producers) {
+                    emit(opIdx, tileIdx);
+                }
+                for (auto opIdx : stage.consumers) {
+                    emit(opIdx, tileIdx);
+                }
+                if (tileIdx != groupStart) {
+                    continue;
+                }
+                // producers of the next stage are executed in parallel with the consumers of the current one
+                ArrayRef<size_t> nextProducers;
+                size_t nextTile = 0;
+                if (stageIdx + 1 < stages.size()) {
+                    nextProducers = stages[stageIdx + 1].producers;
+                    nextTile = groupStart;
+                } else if (groupIdx + 1 < groups.size()) {
+                    nextProducers = stages.front().producers;
+                    nextTile = groups[groupIdx + 1].first;
+                }
+                if (nextProducers.empty() || !canOverlapProducers(stage.consumers, tileIdx, nextProducers, nextTile)) {
+                    continue;
+                }
+                for (auto opIdx : nextProducers) {
+                    emit(opIdx, nextTile);
+                }
+            }
+        }
     }
     return pipelinedStructure;
 }
@@ -864,7 +1152,8 @@ StrategyCost PowerVFScenarioCostCalculator::calculate(VFScenarioCostCalculationC
                         return type.getTotalAllocSize().count();
                     },
                     costParameters, isInput, context.tilingInfo, index, parentVFTilingInfoCache);
-            if (outputSet.contains(operation)) {
+            if (outputSet.contains(operation) &&
+                isFinalOutputTile(operation, context.tilingInfo, checked_cast<size_t>(index))) {
                 powerCost += config.getOperationTypes(operation, costParameters._tiling[0],
                                                       costParameters._operandsTiling[0])
                                      .back()

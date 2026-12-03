@@ -80,11 +80,12 @@ VPU::DistributionInfo getNCEExplicitDistributionInfo(
 VPU::DistributionInfo getConcatExplicitDistributedNative(ShapeRef shape, VPU::DistributionMode distributionMode,
                                                          ArrayRef<int64_t> numTiles, int64_t numClusters,
                                                          ArrayRef<int64_t> alignment, bool uniformDistributedSegments,
-                                                         const vpux::VPU::OverlapDistributionParams& overlapParams);
+                                                         const vpux::VPU::OverlapDistributionParams& overlapParams,
+                                                         mlir::MLIRContext* ctx);
 
 VPU::DistributionInfo getExplicitDistrNativeForSliceLikeOps(
         const VPU::DistributionInfo& distributionWithProperAlignment, ArrayRef<int64_t> sliceShape,
-        ArrayRef<int64_t> originShape);
+        ArrayRef<int64_t> originShape, mlir::MLIRContext* ctx);
 
 VPU::DistributionInfo getSegmentedExplicitDistrNativeForSliceLikeOps(const VPU::DistributionInfo& distribution,
                                                                      ArrayRef<int64_t> sliceOutputShape,
@@ -92,10 +93,11 @@ VPU::DistributionInfo getSegmentedExplicitDistrNativeForSliceLikeOps(const VPU::
 
 DistributionInfo getNonOverlappedDistributedNative(ShapeRef shape, VPU::DistributionMode distrMode,
                                                    ArrayRef<int64_t> numTiles, int64_t numClusters,
-                                                   ArrayRef<int64_t> alignment, bool uniformDistributedSegments);
+                                                   ArrayRef<int64_t> alignment, bool uniformDistributedSegments,
+                                                   mlir::MLIRContext* ctx);
 
 VPU::DistributionInfo getConcatExplicitDistributedNativeForNewShape(const VPU::DistributionInfo& originDistribution,
-                                                                    vpux::ShapeRef newShape);
+                                                                    vpux::ShapeRef newShape, mlir::MLIRContext* ctx);
 
 DistributionInfoAttr getExplicitDistrAttrForActualDataFromSparseType(mlir::Type origType);
 

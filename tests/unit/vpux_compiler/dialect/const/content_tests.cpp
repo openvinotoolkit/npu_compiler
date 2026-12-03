@@ -1043,6 +1043,28 @@ TEST_F(MLIR_ConstContentAttrTest, CastElemTypeSubByte) {
     }
 }
 
+// Unpacked unsigned storage may hold bytes above INT8_MAX (e.g. 0x88 written by fillWithZero for a quantile zero
+// index of 8); packing must keep their low bits instead of zeroing the buffer.
+TEST_F(MLIR_ConstContentAttrTest, CopyToSubByte_UnsignedStorageAboveInt8Max) {
+    const auto baseType =
+            mlir::RankedTensorType::get({8}, mlir::IntegerType::get(&ctx, 8, mlir::IntegerType::Unsigned));
+    const auto vals = std::vector<uint8_t>{0, 1, 2, 3, 0x88, 0x88, 0x88, 0x88};
+    const auto baseAttr = Const::createConstContent(baseType, ArrayRef(vals));
+
+    Const::ContentSetup baseContentAttrSetup(baseAttr, baseType);
+    auto contentAttrSetup = baseContentAttrSetup.castElemType(getUInt4Type(&ctx));
+
+    auto contentAttr = Const::ContentAttr::get(baseAttr, std::move(contentAttrSetup));
+    const auto content = contentAttr.fold();
+    ASSERT_FALSE(content.isSplat());
+
+    std::vector<uint8_t> buf(vals.size() / 2, 0xFF);
+    content.copyTo(MutableArrayRef(reinterpret_cast<char*>(buf.data()), buf.size()));
+
+    const auto expected = std::vector<uint8_t>{0x10, 0x32, 0x88, 0x88};
+    EXPECT_EQ(buf, expected);
+}
+
 struct MLIR_ConstContentAttrTest_Rescale : testing::TestWithParam<std::tuple<std::vector<float>, std::vector<float>>> {
     MLIR_ConstContentAttrTest_Rescale() {
         ctx.appendDialectRegistry(registry);
@@ -1186,6 +1208,103 @@ TEST_F(MLIR_ConstContentAttrTest, Dequantize) {
     for (size_t i = 0; i < contentVals.size(); ++i) {
         const auto choice = (static_cast<int>(i) % 3) - 1;
         EXPECT_FLOAT_EQ(contentVals[i], static_cast<float>(choice));
+    }
+}
+
+TEST_F(MLIR_ConstContentAttrTest, DequantizeQuantileWithSignedStorage) {
+    ctx.loadDialect<mlir::quant::QuantDialect>();
+
+    const auto baseType = mlir::RankedTensorType::get({2, 16}, getSInt8Type(&ctx));
+    const SmallVector<int8_t> indexes{0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1};
+    const SmallVector<double> quantiles{15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30};
+    std::vector<int8_t> values(baseType.getNumElements());
+    for (size_t index = 0; index < values.size(); ++index) {
+        values[index] = indexes[index % indexes.size()];
+    }
+    const auto baseAttr = Const::createConstContent(baseType, ArrayRef(values));
+    const auto quantileType = mlir::quant::QuantileType::get(&ctx, getUInt4Type(&ctx), getSInt8Type(&ctx), quantiles);
+
+    for (const auto perAxis : {false, true}) {
+        SCOPED_TRACE(perAxis);
+        mlir::quant::QuantizedType quantType;
+        if (perAxis) {
+            quantType = mlir::quant::UniformQuantizedPerAxisType::get(0, quantileType, mlir::Float32Type::get(&ctx),
+                                                                      {0.125, 0.25}, {0, 0}, 0, 0, 15);
+        } else {
+            quantType = mlir::quant::UniformQuantizedType::get(0, quantileType, mlir::Float32Type::get(&ctx), 0.125, 0,
+                                                               0, 15);
+        }
+        Const::ContentSetup setup(baseAttr, baseType);
+        auto contentSetup = setup.castElemType(getSInt4Type(&ctx)).castElemType(quantType).dequantize();
+        const auto content = Const::ContentAttr::get(baseAttr, std::move(contentSetup)).fold();
+        const auto actual = content.getValues<float>();
+        ASSERT_EQ(actual.size(), values.size());
+        for (size_t index = 0; index < values.size(); ++index) {
+            const auto scale = perAxis && index >= quantiles.size() ? 0.25f : 0.125f;
+            EXPECT_FLOAT_EQ(actual[index], static_cast<float>(quantiles[index % quantiles.size()]) * scale);
+        }
+    }
+}
+
+TEST_F(MLIR_ConstContentAttrTest, DequantizeQuantileWithNarrowStorageRange) {
+    ctx.loadDialect<mlir::quant::QuantDialect>();
+
+    const auto baseType = mlir::RankedTensorType::get({2, 4}, getSInt8Type(&ctx));
+    const std::vector<int8_t> values{-8, -1, 0, 7, -8, -1, 0, 7};
+    const auto baseAttr = Const::createConstContent(baseType, ArrayRef(values));
+    const SmallVector<double> quantiles{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const auto quantileType =
+            mlir::quant::QuantileType::get(&ctx, getSInt8Type(&ctx), getUInt4Type(&ctx), quantiles, -8, 7);
+
+    for (const auto perAxis : {false, true}) {
+        SCOPED_TRACE(perAxis);
+        mlir::quant::QuantizedType quantType;
+        if (perAxis) {
+            quantType = mlir::quant::UniformQuantizedPerAxisType::get(mlir::quant::QuantizationFlags::Signed,
+                                                                      quantileType, mlir::Float32Type::get(&ctx),
+                                                                      {0.125, 0.25}, {1, 2}, 0, -8, 7);
+        } else {
+            quantType = mlir::quant::UniformQuantizedType::get(mlir::quant::QuantizationFlags::Signed, quantileType,
+                                                               mlir::Float32Type::get(&ctx), 0.125, 1, -8, 7);
+        }
+        Const::ContentSetup setup(baseAttr, baseType);
+        auto contentSetup = setup.castElemType(quantType).dequantize();
+        const auto content = Const::ContentAttr::get(baseAttr, std::move(contentSetup)).fold();
+        const auto actual = content.getValues<float>();
+        const std::vector<float> lookupValues{8, 15, 0, 7, 8, 15, 0, 7};
+        ASSERT_EQ(actual.size(), lookupValues.size());
+        for (size_t index = 0; index < actual.size(); ++index) {
+            const auto scale = perAxis && index >= 4 ? 0.25f : 0.125f;
+            const auto zeroPoint = perAxis && index >= 4 ? 2.0f : 1.0f;
+            EXPECT_FLOAT_EQ(actual[index], (lookupValues[index] - zeroPoint) * scale);
+        }
+    }
+}
+
+TEST_F(MLIR_ConstContentAttrTest, DequantizeQuantileWithUnsupportedLutSize) {
+    ctx.loadDialect<mlir::quant::QuantDialect>();
+
+    const auto baseType = mlir::RankedTensorType::get({2, 1}, getSInt8Type(&ctx));
+    const std::vector<int8_t> values{-1, 0};
+    const auto baseAttr = Const::createConstContent(baseType, ArrayRef(values));
+    const auto quantileType =
+            mlir::quant::QuantileType::get(&ctx, getSInt8Type(&ctx), getUInt4Type(&ctx), {0, 1, 2}, -1, 1);
+
+    for (const auto perAxis : {false, true}) {
+        SCOPED_TRACE(perAxis);
+        mlir::quant::QuantizedType quantType;
+        if (perAxis) {
+            quantType = mlir::quant::UniformQuantizedPerAxisType::get(mlir::quant::QuantizationFlags::Signed,
+                                                                      quantileType, mlir::Float32Type::get(&ctx),
+                                                                      {1.0, 1.0}, {0, 0}, 0, -1, 1);
+        } else {
+            quantType = mlir::quant::UniformQuantizedType::get(mlir::quant::QuantizationFlags::Signed, quantileType,
+                                                               mlir::Float32Type::get(&ctx), 1.0, 0, -1, 1);
+        }
+        Const::ContentSetup setup(baseAttr, baseType);
+        auto contentSetup = setup.castElemType(quantType).dequantize();
+        const auto contentAttr = Const::ContentAttr::get(baseAttr, std::move(contentSetup));
+        EXPECT_ANY_THROW(contentAttr.fold());
     }
 }
 

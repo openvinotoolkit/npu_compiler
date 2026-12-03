@@ -1584,3 +1584,23 @@ func.func @ApplyTilingErfInv(%arg0: tensor<1x1024x1x4096xf16>) -> tensor<1x1024x
 
     // CHECK:       return [[OUTPUT]] : tensor<1x1024x1x4096xf16>
 }
+
+// -----
+
+// CHECK-LABEL: @MixedNestedTiling
+func.func @MixedNestedTiling(%input0: tensor<1x16x8x8xf32>, %input1: tensor<1x16x8x8xf32>)
+        -> (tensor<1x16x8x8xf16>, tensor<1x16x8x8xf16>, tensor<1x16x8x8xf16>, tensor<1x16x8x8xf16>, tensor<1x16x8x8xf16>) {
+    %split = VPU.Convert(%input0) {dstElemType = f16, loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 0>}, tilingStrategy = [1, 2, 1, 1], tiling_loop_index = 7 : i64} : tensor<1x16x8x8xf32> -> tensor<1x16x8x8xf16>
+    %split_peer = VPU.Convert(%input1) {dstElemType = f16, loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 0>}, tilingStrategy = [1, 2, 1, 1], tiling_loop_index = 7 : i64} : tensor<1x16x8x8xf32> -> tensor<1x16x8x8xf16>
+    %unsplit = VPU.Convert(%input0) {dstElemType = f16, loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 2>}, tiling_loop_index = 7 : i64} : tensor<1x16x8x8xf32> -> tensor<1x16x8x8xf16>
+    %no_op = VPU.Convert(%input1) {dstElemType = f16, loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 3>}, tilingStrategy = [1, 1, 1, 1], tiling_loop_index = 7 : i64} : tensor<1x16x8x8xf32> -> tensor<1x16x8x8xf16>
+    %other_group = VPU.Convert(%input1) {dstElemType = f16, loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 2>}, tiling_loop_index = 8 : i64} : tensor<1x16x8x8xf32> -> tensor<1x16x8x8xf16>
+    return %split, %split_peer, %unsplit, %no_op, %other_group : tensor<1x16x8x8xf16>, tensor<1x16x8x8xf16>, tensor<1x16x8x8xf16>, tensor<1x16x8x8xf16>, tensor<1x16x8x8xf16>
+    // CHECK: VPU.Convert{{.*}}loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 0>}{{.*}}tiling_loop_index = 7 : i64
+    // CHECK: VPU.Convert{{.*}}loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 2>}{{.*}}tiling_loop_index = 7 : i64
+    // CHECK: VPU.Convert{{.*}}loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 0>}{{.*}}tiling_loop_index = 7 : i64
+    // CHECK: VPU.Convert{{.*}}loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 2>}{{.*}}tiling_loop_index = 7 : i64
+    // CHECK: VPU.Convert{{.*}}loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 3>}{{.*}}tiling_loop_index = 7 : i64
+    // CHECK: VPU.Convert{{.*}}loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 6>}{{.*}}tiling_loop_index = 7 : i64
+    // CHECK: VPU.Convert{{.*}}loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 2>}{{.*}}tiling_loop_index = 8 : i64
+}

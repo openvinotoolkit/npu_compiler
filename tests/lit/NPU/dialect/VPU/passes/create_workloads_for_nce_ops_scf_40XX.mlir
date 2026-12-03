@@ -546,3 +546,95 @@ func.func @MatMulInsideForall(
     // CHECK:         VPU.NCE.MatMul
     // CHECK:           VPU.DPU.Workload inOffsets [0, 0, 0, 0, 0] inSizes [1, 1, 16, 4, 1] outOffsets [0, 0, 0, 0, 0] outSizes [1, 1, 32, 4, 1] pad [0, 0, 0, 0] <CUBOID_16x16> attributes {cluster_id = 0 : i64}
 }
+
+// -----
+
+#GNHWC = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d3, d4, d2)>
+
+config.PipelineOptions @Options {
+    config.Option @config.OptimizationLevel : 3 : i64
+}
+
+// CHECK-LABEL: @GroupedMatMulSelectsFourBySixteenForSinglePosition
+func.func @GroupedMatMulSelectsFourBySixteenForSinglePosition(
+        %input: tensor<280x1x64x1x1xf16, {order = #GNHWC}>,
+        %weights: tensor<280x5120x64x1x1xf16, {order = #GNHWC}>)
+        -> tensor<280x1x5120x1x1xf16, {order = #GNHWC}> {
+    %initial = tensor.empty() : tensor<280x1x5120x1x1xf16, {order = #GNHWC}>
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %result = scf.for %iv = %c0 to %c1 step %c1 iter_args(%out = %initial) -> (tensor<280x1x5120x1x1xf16, {order = #GNHWC}>) {
+        %0 = VPU.NCE.MatMul(%input, %weights) rawFilterShape [280, 5120, 64, 1, 1] {
+            resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+            ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64, prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64>,
+            pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
+            strides = [1, 1]
+        } : tensor<280x1x64x1x1xf16, {order = #GNHWC}>, tensor<280x5120x64x1x1xf16, {order = #GNHWC}> -> tensor<280x1x5120x1x1xf16, {order = #GNHWC}>
+        scf.yield %0 : tensor<280x1x5120x1x1xf16, {order = #GNHWC}>
+    }
+    return %result : tensor<280x1x5120x1x1xf16, {order = #GNHWC}>
+
+    // CHECK:       VPU.NCE.MatMul
+    // CHECK:       VPU.DPU.Workload inOffsets [0, 0, 0, 0, 0] inSizes [280, 1, 64, 1, 1] outOffsets [0, 0, 0, 0, 0] outSizes [280, 1, 5120, 1, 1] pad [0, 0, 0, 0] <CUBOID_4x16>
+}
+
+// -----
+
+#GNHWC = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d3, d4, d2)>
+
+config.PipelineOptions @Options {
+  config.Option @config.OptimizationLevel : 2 : i64
+}
+
+// CHECK-LABEL: @GroupedMatMulPreservesSixteenBySixteenAtO2
+func.func @GroupedMatMulPreservesSixteenBySixteenAtO2(
+        %input: tensor<280x1x64x1x1xf16, {order = #GNHWC}>,
+        %weights: tensor<280x5120x64x1x1xf16, {order = #GNHWC}>)
+        -> tensor<280x1x5120x1x1xf16, {order = #GNHWC}> {
+    %initial = tensor.empty() : tensor<280x1x5120x1x1xf16, {order = #GNHWC}>
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %result = scf.for %iv = %c0 to %c1 step %c1 iter_args(%out = %initial) -> (tensor<280x1x5120x1x1xf16, {order = #GNHWC}>) {
+        %0 = VPU.NCE.MatMul(%input, %weights) rawFilterShape [280, 5120, 64, 1, 1] {
+            resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+            ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64, prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64>,
+            pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
+            strides = [1, 1]
+        } : tensor<280x1x64x1x1xf16, {order = #GNHWC}>, tensor<280x5120x64x1x1xf16, {order = #GNHWC}> -> tensor<280x1x5120x1x1xf16, {order = #GNHWC}>
+        scf.yield %0 : tensor<280x1x5120x1x1xf16, {order = #GNHWC}>
+    }
+    return %result : tensor<280x1x5120x1x1xf16, {order = #GNHWC}>
+
+    // CHECK: VPU.DPU.Workload inOffsets [0, 0, 0, 0, 0] inSizes [280, 1, 64, 1, 1] outOffsets [0, 0, 0, 0, 0] outSizes [280, 1, 5120, 1, 1] pad [0, 0, 0, 0] <CUBOID_16x16>
+}
+
+// -----
+
+#GNHWC = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d3, d4, d2)>
+
+config.PipelineOptions @Options {
+  config.Option @config.OptimizationLevel : 3 : i64
+}
+
+// CHECK-LABEL: @GroupedMatMulPreservesSixteenBySixteenForMultipleColumns
+func.func @GroupedMatMulPreservesSixteenBySixteenForMultipleColumns(
+        %input: tensor<2x1x64x1x2xf16, {order = #GNHWC}>,
+        %weights: tensor<2x480x64x1x1xf16, {order = #GNHWC}>)
+        -> tensor<2x1x480x1x2xf16, {order = #GNHWC}> {
+    %initial = tensor.empty() : tensor<2x1x480x1x2xf16, {order = #GNHWC}>
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %result = scf.for %iv = %c0 to %c1 step %c1 iter_args(%out = %initial) -> (tensor<2x1x480x1x2xf16, {order = #GNHWC}>) {
+        %0 = VPU.NCE.MatMul(%input, %weights) rawFilterShape [2, 480, 64, 1, 1] {
+            resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+            ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64, prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64>,
+            pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
+            strides = [1, 1]
+        } : tensor<2x1x64x1x2xf16, {order = #GNHWC}>, tensor<2x480x64x1x1xf16, {order = #GNHWC}> -> tensor<2x1x480x1x2xf16, {order = #GNHWC}>
+        scf.yield %0 : tensor<2x1x480x1x2xf16, {order = #GNHWC}>
+    }
+    return %result : tensor<2x1x480x1x2xf16, {order = #GNHWC}>
+
+    // CHECK:       VPU.NCE.MatMul
+    // CHECK:       VPU.DPU.Workload inOffsets [0, 0, 0, 0, 0] inSizes [2, 1, 64, 1, 2] outOffsets [0, 0, 0, 0, 0] outSizes [2, 1, 480, 1, 2] pad [0, 0, 0, 0] <CUBOID_16x16>
+}

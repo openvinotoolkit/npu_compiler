@@ -79,13 +79,14 @@ mlir::Value reduceWeightsConstant(VPUIP::NCEClusterTaskOp nceOp, VPUIP::CopyOp w
             auto distribution = vpux::VPU::DistributionInfo::getClassFromAttr(distributedAttr);
 
             auto perClusterMemoryShapes =
-                    VPU::getPerClusterMemoryShapes(weightsCopyOutputType.getShape(), distribution).value();
-            auto perClusterMemoryOffsets =
-                    VPU::getPerClusterMemoryShapeOffsets(weightsCopyOutputType.getShape(), distribution);
-            auto perClusterComputeShapes =
-                    VPU::getPerClusterComputeShapes(weightsCopyOutputType.getShape(), distribution);
-            auto perClusterComputeOffsets =
-                    VPU::getPerClusterComputeShapeOffsets(weightsCopyOutputType.getShape(), distribution);
+                    VPU::getPerClusterMemoryShapes(nceOp->getContext(), weightsCopyOutputType.getShape(), distribution)
+                            .value();
+            auto perClusterMemoryOffsets = VPU::getPerClusterMemoryShapeOffsets(
+                    nceOp->getContext(), weightsCopyOutputType.getShape(), distribution);
+            auto perClusterComputeShapes = VPU::getPerClusterComputeShapes(
+                    nceOp->getContext(), weightsCopyOutputType.getShape(), distribution);
+            auto perClusterComputeOffsets = VPU::getPerClusterComputeShapeOffsets(
+                    nceOp->getContext(), weightsCopyOutputType.getShape(), distribution);
 
             distribution.setMemoryShapes(VPU::arrayOfArrayFromShape(perClusterMemoryShapes));
             distribution.setMemoryOffsets(VPU::arrayOfArrayFromShape(perClusterMemoryOffsets));

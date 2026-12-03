@@ -4,11 +4,80 @@
 //
 
 #include "vpux/compiler/dialect/IE/utils/permute_utils.hpp"
+#include "vpux/compiler/core/tiling.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/data_type.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/specialized.hpp"
+#include "vpux/compiler/dialect/config/IR/utils.hpp"
+#include "vpux/compiler/dialect/const/ops.hpp"
+#include "vpux/compiler/dialect/const/utils/sub_byte.hpp"
 #include "vpux/compiler/utils/permute_utils.hpp"
+#include "vpux/compiler/utils/quantization.hpp"
+
+#include <climits>
 
 using namespace vpux;
+
+bool IE::hasWholeByteRows(mlir::Value operand, mlir::AffineMap memPerm, bool checkPermuted) {
+    const auto operandType = mlir::cast<NDTypeInterface>(operand.getType());
+    const auto elemBits = getElemTypeSize(operandType.getElementType()).count();
+    if (elemBits >= CHAR_BIT || operand.getDefiningOp<Const::DeclareOp>() != nullptr) {
+        return true;
+    }
+    const auto elementsInOneByte = CHAR_BIT / elemBits;
+    const auto isInnermostAligned = [&](ArrayRef<int64_t> memShape) {
+        const auto innermostIt = llvm::find_if(llvm::reverse(memShape), [](int64_t dim) {
+            return dim != 1;
+        });
+        return innermostIt == llvm::reverse(memShape).end() || *innermostIt % elementsInOneByte == 0;
+    };
+    const auto memShape = operandType.getMemShape();
+    return isInnermostAligned(memShape.raw()) &&
+           (!checkPermuted || isInnermostAligned(applyPerm(memShape, memPerm).raw()));
+}
+
+bool IE::canFuseDynamicDequantizeZpPermute(IE::DynamicDequantizeOp dequantOp, IE::MemPermuteOp permuteOp) {
+    // p00 kernel is only supported on specific platform
+    // Need to extend
+    if (config::getArch(dequantOp) != config::ArchKind::NPU50XX) {
+        return false;
+    }
+
+    const auto zp = dequantOp.getZp();
+    if (zp == nullptr) {
+        return false;
+    }
+
+    const auto ctx = dequantOp.getContext();
+    const auto memPerm = permuteOp.getMemPerm();
+    // The target-specific kernel handles only a C/H exchange between NCHW operands.
+    if (memPerm != DimsOrder::NHCW.toAffineMap(ctx) || permuteOp.getDstOrder() != DimsOrder::NCHW.toAffineMap(ctx)) {
+        return false;
+    }
+
+    const auto hasNCHWOperands = llvm::all_of(dequantOp->getOperands(), [](mlir::Value operand) {
+        return mlir::cast<NDTypeInterface>(operand.getType()).getDimsOrder() == DimsOrder::NCHW;
+    });
+    if (!hasNCHWOperands) {
+        return false;
+    }
+    const auto inputType = mlir::cast<NDTypeInterface>(dequantOp.getInput().getType());
+    const auto scaleType = mlir::cast<NDTypeInterface>(dequantOp.getScale().getType());
+    const auto zpType = mlir::cast<NDTypeInterface>(zp.getType());
+    // Both shapes must be 4D before accessing their C/H coordinates.
+    if (inputType.getRank() != 4 || scaleType.getRank() != 4) {
+        return false;
+    }
+    // Validate the post-rewrite layout: input and scale are permuted, but ZP stays unchanged.
+    auto permutedInputShape = inputType.getShape().toValues();
+    auto permutedScaleShape = scaleType.getShape().toValues();
+    swapActChannelAndHeight(permutedInputShape.raw());
+    swapActChannelAndHeight(permutedScaleShape.raw());
+    return isTransposedU2ZpLayout(permutedInputShape, inputType.getElementType(), permutedScaleShape,
+                                  scaleType.getElementType(), zpType.getShape(), zpType.getElementType(),
+                                  dequantOp.getDstElemType()) &&
+           // Fuse only when ZP rows are byte-aligned before permutation but would become unaligned afterward.
+           hasWholeByteRows(zp, memPerm, false) && !hasWholeByteRows(zp, memPerm);
+}
 
 // for a given input and a output requirement(outOrdr and outShape), the function is trying to find a permutation that
 // can use permuteCastOp to convert input to output requirement.

@@ -172,36 +172,22 @@ def UpdateELFSectionFlags : PassBase<"update-ELF-section-flags", "vpux::ModulePa
 // Cleanup ELF Sections
 //
 
-def RemoveEmptyELFSections : PassBase<"remove-empty-ELF-sections", "vpux::FunctionPass"> {
-    let summary = "Cleans up empty sections in ELF";
+def RemoveRedundantSections : PassBase<"remove-redundant-sections", "vpux::FunctionPass"> {
+    let summary = "Cleans up redundant sections in ELF";
 
     let description = [{
         The pass is part of the ELF pipeline.
 
-        Current lowering logic may pre-create sections, without yet knowing if any op will eventually land in it. This
-        causes some empty sections to be placed in the ELF. This pass should clean them up.
+        Current lowering logic may pre-create sections that would not be needed
+        during inference. As an example, there could be empty sections, or
+        sections with register buffers and no relocations for these buffers.
+        Such sections are deleted by this pass.
     }];
 
-    let constructor = "vpux::ELF::createRemoveEmptyELFSectionsPass()";
+    let constructor = "vpux::ELF::createRemoveRedundantSectionsPass()";
 
     let dependentDialects = [
         "vpux::ELF::ELFDialect"
-    ];
-}
-
-def RemoveRedundantRegisterSections : PassBase<"remove-redundant-register-sections", "vpux::FunctionPass"> {
-    let summary = "Remove register sections not referenced by relocations";
-
-    let description = [{
-        Removes ELF logical sections that represent register buffers (reg.*) when no relocation
-        references them as a source.
-    }];
-
-    let constructor = "vpux::ELF::createRemoveRedundantRegisterSectionsPass()";
-
-    let dependentDialects = [
-        "vpux::ELF::ELFDialect",
-        "vpux::VPUASM::VPUASMDialect"
     ];
 }
 

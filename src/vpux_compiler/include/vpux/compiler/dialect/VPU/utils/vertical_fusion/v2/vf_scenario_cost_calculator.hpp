@@ -190,10 +190,10 @@ protected:
 
 class PipeliningVFScenarioCostCalculator final : public PerformanceVFScenarioCostCalculator {
 public:
-    using PerformanceVFScenarioCostCalculator::PerformanceVFScenarioCostCalculator;
-
-    PipeliningVFScenarioCostCalculator(bool dmaPrefetchingEnabled = false)
-            : dmaPrefetchingEnabled(dmaPrefetchingEnabled) {};
+    // dmaPrefetchingEnabled - DMA of the next tile starts as soon as the DMA engine is free, see VFPipelineContainer
+    explicit PipeliningVFScenarioCostCalculator(bool dmaPrefetchingEnabled = false)
+            : dmaPrefetchingEnabled(dmaPrefetchingEnabled) {
+    }
 
     StrategyCost calculate(VFScenarioCostCalculationContext& context) const override;
 
@@ -202,6 +202,17 @@ public:
     VFPipelineContainer getPipelining(VFScenarioCostCalculationContext& context) const;
 
 protected:
+    /*
+     Pipelining for VF with operations tiled over a subset of VF tiling dims, e.g. several
+     DynamicDequantize -> Convolution chains accumulated by Eltwise with VF tiling over C and H.
+     The tiles which share the output tile of such operations form a group, the operations are executed
+     chain by chain inside the group: weights of the chain are produced once, then all tiles of the group
+     are processed by the consumers, the weights of the next chain are produced in parallel when their buffers
+     fit into CMX together with the double buffered tiles of the consumers, otherwise they are produced after the
+     consumers release CMX.
+    */
+    VFPipelineContainer getGroupedPipelining(VFScenarioCostCalculationContext& context) const;
+
     bool dmaPrefetchingEnabled = false;
 };
 

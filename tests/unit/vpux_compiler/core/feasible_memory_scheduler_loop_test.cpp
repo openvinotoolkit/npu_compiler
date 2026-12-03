@@ -533,6 +533,75 @@ func.func @main(%hotword: memref<1x1x100x10xf16, @DDR>, %embedding: memref<8404x
     return module;
 }
 
+TEST_F(MLIR_FeasibleMemorySchedulerLoop, LoopQueueFenceIncludesEveryComputeAndExecutor) {
+    const auto platform = config::Platform::NPU5010;
+    VPU::initializeSingletons(registry, platform);
+    mlir::MLIRContext ctx(registry);
+    constexpr llvm::StringLiteral inputIR = R"(
+module attributes {config.platform = #config.platform<NPU5010>} {
+  func.func @main() {
+    %first = async.execute attributes {VPUIP.executor = @DPU, cycleCost = 1 : i64} {
+      async.yield
+    }
+    %second = async.execute attributes {VPUIP.executor = @DPU, cycleCost = 1 : i64} {
+      async.yield
+    }
+    %third = async.execute attributes {VPUIP.executor = @SHAVE_ACT, cycleCost = 1 : i64} {
+      async.yield
+    }
+    %fourth = async.execute attributes {VPUIP.executor = @SHAVE_ACT, cycleCost = 1 : i64} {
+      async.yield
+    }
+    %fifth = async.execute attributes {VPUIP.executor = @DPU, cycleCost = 1 : i64} {
+      async.yield
+    }
+    %sixth = async.execute attributes {VPUIP.executor = @SHAVE_ACT, cycleCost = 1 : i64} {
+      async.yield
+    }
+    return
+  }
+})";
+
+    for (const bool interleaved : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "interleaved=" << interleaved);
+        auto module = mlir::parseSourceString<mlir::ModuleOp>(inputIR, &ctx);
+        ASSERT_TRUE(module);
+        auto func = module.get().lookupSymbol<mlir::func::FuncOp>("main");
+        auto aliases = AliasesInfoMemType<VPU::MemoryKind::CMX_NN>{func};
+        auto liveRanges = MemLiveRangeInfoMemType<VPU::MemoryKind::CMX_NN>{func, aliases};
+        AsyncDepsInfo dependencies{func};
+        const SmallVector<size_t> loopIndices =
+                interleaved ? SmallVector<size_t>{0, 2, 4, 5} : SmallVector<size_t>{0, 1, 2, 3};
+        const SmallVector<size_t> nonLoopIndices = interleaved ? SmallVector<size_t>{1, 3} : SmallVector<size_t>{4, 5};
+        auto loop = std::make_unique<SchedulingLoop>();
+        loop->type = LoopType::VF;
+        loop->loopBodies.emplace_back();
+        ComputeRegionsSchedule schedules;
+        for (const auto opIdx : loopIndices) {
+            const auto executor = VPUIP::getExecutorType(dependencies.getExecuteOpAtIndex(opIdx));
+            loop->loopBodies.front().emplace_back(opIdx, VPURT::TaskQueueType{executor, 0}, SmallVector<mlir::Value>{},
+                                                  SmallVector<mlir::Value>{}, AllocationType::COMPUTE);
+            schedules.loopRegionInd.insert(opIdx);
+        }
+        schedules.scheduleResults[0] = LoopScheduleResult{};
+        ComputeRegionVec regions;
+        regions.emplace_back(std::move(loop));
+        LinearScan<mlir::Value, LinearScanHandler> scan(4096, {},
+                                                        static_cast<AddressType>(vpux::DEFAULT_CMX_ALIGNMENT));
+        const auto costModel = VPU::CostModelConfig::createCostModel(&ctx);
+        FeasibleMemoryScheduler scheduler(VPU::MemoryKind::CMX_NN, VPU::MemoryKind::DDR, liveRanges, dependencies,
+                                          Logger::global(), scan, config::getArch(platform), VPUNN::VPUDevice::NPU_5_0,
+                                          costModel, 3, 2, false, false, false, std::move(schedules),
+                                          std::move(regions));
+        FeasibleMemorySchedulerTest accessor(scheduler);
+        accessor.runInitSetup();
+        accessor.runScheduleComputeOps();
+        for (const auto opIdx : nonLoopIndices) {
+            EXPECT_EQ(accessor.countInCycleBeginHeap(opIdx), interleaved ? 1u : 0u);
+        }
+    }
+}
+
 TEST_F(MLIR_FeasibleMemorySchedulerLoop, ScheduleLoopRegionTilingCH_2x5) {
     // A single convolutional layer with tiling over C and H [1, 2, 5, 1]
     // This creates a 2x5 tiling pattern (2 tiles in H dimension, 5 tiles in C dimension)
@@ -2082,254 +2151,131 @@ func.func @main(%arg0: !in_act_ddr, %arg1: !out_act_ddr) -> !out_act_ddr attribu
                "scheduleLoopRegions() can still schedule it as LOOP_OP";
 }
 
-// Test-only attribute used to locate DPU1/SHV/DPU2 ops in the scheduled output below
-// (0=DPU1, 1=SHV, 2=DPU2); baked into the IR parsed by the test.
-namespace DpuShvDpuVfLoopIR {
+// IR of a VF loop whose iterations run DPU1 -> SHV1 -> DPU2 -> SHV2. Each compute op carries
+// test_stage_marker (0=DPU1, 1=SHV1, 2=DPU2, 3=SHV2) to locate it in the scheduled output.
+namespace DpuShvDpuShvVfLoopIR {
 constexpr llvm::StringLiteral kStageMarkerAttrName = "test_stage_marker";
-}  // namespace DpuShvDpuVfLoopIR
+constexpr int64_t kNumIterations = 3;
+constexpr int64_t kOpsPerIteration = 14;
 
-// Real FeasibleMemoryScheduler replay of a 3-iteration DPU->SHAVE->DPU VF loop:
-//   - VF_PIPELINING selection is proven by the bank-alternating addresses below (only that
-//     recipe alternates odd/even iteration bank offsets).
-//   - replay addresses follow Bank A (iter0), Bank B (iter1), Bank A (iter2).
-//   - every scheduled resource address is CMX-alignment aligned.
-//   - every loop op is scheduled exactly once, with no spills.
-//
-// IR structure (3-iteration VF loop, each iteration is DPU -> SHAVE -> DPU):
-//   VF Loop Region 0, iterations 0, 1 and 2 (in order), each with:
-//     OP - weights1/weightsTable1 DMA (DDR->CMX, fresh per-iteration)
-//     OP - COMPUTE_OP (DPU1, tagged test_stage_marker=0)
-//     OP - DATA_OUT (CMX->DDR scratch)
-//     OP - shvBias DMA (DDR->CMX, fresh per-iteration)
-//     OP - COMPUTE_OP (SHAVE_ACT "copy" kernel, tagged test_stage_marker=1)
-//     OP - DATA_OUT (CMX->DDR scratch)
-//     OP - weights2/weightsTable2 DMA (DDR->CMX, fresh per-iteration)
-//     OP - COMPUTE_OP (DPU2, tagged test_stage_marker=2)
-//     OP - DATA_OUT (CMX->DDR, concatenated into the real output)
-TEST_F(MLIR_FeasibleMemorySchedulerLoop, ScheduleVfLoopRegionDpuShvDpuPipelining) {
-    constexpr llvm::StringLiteral inputIRPart1 = R"(
+constexpr llvm::StringLiteral kHeader = R"(
 #NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+!ActCMX = memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
+!ActDDR = memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
+!WCMX = memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
+!WDDR = memref<16x16x1x1xf16, {order = #NHWC}, [@DDR, 0]>
+!WtCMX = memref<16x1x1x4xsi32, [@CMX_NN, 0]>
+!WtDDR = memref<16x1x1x4xsi32, [@DDR, 0]>
+!OutDDR = memref<1x48x4x4xf16, {order = #NHWC}, [@DDR, 0]>
+!OutTile = memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>
 module attributes {config.platform = #config.platform<NPU5010>} {
   VPURT.SW.Runtime entryPoint : @VPU.SW::@runtime stack_configuration : [4096]
   module @VPU.SW {
     func.func nested @builtin_copy_dpu_shv_dpu_test(memref<*xf16, [@CMX_NN, 0]>, memref<*xf16, [@CMX_NN, 0]>, memref<*xf16, [@CMX_NN, 0]>) attributes {VPU.kernel_code = "copy.cpp", VPU.kernel_entry = "copy", VPU.kernel_name = "copy", VPU.task_type = @COMPUTE}
     func.func nested @runtime() attributes {VPU.kernel_code = "nnActEntry"}
   }
-  func.func @main(%arg0: memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>, %arg1: memref<1x48x4x4xf16, {order = #NHWC}, [@DDR, 0]>) -> memref<1x48x4x4xf16, {order = #NHWC}, [@DDR, 0]> {
-    %cst = const.Declare memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]> = dense<1.000000e+00> : tensor<1x16x4x4xf16>, [#const.CastElemType<f16>, #const.Reorder<#NHWC>]
-    %cst_0 = const.Declare memref<16x1x1x4xsi32, [@DDR, 0]> = dense<1> : tensor<16x1x1x4xsi32>
-    %cst_1 = const.Declare memref<16x16x1x1xf16, {order = #NHWC}, [@DDR, 0]> = dense<1.000000e+00> : tensor<16x16x1x1xf16>, [#const.CastElemType<f16>, #const.Reorder<#NHWC>]
-    %alloc = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_2 = memref.alloc() : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_3 = memref.alloc() : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-    %alloc_4 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_5 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    %alloc_6 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_7 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_8 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    %alloc_9 = memref.alloc() : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_10 = memref.alloc() : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-    %alloc_11 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_12 = memref.alloc() : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_13 = memref.alloc() : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-    %alloc_14 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_15 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    %alloc_16 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_17 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_18 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    %alloc_19 = memref.alloc() : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_20 = memref.alloc() : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-    %alloc_21 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_22 = memref.alloc() : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_23 = memref.alloc() : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-    %alloc_24 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_25 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    %alloc_26 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_27 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_28 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    %alloc_29 = memref.alloc() : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %alloc_30 = memref.alloc() : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-    %alloc_31 = memref.alloc() : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    %token, %bodyResults = async.execute -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 0 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%arg0 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>) outputs(%alloc : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
+  func.func @main(%arg0: !ActDDR, %arg1: !OutDDR) -> !OutDDR {
+    %cst = const.Declare !ActDDR = dense<1.000000e+00> : tensor<1x16x4x4xf16>, [#const.CastElemType<f16>, #const.Reorder<#NHWC>]
+    %cst_0 = const.Declare !WtDDR = dense<1> : tensor<16x1x1x4xsi32>
+    %cst_1 = const.Declare !WDDR = dense<1.000000e+00> : tensor<16x16x1x1xf16>, [#const.CastElemType<f16>, #const.Reorder<#NHWC>]
+    %in = memref.alloc() : !ActCMX
+    %tIn, %rIn = async.execute -> !async.value<!ActCMX> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 0 : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NNDMA inputs(%arg0 : !ActDDR) outputs(%in : !ActCMX) -> !ActCMX
+      async.yield %r : !ActCMX
     }
-    %token_32, %bodyResults_33 = async.execute -> !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 1 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_1 : memref<16x16x1x1xf16, {order = #NHWC}, [@DDR, 0]>) outputs(%alloc_2 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
+)";
+
+// One loop iteration. @K@ is the iteration, @OFF@ its output channel offset and @In@ the
+// async-deps-index of its n-th op.
+constexpr llvm::StringLiteral kIteration = R"(
+    %w1_@K@ = memref.alloc() : !WCMX
+    %wt1_@K@ = memref.alloc() : !WtCMX
+    %dpu1Out_@K@ = memref.alloc() : !ActCMX
+    %dpu1Ddr_@K@ = memref.alloc() : !ActDDR
+    %bias1_@K@ = memref.alloc() : !ActCMX
+    %shv1Out_@K@ = memref.alloc() : !ActCMX
+    %shv1Ddr_@K@ = memref.alloc() : !ActDDR
+    %w2_@K@ = memref.alloc() : !WCMX
+    %wt2_@K@ = memref.alloc() : !WtCMX
+    %dpu2Out_@K@ = memref.alloc() : !ActCMX
+    %dpu2Ddr_@K@ = memref.alloc() : !ActDDR
+    %bias2_@K@ = memref.alloc() : !ActCMX
+    %shv2Out_@K@ = memref.alloc() : !ActCMX
+    %tW1_@K@, %rW1_@K@ = async.execute -> !async.value<!WCMX> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = @I0@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NNDMA inputs(%cst_1 : !WDDR) outputs(%w1_@K@ : !WCMX) -> !WCMX
+      async.yield %r : !WCMX
     }
-    %token_34, %bodyResults_35 = async.execute -> !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 2 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_0 : memref<16x1x1x4xsi32, [@DDR, 0]>) outputs(%alloc_3 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) -> memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
+    %tWt1_@K@, %rWt1_@K@ = async.execute -> !async.value<!WtCMX> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = @I1@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NNDMA inputs(%cst_0 : !WtDDR) outputs(%wt1_@K@ : !WtCMX) -> !WtCMX
+      async.yield %r : !WtCMX
     }
-    %token_36, %bodyResults_37 = async.execute [%token, %token_32, %token_34] (%bodyResults as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_33 as %arg3: !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_35 as %arg4: !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DPU, "async-deps-index" = 3 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NCEClusterTask {test_stage_marker = 0 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = 0 : i64} <{kernel_padding = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, kernel_size = [1, 1], kernel_strides = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, resultSegmentSizes = array<i32: 1, 0, 0, 0, 0, 0>, task_type = #VPUIP.nce_task_type<CONV>}> input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) weights(%arg3 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) weight_table(%arg4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) parent_input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) parent_output(%alloc_4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]> variants : {
+    %tDpu1_@K@, %rDpu1_@K@ = async.execute [%tIn, %tW1_@K@, %tWt1_@K@] (%rIn as %a0: !async.value<!ActCMX>, %rW1_@K@ as %a1: !async.value<!WCMX>, %rWt1_@K@ as %a2: !async.value<!WtCMX>) -> !async.value<!ActCMX> attributes {VPUIP.executor = @DPU, "async-deps-index" = @I2@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NCEClusterTask {test_stage_marker = 0 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = @K@ : i64} <{kernel_padding = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, kernel_size = [1, 1], kernel_strides = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, resultSegmentSizes = array<i32: 1, 0, 0, 0, 0, 0>, task_type = #VPUIP.nce_task_type<CONV>}> input(%a0 : !ActCMX) weights(%a1 : !WCMX) weight_table(%a2 : !WtCMX) parent_input(%a0 : !ActCMX) parent_output(%dpu1Out_@K@ : !ActCMX) outputs(%dpu1Out_@K@ : !ActCMX) -> !ActCMX variants : {
         DPUTask {mpe_mode = #VPU.mpe_mode<CUBOID_16x16>, outEnd = [3, 3, 15], outStart = [0, 0, 0], pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>}
       } PPE : {
       }
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
+      async.yield %r : !ActCMX
     }
-    %token_38, %bodyResults_39 = async.execute [%token_36] (%bodyResults_37 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 4 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_5 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
+    %tDpu1Ddr_@K@, %rDpu1Ddr_@K@ = async.execute [%tDpu1_@K@] (%rDpu1_@K@ as %a0: !async.value<!ActCMX>) -> !async.value<!ActDDR> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = @I3@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NNDMA inputs(%a0 : !ActCMX) outputs(%dpu1Ddr_@K@ : !ActDDR) -> !ActDDR
+      async.yield %r : !ActDDR
     }
-    %token_40, %bodyResults_41 = async.execute -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 5 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>) outputs(%alloc_6 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
+    %tBias1_@K@, %rBias1_@K@ = async.execute -> !async.value<!ActCMX> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = @I4@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NNDMA inputs(%cst : !ActDDR) outputs(%bias1_@K@ : !ActCMX) -> !ActCMX
+      async.yield %r : !ActCMX
     }
-    %token_42, %bodyResults_43 = async.execute [%token_36, %token_40] (%bodyResults_37 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_41 as %arg3: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @SHAVE_ACT, "async-deps-index" = 6 : i64, cycleCost = 1000 : i64} {
-      %results = VPUIP.SW.Kernel {resultSegmentSizes = array<i32: 1, 0, 0>, test_stage_marker = 1 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = 0 : i64} @VPU.SW::@builtin_copy_dpu_shv_dpu_test inputs(%arg2 as %arg4: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>, %arg3 as %arg5: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_7 as %arg6: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) on tile 0 -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>{
-        VPUIP.SW.Kernel.run {attrs = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]}(%arg4, %arg5, %arg6) : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>, memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>, memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
+    %tShv1_@K@, %rShv1_@K@ = async.execute [%tDpu1_@K@, %tBias1_@K@] (%rDpu1_@K@ as %a0: !async.value<!ActCMX>, %rBias1_@K@ as %a1: !async.value<!ActCMX>) -> !async.value<!ActCMX> attributes {VPUIP.executor = @SHAVE_ACT, "async-deps-index" = @I5@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.SW.Kernel {resultSegmentSizes = array<i32: 1, 0, 0>, test_stage_marker = 1 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = @K@ : i64} @VPU.SW::@builtin_copy_dpu_shv_dpu_test inputs(%a0 as %b0: !ActCMX, %a1 as %b1: !ActCMX) outputs(%shv1Out_@K@ as %b2: !ActCMX) on tile 0 -> !ActCMX {
+        VPUIP.SW.Kernel.run {attrs = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]}(%b0, %b1, %b2) : !ActCMX, !ActCMX, !ActCMX
       }
-      async.yield %results : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
+      async.yield %r : !ActCMX
     }
-    )";
-
-    constexpr llvm::StringLiteral inputIRPart2 = R"(
-    %token_44, %bodyResults_45 = async.execute [%token_42] (%bodyResults_43 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 7 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_8 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
+    %tShv1Ddr_@K@, %rShv1Ddr_@K@ = async.execute [%tShv1_@K@] (%rShv1_@K@ as %a0: !async.value<!ActCMX>) -> !async.value<!ActDDR> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = @I6@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NNDMA inputs(%a0 : !ActCMX) outputs(%shv1Ddr_@K@ : !ActDDR) -> !ActDDR
+      async.yield %r : !ActDDR
     }
-    %token_46, %bodyResults_47 = async.execute -> !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 8 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_1 : memref<16x16x1x1xf16, {order = #NHWC}, [@DDR, 0]>) outputs(%alloc_9 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
+    %tW2_@K@, %rW2_@K@ = async.execute -> !async.value<!WCMX> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = @I7@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NNDMA inputs(%cst_1 : !WDDR) outputs(%w2_@K@ : !WCMX) -> !WCMX
+      async.yield %r : !WCMX
     }
-    %token_48, %bodyResults_49 = async.execute -> !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 9 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_0 : memref<16x1x1x4xsi32, [@DDR, 0]>) outputs(%alloc_10 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) -> memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
+    %tWt2_@K@, %rWt2_@K@ = async.execute -> !async.value<!WtCMX> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = @I8@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NNDMA inputs(%cst_0 : !WtDDR) outputs(%wt2_@K@ : !WtCMX) -> !WtCMX
+      async.yield %r : !WtCMX
     }
-    %token_50, %bodyResults_51 = async.execute [%token_42, %token_46, %token_48] (%bodyResults_43 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_47 as %arg3: !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_49 as %arg4: !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DPU, "async-deps-index" = 10 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NCEClusterTask {test_stage_marker = 2 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = 0 : i64} <{kernel_padding = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, kernel_size = [1, 1], kernel_strides = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, resultSegmentSizes = array<i32: 1, 0, 0, 0, 0, 0>, task_type = #VPUIP.nce_task_type<CONV>}> input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) weights(%arg3 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) weight_table(%arg4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) parent_input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) parent_output(%alloc_11 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_11 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]> variants : {
+    %tDpu2_@K@, %rDpu2_@K@ = async.execute [%tShv1_@K@, %tW2_@K@, %tWt2_@K@] (%rShv1_@K@ as %a0: !async.value<!ActCMX>, %rW2_@K@ as %a1: !async.value<!WCMX>, %rWt2_@K@ as %a2: !async.value<!WtCMX>) -> !async.value<!ActCMX> attributes {VPUIP.executor = @DPU, "async-deps-index" = @I9@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NCEClusterTask {test_stage_marker = 2 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = @K@ : i64} <{kernel_padding = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, kernel_size = [1, 1], kernel_strides = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, resultSegmentSizes = array<i32: 1, 0, 0, 0, 0, 0>, task_type = #VPUIP.nce_task_type<CONV>}> input(%a0 : !ActCMX) weights(%a1 : !WCMX) weight_table(%a2 : !WtCMX) parent_input(%a0 : !ActCMX) parent_output(%dpu2Out_@K@ : !ActCMX) outputs(%dpu2Out_@K@ : !ActCMX) -> !ActCMX variants : {
         DPUTask {mpe_mode = #VPU.mpe_mode<CUBOID_16x16>, outEnd = [3, 3, 15], outStart = [0, 0, 0], pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>}
       } PPE : {
       }
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
+      async.yield %r : !ActCMX
     }
-    %token_52, %bodyResults_53 = async.execute [%token_50] (%bodyResults_51 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 11 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.SubView %arg1 [0, 0, 0, 0] [1, 16, 4, 4] : memref<1x48x4x4xf16, {order = #NHWC}, [@DDR, 0]> to memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>
-      %5 = VPUIP.NNDMA  inputs(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%4 : memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>
-      async.yield %5 : memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>
+    %tDpu2Ddr_@K@, %rDpu2Ddr_@K@ = async.execute [%tDpu2_@K@] (%rDpu2_@K@ as %a0: !async.value<!ActCMX>) -> !async.value<!ActDDR> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = @I10@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NNDMA inputs(%a0 : !ActCMX) outputs(%dpu2Ddr_@K@ : !ActDDR) -> !ActDDR
+      async.yield %r : !ActDDR
     }
+    %tBias2_@K@, %rBias2_@K@ = async.execute -> !async.value<!ActCMX> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = @I11@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.NNDMA inputs(%cst : !ActDDR) outputs(%bias2_@K@ : !ActCMX) -> !ActCMX
+      async.yield %r : !ActCMX
+    }
+    %tShv2_@K@, %rShv2_@K@ = async.execute [%tDpu2_@K@, %tBias2_@K@] (%rDpu2_@K@ as %a0: !async.value<!ActCMX>, %rBias2_@K@ as %a1: !async.value<!ActCMX>) -> !async.value<!ActCMX> attributes {VPUIP.executor = @SHAVE_ACT, "async-deps-index" = @I12@ : i64, cycleCost = 1000 : i64} {
+      %r = VPUIP.SW.Kernel {resultSegmentSizes = array<i32: 1, 0, 0>, test_stage_marker = 3 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = @K@ : i64} @VPU.SW::@builtin_copy_dpu_shv_dpu_test inputs(%a0 as %b0: !ActCMX, %a1 as %b1: !ActCMX) outputs(%shv2Out_@K@ as %b2: !ActCMX) on tile 0 -> !ActCMX {
+        VPUIP.SW.Kernel.run {attrs = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]}(%b0, %b1, %b2) : !ActCMX, !ActCMX, !ActCMX
+      }
+      async.yield %r : !ActCMX
+    }
+    %tOut_@K@, %rOut_@K@ = async.execute [%tShv2_@K@] (%rShv2_@K@ as %a0: !async.value<!ActCMX>) -> !async.value<!OutTile> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = @I13@ : i64, cycleCost = 1000 : i64} {
+      %v = VPUIP.SubView %arg1 [0, @OFF@, 0, 0] [1, 16, 4, 4] : !OutDDR to !OutTile
+      %r = VPUIP.NNDMA inputs(%a0 : !ActCMX) outputs(%v : !OutTile) -> !OutTile
+      async.yield %r : !OutTile
+    }
+)";
 
-    %token_54, %bodyResults_55 = async.execute -> !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 12 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_1 : memref<16x16x1x1xf16, {order = #NHWC}, [@DDR, 0]>) outputs(%alloc_12 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-    %token_56, %bodyResults_57 = async.execute -> !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 13 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_0 : memref<16x1x1x4xsi32, [@DDR, 0]>) outputs(%alloc_13 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) -> memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-    }
-    %token_58, %bodyResults_59 = async.execute [%token, %token_54, %token_56] (%bodyResults as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_55 as %arg3: !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_57 as %arg4: !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DPU, "async-deps-index" = 14 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NCEClusterTask {test_stage_marker = 0 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = 1 : i64} <{kernel_padding = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, kernel_size = [1, 1], kernel_strides = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, resultSegmentSizes = array<i32: 1, 0, 0, 0, 0, 0>, task_type = #VPUIP.nce_task_type<CONV>}> input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) weights(%arg3 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) weight_table(%arg4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) parent_input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) parent_output(%alloc_14 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_14 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]> variants : {
-        DPUTask {mpe_mode = #VPU.mpe_mode<CUBOID_16x16>, outEnd = [3, 3, 15], outStart = [0, 0, 0], pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>}
-      } PPE : {
-      }
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-    %token_60, %bodyResults_61 = async.execute [%token_58] (%bodyResults_59 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 15 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_15 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    }
-    %token_62, %bodyResults_63 = async.execute -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 16 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>) outputs(%alloc_16 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-    %token_64, %bodyResults_65 = async.execute [%token_58, %token_62] (%bodyResults_59 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_63 as %arg3: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @SHAVE_ACT, "async-deps-index" = 17 : i64, cycleCost = 1000 : i64} {
-      %results = VPUIP.SW.Kernel {resultSegmentSizes = array<i32: 1, 0, 0>, test_stage_marker = 1 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = 1 : i64} @VPU.SW::@builtin_copy_dpu_shv_dpu_test inputs(%arg2 as %arg4: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>, %arg3 as %arg5: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_17 as %arg6: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) on tile 0 -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>{
-        VPUIP.SW.Kernel.run {attrs = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]}(%arg4, %arg5, %arg6) : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>, memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>, memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      }
-      async.yield %results : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-
-    )";
-
-    constexpr llvm::StringLiteral inputIRPart3 = R"(
-    %token_66, %bodyResults_67 = async.execute [%token_64] (%bodyResults_65 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 18 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_18 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    }
-    %token_68, %bodyResults_69 = async.execute -> !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 19 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_1 : memref<16x16x1x1xf16, {order = #NHWC}, [@DDR, 0]>) outputs(%alloc_19 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-    %token_70, %bodyResults_71 = async.execute -> !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 20 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_0 : memref<16x1x1x4xsi32, [@DDR, 0]>) outputs(%alloc_20 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) -> memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-    }
-    %token_72, %bodyResults_73 = async.execute [%token_64, %token_68, %token_70] (%bodyResults_65 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_69 as %arg3: !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_71 as %arg4: !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DPU, "async-deps-index" = 21 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NCEClusterTask {test_stage_marker = 2 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = 1 : i64} <{kernel_padding = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, kernel_size = [1, 1], kernel_strides = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, resultSegmentSizes = array<i32: 1, 0, 0, 0, 0, 0>, task_type = #VPUIP.nce_task_type<CONV>}> input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) weights(%arg3 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) weight_table(%arg4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) parent_input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) parent_output(%alloc_21 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_21 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]> variants : {
-        DPUTask {mpe_mode = #VPU.mpe_mode<CUBOID_16x16>, outEnd = [3, 3, 15], outStart = [0, 0, 0], pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>}
-      } PPE : {
-      }
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-    %token_74, %bodyResults_75 = async.execute [%token_72] (%bodyResults_73 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 22 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.SubView %arg1 [0, 16, 0, 0] [1, 16, 4, 4] : memref<1x48x4x4xf16, {order = #NHWC}, [@DDR, 0]> to memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>
-      %5 = VPUIP.NNDMA  inputs(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%4 : memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>
-      async.yield %5 : memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>
-    }
-    %token_76, %bodyResults_77 = async.execute -> !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 23 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_1 : memref<16x16x1x1xf16, {order = #NHWC}, [@DDR, 0]>) outputs(%alloc_22 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-    %token_78, %bodyResults_79 = async.execute -> !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 24 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_0 : memref<16x1x1x4xsi32, [@DDR, 0]>) outputs(%alloc_23 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) -> memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-    }
-    %token_80, %bodyResults_81 = async.execute [%token, %token_76, %token_78] (%bodyResults as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_77 as %arg3: !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_79 as %arg4: !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DPU, "async-deps-index" = 25 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NCEClusterTask {test_stage_marker = 0 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = 2 : i64} <{kernel_padding = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, kernel_size = [1, 1], kernel_strides = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, resultSegmentSizes = array<i32: 1, 0, 0, 0, 0, 0>, task_type = #VPUIP.nce_task_type<CONV>}> input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) weights(%arg3 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) weight_table(%arg4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) parent_input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) parent_output(%alloc_24 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_24 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]> variants : {
-        DPUTask {mpe_mode = #VPU.mpe_mode<CUBOID_16x16>, outEnd = [3, 3, 15], outStart = [0, 0, 0], pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>}
-      } PPE : {
-      }
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-
-    )";
-
-    constexpr llvm::StringLiteral inputIRPart4 = R"(
-    %token_82, %bodyResults_83 = async.execute [%token_80] (%bodyResults_81 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 26 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_25 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    }
-    %token_84, %bodyResults_85 = async.execute -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 27 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>) outputs(%alloc_26 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-    %token_86, %bodyResults_87 = async.execute [%token_80, %token_84] (%bodyResults_81 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_85 as %arg3: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @SHAVE_ACT, "async-deps-index" = 28 : i64, cycleCost = 1000 : i64} {
-      %results = VPUIP.SW.Kernel {resultSegmentSizes = array<i32: 1, 0, 0>, test_stage_marker = 1 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = 2 : i64} @VPU.SW::@builtin_copy_dpu_shv_dpu_test inputs(%arg2 as %arg4: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>, %arg3 as %arg5: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_27 as %arg6: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) on tile 0 -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>{
-        VPUIP.SW.Kernel.run {attrs = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]}(%arg4, %arg5, %arg6) : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>, memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>, memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      }
-      async.yield %results : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-    %token_88, %bodyResults_89 = async.execute [%token_86] (%bodyResults_87 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 29 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_28 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    }
-    %token_90, %bodyResults_91 = async.execute -> !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 30 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_1 : memref<16x16x1x1xf16, {order = #NHWC}, [@DDR, 0]>) outputs(%alloc_29 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-    %token_92, %bodyResults_93 = async.execute -> !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 31 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NNDMA  inputs(%cst_0 : memref<16x1x1x4xsi32, [@DDR, 0]>) outputs(%alloc_30 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) -> memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-      async.yield %4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>
-    }
-    %token_94, %bodyResults_95 = async.execute [%token_86, %token_90, %token_92] (%bodyResults_87 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_91 as %arg3: !async.value<memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>>, %bodyResults_93 as %arg4: !async.value<memref<16x1x1x4xsi32, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>> attributes {VPUIP.executor = @DPU, "async-deps-index" = 32 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.NCEClusterTask {test_stage_marker = 2 : i64, vf_loop_index = 0 : i64, vf_loop_tile_index = 2 : i64} <{kernel_padding = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, kernel_size = [1, 1], kernel_strides = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, resultSegmentSizes = array<i32: 1, 0, 0, 0, 0, 0>, task_type = #VPUIP.nce_task_type<CONV>}> input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) weights(%arg3 : memref<16x16x1x1xf16, {order = #NHWC}, [@CMX_NN, 0]>) weight_table(%arg4 : memref<16x1x1x4xsi32, [@CMX_NN, 0]>) parent_input(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) parent_output(%alloc_31 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%alloc_31 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]> variants : {
-        DPUTask {mpe_mode = #VPU.mpe_mode<CUBOID_16x16>, outEnd = [3, 3, 15], outStart = [0, 0, 0], pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>}
-      } PPE : {
-      }
-      async.yield %4 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
-    }
-    %token_96, %bodyResults_97 = async.execute [%token_94] (%bodyResults_95 as %arg2: !async.value<memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>>) -> !async.value<memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>> attributes {VPUIP.executor = @DMA_NN, "async-deps-index" = 33 : i64, cycleCost = 1000 : i64} {
-      %4 = VPUIP.SubView %arg1 [0, 32, 0, 0] [1, 16, 4, 4] : memref<1x48x4x4xf16, {order = #NHWC}, [@DDR, 0]> to memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>
-      %5 = VPUIP.NNDMA  inputs(%arg2 : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>) outputs(%4 : memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>) -> memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>
-      async.yield %5 : memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>
-    }
-    %0 = async.await %bodyResults_53 : !async.value<memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>>
-    %1 = async.await %bodyResults_75 : !async.value<memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>>
-    %2 = async.await %bodyResults_97 : !async.value<memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>>
-    %3 = VPUIP.ConcatView inputs(%0, %1, %2 : memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>, memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>, memref<1x16x4x4xf16, {order = #NHWC, strides = [768, 1, 192, 48]}, [@DDR, 0]>) outputs(%arg1 : memref<1x48x4x4xf16, {order = #NHWC}, [@DDR, 0]>) -> memref<1x48x4x4xf16, {order = #NHWC}, [@DDR, 0]>
-    return %3 : memref<1x48x4x4xf16, {order = #NHWC}, [@DDR, 0]>
+constexpr llvm::StringLiteral kFooter = R"(
+    %0 = async.await %rOut_0 : !async.value<!OutTile>
+    %1 = async.await %rOut_1 : !async.value<!OutTile>
+    %2 = async.await %rOut_2 : !async.value<!OutTile>
+    %3 = VPUIP.ConcatView inputs(%0, %1, %2 : !OutTile, !OutTile, !OutTile) outputs(%arg1 : !OutDDR) -> !OutDDR
+    return %3 : !OutDDR
   }
   config.Resources 1 of @NCE {
     config.ExecutorResource 1 of @SHAVE_ACT
@@ -2338,14 +2284,73 @@ module attributes {config.platform = #config.platform<NPU5010>} {
 }
 )";
 
+namespace {
+void replaceAll(std::string& text, const std::string& key, const std::string& value) {
+    for (auto pos = text.find(key); pos != std::string::npos; pos = text.find(key, pos + value.size())) {
+        text.replace(pos, key.size(), value);
+    }
+}
+}  // namespace
+
+std::string buildModuleIR() {
+    std::string ir = kHeader.str();
+    for (int64_t iteration = 0; iteration < kNumIterations; ++iteration) {
+        std::string body = kIteration.str();
+        // async-deps-index 0 is the input DMA shared by all iterations.
+        const auto firstOpIdx = 1 + iteration * kOpsPerIteration;
+        for (int64_t op = 0; op < kOpsPerIteration; ++op) {
+            replaceAll(body, "@I" + std::to_string(op) + "@", std::to_string(firstOpIdx + op));
+        }
+        replaceAll(body, "@OFF@", std::to_string(iteration * 16));
+        replaceAll(body, "@K@", std::to_string(iteration));
+        ir += body;
+    }
+    return ir + kFooter.str();
+}
+}  // namespace DpuShvDpuShvVfLoopIR
+
+// Real FeasibleMemoryScheduler replay of a 3-iteration DPU->SHAVE->DPU->SHAVE VF loop:
+//   - VF_PIPELINING selection is proven by the bank-alternating addresses below (only that
+//     recipe alternates odd/even iteration bank offsets).
+//   - replay addresses follow Bank A (iter0), Bank B (iter1), Bank A (iter2).
+//   - every scheduled resource address is CMX-alignment aligned.
+//   - every loop op is scheduled exactly once, with no spills.
+//
+// IR structure (3-iteration VF loop, each iteration is DPU -> SHAVE -> DPU -> SHAVE):
+//   VF Loop Region 0, iterations 0, 1 and 2 (in order), each with:
+//     OP - weights1/weightsTable1 DMA (DDR->CMX, fresh per-iteration)
+//     OP - COMPUTE_OP (DPU1, tagged test_stage_marker=0)
+//     OP - DATA_OUT (CMX->DDR scratch)
+//     OP - shvBias1 DMA (DDR->CMX, fresh per-iteration)
+//     OP - COMPUTE_OP (SHAVE_ACT "copy" kernel, tagged test_stage_marker=1)
+//     OP - DATA_OUT (CMX->DDR scratch)
+//     OP - weights2/weightsTable2 DMA (DDR->CMX, fresh per-iteration)
+//     OP - COMPUTE_OP (DPU2, tagged test_stage_marker=2)
+//     OP - DATA_OUT (CMX->DDR scratch)
+//     OP - shvBias2 DMA (DDR->CMX, fresh per-iteration)
+//     OP - COMPUTE_OP (SHAVE_ACT "copy" kernel, tagged test_stage_marker=3)
+//     OP - DATA_OUT (CMX->DDR, concatenated into the real output)
+// What a replay of the DPU->SHAVE->DPU->SHAVE loop leaves for the strategy specific checks.
+struct DpuShvDpuShvReplay {
+    // Address of the first DPU ("stage0") output per iteration.
+    llvm::DenseMap<int64_t, vpux::AddressType> stage0OutAddrByIter;
+    // Half of the local area the loop schedule reserved.
+    vpux::AddressType halfOfReservedSize = 0;
+    vpux::AddressType reservedSize = 0;
+};
+
+// Replays the loop through the real FeasibleMemoryScheduler and checks what holds for every strategy: each loop
+// op is scheduled once, nothing is spilled, every address is aligned. `forcedStrategies`, when not empty, pins the
+// VF strategy search instead of using the built-in priority list.
+void replayDpuShvDpuShvLoop(mlir::DialectRegistry& registry, ArrayRef<VPU::VfStrategyRecipe> forcedStrategies,
+                            DpuShvDpuShvReplay& replay) {
     const auto platform = config::Platform::NPU5010;
     VPU::initializeSingletons(registry, platform);
     mlir::MLIRContext ctx(registry);
     ctx.loadDialect<vpux::VPU::VPUDialect>();
 
-    constexpr int64_t numIterations = 3;
-    auto module = mlir::parseSourceString<mlir::ModuleOp>(
-            (inputIRPart1 + inputIRPart2 + inputIRPart3 + inputIRPart4).str(), &ctx);
+    constexpr int64_t numIterations = DpuShvDpuShvVfLoopIR::kNumIterations;
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(DpuShvDpuShvVfLoopIR::buildModuleIR(), &ctx);
     ASSERT_TRUE(module.get() != nullptr);
 
     auto func = module.get().lookupSymbol<mlir::func::FuncOp>("main");
@@ -2379,13 +2384,14 @@ module attributes {config.platform = #config.platform<NPU5010>} {
     ASSERT_EQ(vfRegionIt->schedulingLoop->loopBodies.size(), static_cast<size_t>(numIterations));
 
     auto computeRegionsSchedule =
-            VPU::generateLoopSchedules(computeRegionVec, availableCMXSize, /*enableVfUndefinedScheduler=*/true, log);
+            VPU::generateLoopSchedules(computeRegionVec, availableCMXSize,
+                                       /*enableVfUndefinedScheduler=*/true, log, forcedStrategies);
     ASSERT_EQ(computeRegionsSchedule.scheduleResults.size(), 1u);
     const auto& vfResult = computeRegionsSchedule.scheduleResults.begin()->second;
 
     ASSERT_GT(vfResult.reservedSize, 0u);
-    ASSERT_EQ(vfResult.reservedSize % 2, 0u);
-    const vpux::AddressType bankSize = vfResult.reservedSize / 2;
+    replay.reservedSize = vfResult.reservedSize;
+    replay.halfOfReservedSize = vfResult.reservedSize / 2;
 
     FeasibleMemoryScheduler scheduler(memKind, secondLvlMemKind, liveRangeInfo, depsInfo, log, scan, arch, vpuDevice,
                                       costModel, nceClusterCount, dmaCount, enableScheduleStatistics,
@@ -2426,25 +2432,220 @@ module attributes {config.platform = #config.platform<NPU5010>} {
         }
     }
 
-    // Bank A/B/A: locate the DPU1 ("stage0") output address per iteration via the
+    // Locate the DPU1 ("stage0") output address per iteration via the
     // test_stage_marker/vf_loop_tile_index attributes set at IR-construction time.
-    llvm::DenseMap<int64_t, vpux::AddressType> stage0OutAddrByIter;
     for (const auto& scheduledOp : testAccessor.getScheduledOps()) {
         if (scheduledOp.numOfOutputResources() == 0 || !scheduledOp.isActiveOutputResource(0)) {
             continue;
         }
         auto execOp = depsInfo.getExecuteOpAtIndex(scheduledOp.op_);
         for (auto& op : execOp.getBody()->getOperations()) {
-            auto stageAttr = op.getAttrOfType<mlir::IntegerAttr>(DpuShvDpuVfLoopIR::kStageMarkerAttrName);
+            auto stageAttr = op.getAttrOfType<mlir::IntegerAttr>(DpuShvDpuShvVfLoopIR::kStageMarkerAttrName);
             auto tileAttr = op.getAttrOfType<mlir::IntegerAttr>(VF_LOOP_TILE_INDEX_ATTR_NAME);
             if (stageAttr == nullptr || tileAttr == nullptr || stageAttr.getInt() != 0) {
                 continue;
             }
-            stage0OutAddrByIter[tileAttr.getInt()] = scheduledOp.beginOutputResource(0);
+            replay.stage0OutAddrByIter[tileAttr.getInt()] = scheduledOp.beginOutputResource(0);
         }
     }
-    ASSERT_EQ(stage0OutAddrByIter.size(), static_cast<size_t>(numIterations));
-    EXPECT_EQ(stage0OutAddrByIter[0], stage0OutAddrByIter[2]) << "Bank A (iter0) should match Bank A (iter2)";
-    EXPECT_EQ(stage0OutAddrByIter[1], stage0OutAddrByIter[0] + bankSize)
+    ASSERT_EQ(replay.stage0OutAddrByIter.size(), static_cast<size_t>(numIterations));
+}
+
+// Iteration pipelining: the iterations alternate between two banks (A/B/A), so the DPU1 output of
+// odd iterations is one bank - half of the reserved area - past the even ones. The built-in strategy list prefers
+// per-executor double buffering for this region, so the classic strategy is pinned.
+TEST_F(MLIR_FeasibleMemorySchedulerLoop, ScheduleVfLoopRegionDpuShvDpuShvPipelining) {
+    const SmallVector<VPU::VfStrategyRecipe> forcedStrategies{
+            {VPU::VFScenario::VF_PIPELINING, VfSchedStrategyDescriptor::IntraIterFetch::ENABLED,
+             VfSchedStrategyDescriptor::LastComputeOverlapWithNextIterInputs::DISABLED,
+             VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::DISABLED}};
+
+    DpuShvDpuShvReplay replay;
+    replayDpuShvDpuShvLoop(registry, forcedStrategies, replay);
+
+    ASSERT_EQ(replay.reservedSize % 2, 0u);
+    EXPECT_EQ(replay.stage0OutAddrByIter[0], replay.stage0OutAddrByIter[2])
+            << "Bank A (iter0) should match Bank A (iter2)";
+    EXPECT_EQ(replay.stage0OutAddrByIter[1], replay.stage0OutAddrByIter[0] + replay.halfOfReservedSize)
             << "Bank B (iter1) should be bankSize past Bank A";
+}
+
+// Default strategy list: the region is scheduled with per-executor double buffering. Its pools are not alternated
+// per iteration - every iteration replays at the template's addresses and the overlap between iterations comes
+// from the executor pools - so the DPU1 output sits at the same address in all of them and the area is not split
+// into two iteration banks.
+TEST_F(MLIR_FeasibleMemorySchedulerLoop, ScheduleVfLoopRegionDpuShvDpuShvDoubleBuffering) {
+    DpuShvDpuShvReplay replay;
+    replayDpuShvDpuShvLoop(registry, /*forcedStrategies=*/{}, replay);
+
+    EXPECT_EQ(replay.stage0OutAddrByIter[0], replay.stage0OutAddrByIter[1]);
+    EXPECT_EQ(replay.stage0OutAddrByIter[0], replay.stage0OutAddrByIter[2]);
+}
+
+TEST_F(MLIR_FeasibleMemorySchedulerLoop, PreservesVFComputeOrderAfterAsyncOpReordering) {
+    constexpr llvm::StringLiteral kIR = R"(
+module attributes {config.platform = #config.platform<NPU5010>} {
+  config.Resources 1 of @NCE at 1.700000e+03 MHz {
+    config.ExecutorResource 1 of @DPU
+    config.ExecutorResource 1 of @SHAVE_ACT
+  }
+  func.func @main() {
+    %cmx0 = memref.alloc() : memref<1xf16, [@CMX_NN, 0]>
+    %cmx1 = memref.alloc() : memref<1xf16, [@CMX_NN, 0]>
+    %ddr0 = memref.alloc() : memref<1xf16, @DDR>
+    %ddr1 = memref.alloc() : memref<1xf16, @DDR>
+    %external = async.execute attributes {VPUIP.executor = @DPU} {
+      async.yield
+    }
+    %dpu0 = async.execute attributes {VPUIP.executor = @DPU, "async-deps-index" = 0 : i64} {
+      %buffer = memref.alloc() {test_stage = "dpu", vf_loop_index = 0 : i64, vf_loop_tile_index = 0 : i64} : memref<1xf16>
+      async.yield
+    }
+    %shave0 = async.execute attributes {VPUIP.executor = @SHAVE_ACT, "async-deps-index" = 1 : i64} {
+      %buffer = memref.alloc() {test_stage = "shave", vf_loop_index = 0 : i64, vf_loop_tile_index = 0 : i64} : memref<1xf16>
+      async.yield
+    }
+    %out0 = async.execute [%external, %shave0] attributes {VPUIP.executor = @DMA_NN} {
+      %copy = VPUIP.NNDMA inputs(%cmx0 : memref<1xf16, [@CMX_NN, 0]>) outputs(%ddr0 : memref<1xf16, @DDR>) -> memref<1xf16, @DDR>
+      async.yield
+    }
+    %dpu1 = async.execute attributes {VPUIP.executor = @DPU, "async-deps-index" = 2 : i64} {
+      %buffer = memref.alloc() {test_stage = "dpu", vf_loop_index = 0 : i64, vf_loop_tile_index = 1 : i64} : memref<1xf16>
+      async.yield
+    }
+    %shave1 = async.execute attributes {VPUIP.executor = @SHAVE_ACT, "async-deps-index" = 3 : i64} {
+      %buffer = memref.alloc() {test_stage = "shave", vf_loop_index = 0 : i64, vf_loop_tile_index = 1 : i64} : memref<1xf16>
+      async.yield
+    }
+    %out1 = async.execute [%external, %shave1] attributes {VPUIP.executor = @DMA_NN} {
+      %copy = VPUIP.NNDMA inputs(%cmx1 : memref<1xf16, [@CMX_NN, 0]>) outputs(%ddr1 : memref<1xf16, @DDR>) -> memref<1xf16, @DDR>
+      async.yield
+    }
+    return
+  }
+}
+)";
+
+    const auto platform = config::Platform::NPU5010;
+    VPU::initializeSingletons(registry, platform);
+    mlir::MLIRContext ctx(registry);
+    ctx.loadDialect<vpux::VPU::VPUDialect>();
+    ctx.loadDialect<vpux::VPUIP::VPUIPDialect>();
+    ctx.loadDialect<mlir::async::AsyncDialect>();
+    ctx.loadDialect<mlir::memref::MemRefDialect>();
+
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(kIR, &ctx);
+    ASSERT_TRUE(module.get() != nullptr);
+    ASSERT_TRUE(module->verify().succeeded());
+
+    auto func = module.get().lookupSymbol<mlir::func::FuncOp>("main");
+    ASSERT_TRUE(func != nullptr);
+
+    auto log = Logger::global();
+    auto aliasesInfo = AliasesInfoMemType<VPU::MemoryKind::CMX_NN>{func};
+    AsyncDepsInfo initialDepsInfo{func};
+    auto initialRegions = getComputeRegionsFromAsyncExec(aliasesInfo, initialDepsInfo, log);
+    const auto initialVfRegion = llvm::find_if(initialRegions, [](const ComputeRegion& region) {
+        return region.getLoopType() == LoopType::VF;
+    });
+    ASSERT_NE(initialVfRegion, initialRegions.end());
+    ASSERT_EQ(initialVfRegion->schedulingLoop->loopBodies.size(), 2u);
+
+    const auto verifyOutputOrder = [](const ComputeRegion& region, AsyncDepsInfo& depsInfo) {
+        for (const auto& body : region.schedulingLoop->loopBodies) {
+            ASSERT_EQ(body.size(), 3u);
+            size_t outputCount = 0;
+            llvm::DenseSet<size_t> visited;
+            for (const auto& info : body) {
+                if (info.allocationType == AllocationType::DATA_OUT) {
+                    ++outputCount;
+                    const auto deps = depsInfo.getOpDeps(info.opIdx);
+                    ASSERT_EQ(deps.size(), 2u);
+                    EXPECT_EQ(llvm::count_if(deps,
+                                             [&](size_t depIdx) {
+                                                 return visited.contains(depIdx);
+                                             }),
+                              1);
+                }
+                visited.insert(info.opIdx);
+            }
+            EXPECT_EQ(outputCount, 1u);
+        }
+    };
+    verifyOutputOrder(*initialVfRegion, initialDepsInfo);
+
+    llvm::DenseMap<mlir::Operation*, size_t> vfOpOrder;
+    for (const auto& region : initialRegions) {
+        if (region.getLoopType() != LoopType::VF) {
+            continue;
+        }
+        for (const auto& body : region.schedulingLoop->loopBodies) {
+            size_t position = 0;
+            for (const auto& info : body) {
+                vfOpOrder[initialDepsInfo.getExecuteOpAtIndex(info.opIdx).getOperation()] = position++;
+            }
+        }
+    }
+    ASSERT_EQ(vfOpOrder.size(), 6u);
+
+    const auto findExecute = [&](AsyncDepsInfo& depsInfo, llvm::StringRef stage, int64_t tile) {
+        for (size_t opIdx = 0; opIdx < depsInfo.getExecOpCount(); ++opIdx) {
+            auto execOp = depsInfo.getExecuteOpAtIndex(opIdx);
+            for (auto& innerOp : execOp.getBody()->getOperations()) {
+                const auto stageAttr = innerOp.getAttrOfType<mlir::StringAttr>("test_stage");
+                const auto tileAttr = innerOp.getAttrOfType<mlir::IntegerAttr>(VF_LOOP_TILE_INDEX_ATTR_NAME);
+                if (stageAttr != nullptr && tileAttr != nullptr && stageAttr.getValue() == stage &&
+                    tileAttr.getInt() == tile) {
+                    return execOp;
+                }
+            }
+        }
+        return mlir::async::ExecuteOp{};
+    };
+
+    auto tile1Dpu = findExecute(initialDepsInfo, "dpu", 1);
+    auto tile1Shave = findExecute(initialDepsInfo, "shave", 1);
+    ASSERT_TRUE(tile1Dpu);
+    ASSERT_TRUE(tile1Shave);
+    tile1Shave->moveBefore(tile1Dpu.getOperation());
+
+    const auto collectStageOrder = [](const ComputeRegion& region, size_t iteration, AsyncDepsInfo& depsInfo) {
+        std::vector<std::string> stages;
+        for (const auto& info : region.schedulingLoop->loopBodies[iteration]) {
+            if (info.allocationType != AllocationType::COMPUTE) {
+                continue;
+            }
+            auto execOp = depsInfo.getExecuteOpAtIndex(info.opIdx);
+            for (auto& innerOp : execOp.getBody()->getOperations()) {
+                if (const auto stageAttr = innerOp.getAttrOfType<mlir::StringAttr>("test_stage")) {
+                    stages.push_back(stageAttr.getValue().str());
+                    break;
+                }
+            }
+        }
+        return stages;
+    };
+
+    AsyncDepsInfo reorderedDepsInfoWithoutOrder{func};
+    auto regionsWithoutOrder = getComputeRegionsFromAsyncExec(aliasesInfo, reorderedDepsInfoWithoutOrder, log);
+    const auto vfRegionWithoutOrder = llvm::find_if(regionsWithoutOrder, [](const ComputeRegion& region) {
+        return region.getLoopType() == LoopType::VF;
+    });
+    ASSERT_NE(vfRegionWithoutOrder, regionsWithoutOrder.end());
+    ASSERT_EQ(vfRegionWithoutOrder->schedulingLoop->loopBodies.size(), 2u);
+    verifyOutputOrder(*vfRegionWithoutOrder, reorderedDepsInfoWithoutOrder);
+    EXPECT_EQ(collectStageOrder(*vfRegionWithoutOrder, 1, reorderedDepsInfoWithoutOrder),
+              (std::vector<std::string>{"shave", "dpu"}));
+
+    AsyncDepsInfo reorderedDepsInfoWithOrder{func};
+    auto regionsWithOrder = getComputeRegionsFromAsyncExec(aliasesInfo, reorderedDepsInfoWithOrder, log, &vfOpOrder);
+    const auto vfRegionWithOrder = llvm::find_if(regionsWithOrder, [](const ComputeRegion& region) {
+        return region.getLoopType() == LoopType::VF;
+    });
+    ASSERT_NE(vfRegionWithOrder, regionsWithOrder.end());
+    ASSERT_EQ(vfRegionWithOrder->schedulingLoop->loopBodies.size(), 2u);
+    verifyOutputOrder(*vfRegionWithOrder, reorderedDepsInfoWithOrder);
+    const std::vector<std::string> expectedOrder{"dpu", "shave"};
+    EXPECT_EQ(collectStageOrder(*vfRegionWithOrder, 0, reorderedDepsInfoWithOrder), expectedOrder);
+    EXPECT_EQ(collectStageOrder(*vfRegionWithOrder, 1, reorderedDepsInfoWithOrder), expectedOrder);
 }

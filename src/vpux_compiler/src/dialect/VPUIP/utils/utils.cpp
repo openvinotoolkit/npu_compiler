@@ -571,13 +571,19 @@ SmallVector<mlir::Value> getPerClusterSWBuffers(mlir::MLIRContext* ctx, mlir::Lo
                     ((swTaskOp->getNumResults() == 1) ||
                      (swTaskOp->getNumResults() == 2 && swTaskOp.getProfilingData() != nullptr))) {
                     auto relatedStrides = swTaskOp.getOutputStridesAttr();
-                    if (operandType == VPUIP::OperandType::input && swTaskOp.getInputStridesAttr() != nullptr) {
+                    const auto isP00 = getSwKernelEntryName(swTaskOp) == "dynamic_dequantize_p00";
+                    const auto isInput = operandType == VPUIP::OperandType::input;
+                    if (isInput && swTaskOp.getInputStridesAttr() != nullptr &&
+                        (!isP00 || operand == swTaskOp.getInputs()[2])) {
                         relatedStrides = swTaskOp.getInputStridesAttr();
                     }
                     newStrides.clear();
                     auto perClusterStrides = parseIntArrayOfArrayAttr<int64_t>(relatedStrides);
                     Bit elemSize = distributedType.getElemTypeSize();
                     for (auto val : perClusterStrides[clusterId]) {
+                        if (isP00 && isInput && operand == swTaskOp.getInputs()[1]) {
+                            val = std::max<int64_t>(val / TRANSPOSED_ZP_GROUP_SIZE, 1);
+                        }
                         newStrides.push_back(Bit(val * elemSize.count()));
                     }
                 }

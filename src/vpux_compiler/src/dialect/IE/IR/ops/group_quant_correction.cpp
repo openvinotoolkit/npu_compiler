@@ -22,9 +22,10 @@ mlir::LogicalResult vpux::IE::GroupQuantCorrectionOp::inferReturnTypeComponents(
     }
 
     const auto inType = mlir::cast<vpux::NDTypeInterface>(groupQuantCorrection.getActOut().getType());
-    const auto inShape = to_small_vector(inType.getShape());
+    auto inShape = to_small_vector(inType.getShape());
+    inShape[Dims4D::Act::N.ind()] = 1;
     const auto outDesc = vpux::getTensorAttr(ctx, inType.getDimsOrder(), /*memSpace=*/nullptr);
-    inferredReturnShapes.emplace_back(inShape, inType.getElementType(), outDesc);
+    inferredReturnShapes.emplace_back(inShape, mlir::Float32Type::get(ctx), outDesc);
 
     return mlir::success();
 }

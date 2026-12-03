@@ -6,6 +6,33 @@
 // RUN: vpux-opt --split-input-file --init-compiler="platform=%platform% compilation-mode=DefaultHW" --vertical-fusion-tiling %s | FileCheck %s
 // REQUIRES: platform-NPU4000 || platform-NPU5010 || platform-NPU6010
 
+// CHECK-LABEL: func.func @NativeGroupReduction
+// CHECK-NOT: VPU.VerticalFusion
+// CHECK: [[INITIAL:%.+]] = VPU.GroupQuantCorrection({{[^,]+}}, {{[^,]+}}, {{[^,]+}}, {{[^,]+}})
+// CHECK-SAME: tensor<2x64x1x1xf16>, tensor<2x1x1x64xf16>, tensor<2x64x1x1xf16>, tensor<2x64x1x1xui2> -> tensor<1x64x1x1xf32>
+// CHECK: [[FINAL:%.+]] = VPU.GroupQuantCorrection({{[^,]+}}, {{[^,]+}}, {{[^,]+}}, {{[^,]+}}, [[INITIAL]])
+// CHECK-SAME: tensor<2x64x1x1xf16>, tensor<2x1x1x64xf16>, tensor<2x64x1x1xf16>, tensor<2x64x1x1xui2>, tensor<1x64x1x1xf32> -> tensor<1x64x1x1xf32>
+// CHECK-NOT: VPU.GroupQuantCorrection
+// CHECK-NOT: VPU.Concat
+// CHECK: return [[FINAL]]
+func.func @NativeGroupReduction(%partials: tensor<4x64x1x1xf16>, %activation: tensor<4x1x1x64xf16>,
+                 %scales: tensor<4x64x1x1xf16>, %zeroPoints: tensor<4x64x1x1xui2>)
+    -> tensor<1x64x1x1xf32> {
+  %result = VPU.VerticalFusion (%partials as %vfPartials: tensor<4x64x1x1xf16>,
+                  %activation as %vfActivation: tensor<4x1x1x64xf16>,
+                  %scales as %vfScales: tensor<4x64x1x1xf16>,
+                  %zeroPoints as %vfZeroPoints: tensor<4x64x1x1xui2>)
+      attributes {tilingStrategy = [2, 1, 1, 1]} -> tensor<1x64x1x1xf32> {
+    %correction = VPU.GroupQuantCorrection(%vfPartials, %vfActivation, %vfScales, %vfZeroPoints)
+      : tensor<4x64x1x1xf16>, tensor<4x1x1x64xf16>, tensor<4x64x1x1xf16>, tensor<4x64x1x1xui2>
+      -> tensor<1x64x1x1xf32>
+    VPU.Yield %correction : tensor<1x64x1x1xf32>
+  }
+  return %result : tensor<1x64x1x1xf32>
+}
+
+// -----
+
 #NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
 
 

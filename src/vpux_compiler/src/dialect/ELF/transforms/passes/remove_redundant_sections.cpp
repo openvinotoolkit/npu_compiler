@@ -14,12 +14,13 @@
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SetVector.h>
 #include <mlir/IR/BuiltinAttributes.h>
 #include <mlir/IR/Verifier.h>
 
 namespace vpux::ELF {
-#define GEN_PASS_DECL_REMOVEREDUNDANTREGISTERSECTIONS
-#define GEN_PASS_DEF_REMOVEREDUNDANTREGISTERSECTIONS
+#define GEN_PASS_DECL_REMOVEREDUNDANTSECTIONS
+#define GEN_PASS_DEF_REMOVEREDUNDANTSECTIONS
 #include "vpux/compiler/dialect/ELF/passes.hpp.inc"
 }  // namespace vpux::ELF
 
@@ -28,6 +29,40 @@ using namespace vpux;
 namespace {
 
 using SymbolUses = mlir::SmallVector<mlir::SymbolTable::SymbolUse>;
+
+// An ELF Section OP is basically a container for other OPS. An empty one represents no real usage.
+// Furthermore, by current ELF design, symbolic relationships are direct usage-based.
+// AKA: if a section can be removed, all it's users are safe to remove (aka a section's symbol or relocation sections
+// that target the particular section)
+void recursivelyRemove(const ELF::SymbolUserMap& symbolUserMap, mlir::Operation* symbol, ELF::MainOp main,
+                       SmallVector<mlir::Operation*, 16>& toErase) {
+    if (bool alreadyRemoved = (symbol->getParentOp() == nullptr); alreadyRemoved) {
+        return;
+    }
+
+    if (mlir::isa<mlir::SymbolOpInterface>(symbol)) {
+        if (symbol->getNumRegions() != 0) {
+            assert(symbol->getNumRegions() == 1 && "Expected ELF.Section to have exactly one region");
+            for (auto& op : llvm::make_early_inc_range(symbol->getRegion(0).getOps())) {
+                recursivelyRemove(symbolUserMap, &op, main, toErase);
+            }
+        }
+
+        auto users = symbolUserMap.getDirectUsers(symbol);
+        for (auto user : llvm::make_early_inc_range(users)) {
+            recursivelyRemove(symbolUserMap, user, main, toErase);
+        }
+    } else {
+        // it may not be the case, but for safety erase also all SSA users
+        auto users = symbol->getUsers();
+        for (auto user : llvm::make_early_inc_range(users)) {
+            recursivelyRemove(symbolUserMap, user, main, toErase);
+        }
+    }
+
+    toErase.push_back(symbol);
+    symbol->remove();
+}
 
 // Checks whether a SymbolRefAttr rooted at removedRootSymbol appears anywhere inside attr, at any nesting depth
 // (mirrors what mlir::SymbolTable's internal walkSymbolRefs does via Attribute::walk).
@@ -107,14 +142,13 @@ bool isDmaOp(mlir::Operation* op) {
     return op->hasTrait<vpux::DMAOpTrait>();
 }
 
-bool hasNonDmaUser(llvm::ArrayRef<mlir::SymbolTable::SymbolUse> users) {
-    return llvm::find_if(users, [](auto user) {
-               auto* userOp = user.getUser();
+bool hasNonDmaUser(llvm::ArrayRef<mlir::Operation*> users) {
+    return llvm::find_if(users, [](auto userOp) {
                return !mlir::isa<ELF::SymbolOp>(userOp) && !isDmaOp(userOp);
            }) != users.end();
 }
 
-void cleanupRegisterSection(mlir::Operation* symbol, llvm::ArrayRef<mlir::SymbolTable::SymbolUse> users,
+void cleanupRegisterSection(mlir::Operation* symbol, llvm::ArrayRef<mlir::Operation*> users,
                             SmallVector<mlir::Operation*, 16>& toErase) {
     auto symbolInterface = mlir::dyn_cast<mlir::SymbolOpInterface>(symbol);
     if (!symbolInterface) {
@@ -122,8 +156,7 @@ void cleanupRegisterSection(mlir::Operation* symbol, llvm::ArrayRef<mlir::Symbol
     }
 
     auto symName = symbolInterface.getName();
-    for (auto user : users) {
-        auto* userOp = user.getUser();
+    for (auto userOp : users) {
         if (mlir::isa<ELF::SymbolOp>(userOp)) {
             // remove symbol from symbol table (example ELF.Symbol @elfsym.reg.Register.0)
             toErase.push_back(userOp);
@@ -133,7 +166,13 @@ void cleanupRegisterSection(mlir::Operation* symbol, llvm::ArrayRef<mlir::Symbol
         }
     }
 
-    // elf section to remove (example: ELF.CreateLogicalSection @reg.Register.0)
+    // remove the section, which achieves:
+    // 1. uses of the section don't need to be cleared up before
+    //    recursivelyRemove(): they've already been handled and shouldn't be
+    //    removed (again) - since the section is removed here, the uses won't be
+    //    touched (see below)
+    // 2. the section itself would short-cicuit in recursivelyRemove()
+    // 3. ops inside the section are also going to be removed
     toErase.push_back(symbol);
     symbol->remove();
 }
@@ -145,29 +184,39 @@ bool isRegisterBufferSection(ELF::LogicalSectionOp section) {
             });
 }
 
-struct SectionToErase {
-    ELF::LogicalSectionOp section;
-    SymbolUses users;
-};
-
-class RemoveRedundantRegisterSectionsPass final :
-        public ELF::impl::RemoveRedundantRegisterSectionsBase<RemoveRedundantRegisterSectionsPass> {
+class RemoveRedundantSectionsPass final : public ELF::impl::RemoveRedundantSectionsBase<RemoveRedundantSectionsPass> {
 public:
-    explicit RemoveRedundantRegisterSectionsPass(Logger log) {
+    explicit RemoveRedundantSectionsPass(Logger log) {
         Base::initLogger(log, Base::getArgumentName());
     }
 
 private:
     void safeRunOnFunc() final;
+
+    void removeRegisterSections(ELF::MainOp elfMain, const ELF::SymbolUserMap& symbolUserMap,
+                                SmallVector<mlir::Operation*, 16>& toErase);
+    void removeEmptySections(ELF::MainOp elfMain, const ELF::SymbolUserMap& symbolUserMap,
+                             SmallVector<mlir::Operation*, 16>& toErase);
 };
 
-void RemoveRedundantRegisterSectionsPass::safeRunOnFunc() {
+void RemoveRedundantSectionsPass::safeRunOnFunc() {
     auto funcOp = getOperation();
 
     auto mainOps = to_small_vector(funcOp.getOps<ELF::MainOp>());
     VPUX_THROW_UNLESS(mainOps.size() == 1, "Expected exactly one ELF mainOp. Got {0}", mainOps.size());
     auto elfMain = mainOps[0];
 
+    const ELF::SymbolUserMap symbolUserMap(elfMain);
+    SmallVector<mlir::Operation*, 16> toErase;
+    removeRegisterSections(elfMain, symbolUserMap, toErase);
+    removeEmptySections(elfMain, symbolUserMap, toErase);
+    for (auto op : toErase) {
+        op->destroy();
+    }
+}
+
+void RemoveRedundantSectionsPass::removeRegisterSections(ELF::MainOp elfMain, const ELF::SymbolUserMap& symbolUserMap,
+                                                         SmallVector<mlir::Operation*, 16>& toErase) {
     ELF::SymbolReferenceMap symRefMap(elfMain);
 
     llvm::DenseSet<mlir::Operation*> relocationSources;
@@ -186,6 +235,10 @@ void RemoveRedundantRegisterSectionsPass::safeRunOnFunc() {
         }
     }
 
+    struct SectionToErase {
+        ELF::LogicalSectionOp section;
+        std::vector<mlir::Operation*> users;
+    };
     SmallVector<SectionToErase> sectionsToErase;
     for (auto section : elfMain.getOps<ELF::LogicalSectionOp>()) {
         if (!isRegisterBufferSection(section)) {
@@ -196,7 +249,14 @@ void RemoveRedundantRegisterSectionsPass::safeRunOnFunc() {
             continue;
         }
 
-        auto users = vpux::ELF::getSymbolUses(section.getOperation(), elfMain);
+        auto users = to_std_vector(symbolUserMap.getDirectUsers(section));
+        // direct users of section have to be extended with users of every op
+        // inside that section
+        for (auto op : section.getOps<mlir::SymbolOpInterface>()) {
+            auto opUsers = symbolUserMap.getDirectUsers(op);
+            users.insert(users.end(), opUsers.begin(), opUsers.end());
+        }
+
         if (hasNonDmaUser(users)) {
             continue;
         }
@@ -204,18 +264,22 @@ void RemoveRedundantRegisterSectionsPass::safeRunOnFunc() {
         sectionsToErase.push_back({section, std::move(users)});
     }
 
-    SmallVector<mlir::Operation*, 16> toErase;
     for (auto& sectionToErase : sectionsToErase) {
         cleanupRegisterSection(sectionToErase.section.getOperation(), sectionToErase.users, toErase);
     }
+}
 
-    for (auto op : toErase) {
-        op->destroy();
+void RemoveRedundantSectionsPass::removeEmptySections(ELF::MainOp elfMain, const ELF::SymbolUserMap& symbolUserMap,
+                                                      SmallVector<mlir::Operation*, 16>& toErase) {
+    for (auto section : llvm::make_early_inc_range(elfMain.getOps<ELF::ElfSectionInterface>())) {
+        if (section.getBlock()->empty()) {
+            recursivelyRemove(symbolUserMap, section, elfMain, toErase);
+        }
     }
 }
 
 }  // namespace
 
-std::unique_ptr<mlir::Pass> vpux::ELF::createRemoveRedundantRegisterSectionsPass(Logger log) {
-    return std::make_unique<RemoveRedundantRegisterSectionsPass>(log);
+std::unique_ptr<mlir::Pass> vpux::ELF::createRemoveRedundantSectionsPass(Logger log) {
+    return std::make_unique<RemoveRedundantSectionsPass>(log);
 }

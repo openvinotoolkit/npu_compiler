@@ -29,6 +29,12 @@ public:
     void optimizeStrategyPairsOnModel();
 
 private:
+    // Defined only in unit tests to populate rollback assignments, invoke private cost helpers and inspect the model.
+    // Explicit assignments let regression tests verify original and candidate costs without depending on the
+    // rollback search's starting-node choice or VPUNN strategy preferences, while keeping helpers out of the public
+    // API.
+    friend class SubgraphOptimizerTestPeer;
+
     struct SubgraphOptConfig {
         // indicate if using rollback strategy for cost calculation
         bool useRollbackStrategy;
@@ -37,6 +43,9 @@ private:
     };
 
     VPU::MultiClusterStrategy getRollbackStrategy(VPU::ClusteredOpInterface op);
+
+    double getCandidateCost(VPU::ClusteredOpInterface op, VPU::MultiClusterStrategy strategy);
+    std::optional<double> getSubgraphCost(const SubgraphOptConfig& config);
 
     bool isValidStrategy(VPU::ClusteredOpInterface op, VPU::MultiClusterStrategy strategy);
     bool isStrategySOHLike(VPU::ClusteredOpInterface op);

@@ -77,7 +77,7 @@ OverlapDistributionParams getActivationOverlappedParams(VPU::ClusteredOpInterfac
                                                         vpux::NDTypeInterface inputType = nullptr,
                                                         const vpux::TileInfo& tileInfo = vpux::TileInfo(ShapeRef()));
 
-std::set<VPU::ClusteredOpInterface> getSiblingOps(mlir::Operation* op);
+std::set<VPU::ClusteredOpInterface> getSiblingOps(mlir::Operation* op, bool includeAllConcat = false);
 
 bool isPassthroughOp(mlir::Operation* op);
 

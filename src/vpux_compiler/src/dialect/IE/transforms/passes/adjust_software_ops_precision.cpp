@@ -84,6 +84,7 @@ mlir::LogicalResult DynamicDequantizeConverter::matchAndRewrite(IE::DynamicDequa
                                                          mlir::TypeAttr::get(cvtElemType));
     auto newDynamicDequantizeOp = IE::DynamicDequantizeOp::create(rewriter, origOp->getLoc(), origOp.getInput(),
                                                                   scaleCvt, origOp.getZp(), cvtElemType);
+    newDynamicDequantizeOp.setTransposeZpAttr(origOp.getTransposeZpAttr());
     if (origOp->hasAttr(IE::SYNTHETIC_DYN_DEQUANT_ATTR)) {
         newDynamicDequantizeOp->setAttr(IE::SYNTHETIC_DYN_DEQUANT_ATTR,
                                         origOp->getAttr(IE::SYNTHETIC_DYN_DEQUANT_ATTR));

@@ -253,6 +253,7 @@ public:
         std::set<Element> _consumers;
         std::set<Element> _prevUsers;
 
+        IntervalUsersType() = default;
         IntervalUsersType(const Element& prod): _producers({prod}) {
         }
         IntervalUsersType(const Element& prod, const std::set<Element>& cons): _producers({prod}), _consumers(cons) {
@@ -293,7 +294,6 @@ public:
     using EndPointTreeType = std::map<EndPointType, IntervalUsersType>;
     using ConstEndPointIteratorType = typename EndPointTreeType::const_iterator;
 
-    // Invariant: itrBegin_ should always point to
     class IntervalIteratorType {
     public:
         IntervalIteratorType(ConstEndPointIteratorType begin, ConstEndPointIteratorType end)
@@ -316,6 +316,7 @@ public:
             // Invariant: itrBegin_ always points to a left end //
             ++itrBegin_;
             assert(itrBegin_ != itrEnd_);
+            assert(itrBegin_->first.isRightEnd());
             ++itrBegin_;
             return *this;
         }
@@ -376,9 +377,37 @@ public:
             return false;
         }
 
+        // Only the left end point value is read (IntervalIteratorType), so the right end point stores no users.
         _tree.insert(itr /*hint*/, std::make_pair(lkey, prodCons));
-        _tree.insert(itr /*hint*/, std::make_pair(rkey, prodCons));
+        _tree.insert(itr /*hint*/, std::make_pair(rkey, IntervalUsersType()));
         return true;
+    }
+
+    bool insert(const Unit& ibeg, const Unit& iend, IntervalUsersType&& prodCons) {
+        assert(ibeg <= iend);
+        EndPointType lkey(ibeg, LEFT_END), rkey(iend, RIGHT_END);
+        ConstEndPointIteratorType itr = _tree.lower_bound(lkey);
+
+        if (!isIntervalDisjoint(lkey, rkey, itr)) {
+            return false;
+        }
+
+        // Only the left end point value is read (IntervalIteratorType), so the right end point stores no users.
+        _tree.insert(itr /*hint*/, std::make_pair(lkey, std::move(prodCons)));
+        _tree.insert(itr /*hint*/, std::make_pair(rkey, IntervalUsersType()));
+        return true;
+    }
+
+    // Erase an existing interval [ibeg, iend] and return its users.
+    IntervalUsersType extract(const Unit& ibeg, const Unit& iend) {
+        auto litr = _tree.find(EndPointType(ibeg, LEFT_END));
+        auto ritr = _tree.find(EndPointType(iend, RIGHT_END));
+        assert((litr != _tree.end()) && (ritr != _tree.end()));
+
+        auto users = std::move(litr->second);
+        _tree.erase(litr);
+        _tree.erase(ritr);
+        return users;
     }
 
     bool erase(const Unit& ibeg, const Unit& iend) {

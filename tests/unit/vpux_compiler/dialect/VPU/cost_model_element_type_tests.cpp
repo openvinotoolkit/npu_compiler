@@ -5,6 +5,7 @@
 
 #include "vpux/compiler/core/types/quantile_types/types.hpp"
 #include "vpux/compiler/dialect/VPU/utils/cost_model/cost_model.hpp"
+#include "vpux/compiler/dialect/VPUIP/IR/attributes.hpp"
 
 #include "common/utils.hpp"
 
@@ -111,6 +112,40 @@ TEST_F(MLIR_VPUNNElementTypeTest, QuantizedIntegerStorage) {
         EXPECT_EQ(VPU::getVPUNNElementType(quantType(intType(width, Signedness::Unsigned), /*isSigned=*/false)),
                   unsignedDataType);
     }
+}
+
+TEST_F(MLIR_VPUNNElementTypeTest, DPULayerWeightTypeForNPU40XX) {
+    constexpr int64_t dimension = 16;
+    VPUIP::WorkloadCostParams params{};
+    params.nceTaskType = VPUIP::NCETaskType::CONV;
+    params.inDataType = mlir::Float16Type::get(&ctx);
+    params.outDataType = mlir::Float16Type::get(&ctx);
+    params.inOrder = DimsOrder::NHWC;
+    params.outOrder = DimsOrder::NHWC;
+    params.arch = config::ArchKind::NPU40XX;
+    params.vpuDevice = VPUNN::VPUDevice::VPU_4_0;
+    params.inputShape = Shape({1, dimension, dimension, dimension});
+    params.outputShape = params.inputShape;
+    params.padInfo = PadInfo(0, 0, 0, 0);
+    params.kernelSize = {1, 1};
+    params.kernelStride = {1, 1};
+
+    EXPECT_EQ(VPU::getDPULayer(params).weight_type, std::nullopt);
+
+    params.weightsDataType = quantType(intType(2, Signedness::Unsigned), /*isSigned=*/false);
+    ASSERT_EQ(legacy(*params.weightsDataType), VPUNN::DataType::UINT2);
+    EXPECT_EQ(VPU::getDPULayer(params).weight_type, VPUNN::DataType::UINT4);
+
+    params.weightsDataType = quantType(intType(2), /*isSigned=*/true);
+    EXPECT_EQ(VPU::getDPULayer(params).weight_type, VPUNN::DataType::INT2);
+
+    params.weightsDataType = quantType(intType(4, Signedness::Unsigned), /*isSigned=*/false);
+    EXPECT_EQ(VPU::getDPULayer(params).weight_type, VPUNN::DataType::UINT4);
+
+    params.arch = config::ArchKind::NPU50XX;
+    params.vpuDevice = VPUNN::VPUDevice::NPU_5_0;
+    params.weightsDataType = quantType(intType(2, Signedness::Unsigned), /*isSigned=*/false);
+    EXPECT_EQ(VPU::getDPULayer(params).weight_type, VPUNN::DataType::UINT2);
 }
 
 // Low-precision float storage must not be reported as an integer of the same width.

@@ -22,8 +22,10 @@ VFScheduling::~VFScheduling() = default;
 
 bool VFScheduling::validate(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
                             const Byte reservedMemory) const {
-    return validateScenario(config, tilingInfo, reservedMemory) &&
-           _costStrategy->validate(*this, config, tilingInfo, reservedMemory);
+    const auto totalReservedMemory =
+            reservedMemory + config.getReservedMemory(tilingInfo) + getReductionAccumulatorSize(config, tilingInfo);
+    return validateScenario(config, tilingInfo, totalReservedMemory) &&
+           _costStrategy->validate(*this, config, tilingInfo, totalReservedMemory);
 }
 
 const std::deque<std::shared_ptr<IVFScheduling<VFConfig>>>& VFScheduling::nextChecks() const {
@@ -80,6 +82,28 @@ Byte VFScheduling::getOutputsSize(VFConfig& config, const TilingOperationStorage
     }
 
     return outputSize;
+}
+
+Byte VFScheduling::getReductionAccumulatorSize(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo) const {
+    const auto index = 0;
+    auto accumulatorSize = Byte(0);
+
+    for (auto op : config.getOutputs()) {
+        // The first tile of a split reduction is partial, its result lives until the last tile of the output tile
+        if (isFinalOutputTile(op, tilingInfo, index)) {
+            continue;
+        }
+        auto tileInfo = tilingInfo->getRef(op, index);
+        VPUX_THROW_WHEN(!tileInfo.has_value(), "There is no information about tile {0} of operation {1}", index, *op);
+
+        const auto& tileInfoValue = tileInfo.value().get();
+        const auto& tileTypes = config.getOperationTypes(op, tileInfoValue.second, tileInfoValue.first.tiles);
+        VPUX_THROW_WHEN(tileTypes.empty(), "There is no output type for tile of operation {0}", *op);
+
+        accumulatorSize += tileTypes.back().getTotalAllocSize();
+    }
+
+    return accumulatorSize;
 }
 
 Byte VFScheduling::getResidentOutputSize(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,

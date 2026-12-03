@@ -10,6 +10,7 @@
 #include "vpux/compiler/dialect/VPU/IR/ops/internal.hpp"
 #include "vpux/compiler/dialect/VPU/IR/type_interfaces.hpp"
 #include "vpux/compiler/dialect/VPU/utils/json_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/singleton_cache.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vertical_fusion_utils.hpp"
 #include "vpux/compiler/dialect/config/IR/resources.hpp"
 #include "vpux/compiler/dialect/config/IR/utils.hpp"
@@ -23,9 +24,11 @@
 #include <llvm/ADT/STLExtras.h>
 
 #include <cinttypes>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -42,6 +45,14 @@ void PrecomputedStrategyTable::setBuiltinTable(const uint8_t* data, std::size_t 
 
 ArrayRef<uint8_t> PrecomputedStrategyTable::getBuiltinTable() const {
     return _builtinTable;
+}
+
+void PrecomputedStrategyTable::setBuiltinICTable(const uint8_t* data, std::size_t size) {
+    _builtinICTable = {data, size};
+}
+
+ArrayRef<uint8_t> PrecomputedStrategyTable::getBuiltinICTable() const {
+    return _builtinICTable;
 }
 
 namespace {
@@ -191,6 +202,11 @@ uint64_t computeOpStrategyHash(mlir::Operation* op, StringRef device, int64_t nu
     return h;
 }
 
+std::string getOpStrategyHashKey(mlir::Operation* op) {
+    const auto device = config::stringifyArchKind(config::getArch(op)).str();
+    return hashToHex(computeOpStrategyHash(op, device, getNumDpuTiles(op)));
+}
+
 namespace {
 
 // ── PTC binary format (version 2) ──────────────────────────────────────────────
@@ -204,7 +220,8 @@ namespace {
 //   pipeline_idx[2]  pipeline-mode index; PTC_NONE_U16 = none (placeholder)
 //   _pad[4]          reserved, zero
 //   temporal[5×4]    int32 tiling values; trailing zeros = unused dims (valid >= 1)
-//   _reserved[28]    reserved for future use
+//   ic_tiling[4]     uint32 input-channel chunk count of the IC strategy table; 0 = none
+//   _reserved[24]    reserved for future use
 //
 // Probe: uint32(key) & (ht_slots-1), linear probing, empty slot = PTC_EMPTY_SLOT.
 // All multi-byte integers are little-endian.
@@ -229,9 +246,11 @@ struct PtcRecord {
     uint16_t pipeline_idx;  // pipeline-mode index; PTC_NONE_U16 = none (placeholder)
     uint8_t _pad[4];        // reserved, zero
     int32_t temporal[5];    // temporal-tiling values; trailing zeros = unused dims
-    uint8_t _reserved[28];  // reserved for future use
+    uint32_t ic_tiling;     // IC chunk count (IC strategy table); 0 = none
+    uint8_t _reserved[24];  // reserved for future use
 };
 static_assert(sizeof(PtcRecord) == 64, "PtcRecord size mismatch");
+static_assert(offsetof(PtcRecord, ic_tiling) == 36, "PtcRecord ic_tiling offset must match the converter");
 
 // Applies decoded spatial and/or temporal strategy fields to an op and marks
 // it as pinned.  Either argument may be absent (std::nullopt / null attr).
@@ -249,73 +268,179 @@ void pinOpStrategies(mlir::Operation* op, std::optional<VPU::MultiClusterStrateg
     }
 }
 
-}  // namespace
+// Read-only view of a binary PTC table whose header and size have been validated. Records are read with memcpy, as
+// the embedded blob carries no alignment guarantee.
+class PtcTableView {
+public:
+    // Returns std::nullopt, after a warning naming the table (e.g. "builtin table"), if buf is not a valid table.
+    static std::optional<PtcTableView> create(ArrayRef<uint8_t> buf, StringRef what, Logger log) {
+        const auto bufSize = buf.size();
+        if (bufSize < sizeof(PtcHeader)) {
+            log.warning("[PTC] {0} too small for a valid header", what);
+            return std::nullopt;
+        }
+        PtcHeader hdr;
+        std::memcpy(&hdr, buf.data(), sizeof(PtcHeader));
+        if (std::memcmp(hdr.magic, PTC_MAGIC, 4) != 0) {
+            log.warning("[PTC] {0} has invalid magic bytes", what);
+            return std::nullopt;
+        }
+        if (hdr.version != PTC_VERSION) {
+            log.warning("[PTC] {0} has unsupported version {1} (expected {2}); "
+                        "regenerate the .ptc file with the current compiler",
+                        what, hdr.version, PTC_VERSION);
+            return std::nullopt;
+        }
+        if (hdr.ht_slots == 0 || (hdr.ht_slots & (hdr.ht_slots - 1u)) != 0) {
+            log.warning("[PTC] {0} has invalid ht_slots={1} (must be a non-zero power of two)", what, hdr.ht_slots);
+            return std::nullopt;
+        }
+        const uint64_t expectedSize = sizeof(PtcHeader) + static_cast<uint64_t>(hdr.ht_slots) * sizeof(uint32_t) +
+                                      static_cast<uint64_t>(hdr.n_entries) * sizeof(PtcRecord);
+        if (static_cast<uint64_t>(bufSize) < expectedSize) {
+            log.warning("[PTC] {0} is truncated ({1} < {2} bytes)", what, bufSize, expectedSize);
+            return std::nullopt;
+        }
+        log.debug("[PTC] Header OK: version={0}, n_entries={1}, ht_slots={2}", hdr.version, hdr.n_entries,
+                  hdr.ht_slots);
+        return PtcTableView(buf, hdr);
+    }
 
-void applyPrecomputedStrategyTableBinary(ArrayRef<uint8_t> buf, mlir::func::FuncOp func, Logger log) {
-    const auto device = config::stringifyArchKind(config::getArch(func.getOperation())).str();
-    const auto bufSize = buf.size();
-    if (bufSize < sizeof(PtcHeader)) {
-        log.warning("[PTC] builtin table too small for a valid header");
-        return;
+    uint32_t size() const {
+        return _hdr.n_entries;
     }
-    PtcHeader hdr;
-    std::memcpy(&hdr, buf.data(), sizeof(PtcHeader));
-    if (std::memcmp(hdr.magic, PTC_MAGIC, 4) != 0) {
-        log.warning("[PTC] builtin table has invalid magic bytes");
-        return;
-    }
-    if (hdr.version != PTC_VERSION) {
-        log.warning("[PTC] builtin table has unsupported version {0} (expected {1}); "
-                    "regenerate the .ptc file with the current compiler",
-                    hdr.version, PTC_VERSION);
-        return;
-    }
-    if (hdr.ht_slots == 0 || (hdr.ht_slots & (hdr.ht_slots - 1u)) != 0) {
-        log.warning("[PTC] builtin table has invalid ht_slots={0} (must be a non-zero power of two)", hdr.ht_slots);
-        return;
-    }
-    const uint64_t expectedSize = sizeof(PtcHeader) + static_cast<uint64_t>(hdr.ht_slots) * sizeof(uint32_t) +
-                                  static_cast<uint64_t>(hdr.n_entries) * sizeof(PtcRecord);
-    if (static_cast<uint64_t>(bufSize) < expectedSize) {
-        log.warning("[PTC] builtin table is truncated ({0} < {1} bytes)", bufSize, expectedSize);
-        return;
-    }
-    log.debug("[PTC] Header OK: version={0}, n_entries={1}, ht_slots={2}", hdr.version, hdr.n_entries, hdr.ht_slots);
 
-    const size_t htOffset = sizeof(PtcHeader);
-    const size_t recOffset = htOffset + hdr.ht_slots * sizeof(uint32_t);
-
-    const auto readU32 = [&](size_t byteOffset) -> uint32_t {
-        uint32_t v;
-        std::memcpy(&v, buf.data() + byteOffset, sizeof(uint32_t));
-        return v;
-    };
-
-    const auto readRecord = [&](uint32_t idx) -> PtcRecord {
+    PtcRecord record(uint32_t idx) const {
         PtcRecord rec;
-        std::memcpy(&rec, buf.data() + recOffset + idx * sizeof(PtcRecord), sizeof(PtcRecord));
+        std::memcpy(&rec, _buf.data() + recordOffset() + idx * sizeof(PtcRecord), sizeof(PtcRecord));
         return rec;
-    };
+    }
 
     // Probe: lower 32 bits of key & (ht_slots-1), linear probing.
-    const auto findRecord = [&](uint64_t hashKey) -> std::optional<PtcRecord> {
-        uint32_t probe = static_cast<uint32_t>(hashKey) & (hdr.ht_slots - 1u);
-        for (uint32_t step = 0; step < hdr.ht_slots; ++step) {
-            const uint32_t idx = readU32(htOffset + probe * sizeof(uint32_t));
+    std::optional<PtcRecord> find(uint64_t hashKey) const {
+        uint32_t probe = static_cast<uint32_t>(hashKey) & (_hdr.ht_slots - 1u);
+        for (uint32_t step = 0; step < _hdr.ht_slots; ++step) {
+            uint32_t idx;
+            std::memcpy(&idx, _buf.data() + sizeof(PtcHeader) + probe * sizeof(uint32_t), sizeof(uint32_t));
             if (idx == PTC_EMPTY_SLOT) {
                 return std::nullopt;
             }
-            if (idx >= hdr.n_entries) {
+            if (idx >= _hdr.n_entries) {
                 return std::nullopt;  // corrupted slot
             }
-            const PtcRecord rec = readRecord(idx);
+            const PtcRecord rec = record(idx);
             if (rec.key == hashKey) {
                 return rec;
             }
-            probe = (probe + 1u) & (hdr.ht_slots - 1u);
+            probe = (probe + 1u) & (_hdr.ht_slots - 1u);
         }
         return std::nullopt;
+    }
+
+private:
+    PtcTableView(ArrayRef<uint8_t> buf, const PtcHeader& hdr): _buf(buf), _hdr(hdr) {
+    }
+
+    size_t recordOffset() const {
+        return sizeof(PtcHeader) + _hdr.ht_slots * sizeof(uint32_t);
+    }
+
+    ArrayRef<uint8_t> _buf;
+    PtcHeader _hdr;
+};
+
+#if defined(VPUX_DEVELOPER_BUILD)
+// Parses an IC strategy JSON: {"<16 hex digit key>": {"ic_tiling": <count>, ...}, ...}; only ic_tiling is read.
+llvm::StringMap<int64_t> parseICStrategyTableJSON(StringRef jsonText) {
+    llvm::StringMap<int64_t> table;
+    if (jsonText.empty()) {
+        return table;
+    }
+    auto parsed = llvm::json::parse(jsonText);
+    if (!parsed) {
+        VPUX_THROW("Invalid IC strategy table: {0}", llvm::toString(parsed.takeError()));
+    }
+    const auto* root = parsed->getAsObject();
+    VPUX_THROW_UNLESS(root != nullptr, "IC strategy table must be a JSON object");
+    const auto isLowerHexDigit = [](char ch) {
+        return llvm::isDigit(ch) || (ch >= 'a' && ch <= 'f');
     };
+    for (const auto& [key, value] : *root) {
+        // A key in any other form can never match a descriptor hash.
+        const StringRef keyView = key;
+        VPUX_THROW_UNLESS(keyView.size() == 16 && llvm::all_of(keyView, isLowerHexDigit),
+                          "IC strategy key '{0}' must be 16 lowercase hexadecimal digits", keyView);
+        const auto* entry = value.getAsObject();
+        VPUX_THROW_UNLESS(entry != nullptr, "IC strategy '{0}' must be a JSON object", key.str());
+        const auto chunks = entry->getInteger("ic_tiling");
+        VPUX_THROW_UNLESS(chunks.has_value() && chunks.value() >= 1,
+                          "IC strategy '{0}' must specify a positive integer ic_tiling", key.str());
+        table[key.str()] = chunks.value();
+    }
+    return table;
+}
+#endif  // defined(VPUX_DEVELOPER_BUILD)
+
+// Decodes the embedded binary IC strategy table: every record with a non-zero ic_tiling. An invalid table is ignored
+// with a warning, like the main table.
+llvm::StringMap<int64_t> decodeICStrategyTable(ArrayRef<uint8_t> buf) {
+    llvm::StringMap<int64_t> table;
+    if (buf.empty()) {
+        return table;
+    }
+    const auto view = PtcTableView::create(buf, "builtin IC strategy table", Logger::global());
+    if (!view.has_value()) {
+        return table;
+    }
+    for (uint32_t idx = 0; idx < view->size(); ++idx) {
+        const auto rec = view->record(idx);
+        if (rec.ic_tiling != 0) {
+            table[hashToHex(rec.key)] = rec.ic_tiling;
+        }
+    }
+    return table;
+}
+
+// The embedded binary table (registered for NPU5010 only; none elsewhere gives an empty table). In developer builds
+// VPUX_IC_PTC_LOCATION names a JSON table that replaces it, e.g. to try new counts without a rebuild.
+llvm::StringMap<int64_t> loadICStrategyTableEntries(ArrayRef<uint8_t> builtinTable) {
+#if defined(VPUX_DEVELOPER_BUILD)
+    std::string path;
+    parseEnv("VPUX_IC_PTC_LOCATION", path);
+    if (!path.empty()) {
+        std::ifstream file(path);
+        VPUX_THROW_UNLESS(file.is_open(), "Cannot open IC strategy table '{0}'", path);
+        std::string contents(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>{});
+        VPUX_THROW_WHEN(file.bad(), "Failed to read IC strategy table '{0}'", path);
+        VPUX_THROW_WHEN(contents.empty(), "IC strategy table '{0}' is empty; use an empty JSON object to disable it",
+                        path);
+        Logger::global().info("[PTC] IC strategy table overridden by '{0}'", path);
+        return parseICStrategyTableJSON(contents);
+    }
+#endif
+    return decodeICStrategyTable(builtinTable);
+}
+
+}  // namespace
+
+const llvm::StringMap<int64_t>& PrecomputedStrategyTable::getICTable() {
+    std::call_once(_icTableOnce, [this] {
+        _icTable = loadICStrategyTableEntries(_builtinICTable);
+        Logger::global().debug("[PTC] IC strategy table loaded ({0} entries)", _icTable.size());
+    });
+    return _icTable;
+}
+
+const llvm::StringMap<int64_t>& loadICStrategyTable(mlir::func::FuncOp func) {
+    return getPrecomputedStrategyTable(func->getContext()).getICTable();
+}
+
+void applyPrecomputedStrategyTableBinary(ArrayRef<uint8_t> buf, mlir::func::FuncOp func, Logger log) {
+    const auto device = config::stringifyArchKind(config::getArch(func.getOperation())).str();
+    const auto table = PtcTableView::create(buf, "builtin table", log);
+    if (!table.has_value()) {
+        return;
+    }
 
     const int64_t numTiles = getNumDpuTiles(func.getOperation());
     uint32_t nHits = 0, nMisses = 0, nOps = 0;
@@ -330,7 +455,7 @@ void applyPrecomputedStrategyTableBinary(ArrayRef<uint8_t> buf, mlir::func::Func
         const uint64_t hashKey = computeOpStrategyHash(op, device, numTiles);
         log.debug("[PTC] op '{0}' hash={1}", vpux::stringifyPrimaryLocation(op->getLoc()), hashToHex(hashKey));
 
-        const auto rec = findRecord(hashKey);
+        const auto rec = table->find(hashKey);
         if (!rec.has_value()) {
             ++nMisses;
             log.debug("[PTC]   MISS");

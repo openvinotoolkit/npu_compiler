@@ -6,6 +6,58 @@
 // RUN: vpux-opt --split-input-file --init-compiler="platform=%platform% allow-custom-values=true" --tiling-strategy-assignment="tiling-mode=ISOLATED" %s | FileCheck %s
 // REQUIRES: platform-NPU4000 || platform-NPU5010 || platform-NPU6010
 
+config.Resources 1 of @NCE {
+    config.MemoryResource 262144 bytes of @CMX_NN
+    config.ExecutorResource 2 of @SHAVE_ACT
+}
+
+// CHECK-LABEL: @GroupQuantCorrectionTilesOnlyChannels
+func.func @GroupQuantCorrectionTilesOnlyChannels(%partials: tensor<4x16384x1x1xf16>,
+                                                  %activation: tensor<4x1x1x64xf16>,
+                                                  %scales: tensor<4x16384x1x1xf16>,
+                                                  %zeroPoints: tensor<4x16384x1x1xui2>) -> tensor<1x16384x1x1xf32> {
+    %result = VPU.GroupQuantCorrection(%partials, %activation, %scales, %zeroPoints)
+        : tensor<4x16384x1x1xf16>, tensor<4x1x1x64xf16>, tensor<4x16384x1x1xf16>, tensor<4x16384x1x1xui2>
+        -> tensor<1x16384x1x1xf32>
+    return %result : tensor<1x16384x1x1xf32>
+
+    // CHECK: [[CORRECTION:%.+]] = VPU.GroupQuantCorrection
+    // CHECK-SAME: tilingStrategy = [1, {{[2-9][0-9]*}}, 1, 1]
+    // CHECK-SAME: tensor<4x16384x1x1xf16>, tensor<4x1x1x64xf16>, tensor<4x16384x1x1xf16>, tensor<4x16384x1x1xui2> -> tensor<1x16384x1x1xf32>
+    // CHECK: return [[CORRECTION]]
+}
+
+// -----
+
+config.Resources 1 of @NCE {
+    config.MemoryResource 655360 bytes of @CMX_NN
+    config.ExecutorResource 2 of @SHAVE_ACT
+}
+
+// CHECK-LABEL: @GroupCorrectionAccumulatorRequiresTiling
+// CHECK-SAME: [[MATMUL:%[^:]+]]: tensor<1x65536x1x1xf16>
+// CHECK-SAME: [[ACTIVATION:%[^:]+]]: tensor<1x1x1x64xf16>
+// CHECK-SAME: [[SCALES:%[^:]+]]: tensor<1x65536x1x1xf16>
+// CHECK-SAME: [[ZERO_POINTS:%[^:]+]]: tensor<1x65536x1x1xui2>
+func.func @GroupCorrectionAccumulatorRequiresTiling(%input0: tensor<1x65536x1x1xf16>, %input1: tensor<1x1x1x64xf16>,
+                                                   %input2: tensor<1x65536x1x1xf16>, %input3: tensor<1x65536x1x1xui2>)
+    -> tensor<1x65536x1x1xf32> {
+    %initial = VPU.GroupQuantCorrection(%input0, %input1, %input2, %input3)
+        : tensor<1x65536x1x1xf16>, tensor<1x1x1x64xf16>, tensor<1x65536x1x1xf16>, tensor<1x65536x1x1xui2>
+        -> tensor<1x65536x1x1xf32>
+    %next = VPU.GroupQuantCorrection(%input0, %input1, %input2, %input3, %initial)
+        : tensor<1x65536x1x1xf16>, tensor<1x1x1x64xf16>, tensor<1x65536x1x1xf16>, tensor<1x65536x1x1xui2>,
+            tensor<1x65536x1x1xf32> -> tensor<1x65536x1x1xf32>
+        return %next : tensor<1x65536x1x1xf32>
+
+    // CHECK: [[INITIAL:%.+]] = VPU.GroupQuantCorrection([[MATMUL]], [[ACTIVATION]], [[SCALES]], [[ZERO_POINTS]]) :
+    // CHECK: [[NEXT:%.+]] = VPU.GroupQuantCorrection([[MATMUL]], [[ACTIVATION]], [[SCALES]], [[ZERO_POINTS]], [[INITIAL]])
+    // CHECK-SAME: {tilingStrategy = [1, 2, 1, 1]}
+    // CHECK: return [[NEXT]]
+}
+
+// -----
+
 module @Test {
 
 config.Resources 1 of @NCE {

@@ -9,9 +9,11 @@
 #include "vpu_ov2_layer_test.hpp"
 
 #include "openvino/core/type/float16.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/transpose.hpp"
 
 #include <cmath>
 #include <random>
@@ -275,6 +277,64 @@ const std::vector<DynDeQuantAsymParams> paramsAsym = {
 
 INSTANTIATE_TEST_SUITE_P(DynDQAsym, DynDQAsymTestCommon, ::testing::ValuesIn(paramsAsym),
                          DynDQAsymTestCommon::getTestCaseName);
+
+// Test U2 dequantization kernel accuracy using dynamic_dequantize_p00.
+// When the ZP rows are byte-aligned before swapping C/H but not after (e.g., 1x2x4x1xui2),
+// the compiler permutes weights and scales while keeping ZP in its original layout.
+// The dequant kernel will be lowering to p00 version.
+class DynDQP00Test : public VpuOv2LayerTest {
+    void configure_model() override {
+        configuration[ov::intel_npu::compiler_dynamic_quantization.name()] = "YES";
+        configuration[ov::intel_npu::tiles.name()] = 1;
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        std::mt19937 generator(1);
+        std::uniform_int_distribution<unsigned int> packedDistribution(0, 255);
+        const auto& parameters = function->get_parameters();
+        for (size_t inputIndex = 0; inputIndex < parameters.size(); ++inputIndex) {
+            auto tensor = ov::Tensor(parameters[inputIndex]->get_element_type(), targetInputStaticShapes[inputIndex]);
+            if (tensor.get_element_type() == ov::element::u2) {
+                auto* packed = static_cast<uint8_t*>(tensor.data());
+                for (size_t byteIndex = 0; byteIndex < tensor.get_byte_size(); ++byteIndex) {
+                    packed[byteIndex] = static_cast<uint8_t>(packedDistribution(generator));
+                }
+            } else {
+                auto* values = tensor.data<ov::float16>();
+                for (size_t elementIndex = 0; elementIndex < tensor.get_size(); ++elementIndex) {
+                    values[elementIndex] = ov::float16(static_cast<float>(1 + elementIndex) / 16.0f);
+                }
+            }
+            inputs.insert({parameters[inputIndex], tensor});
+        }
+    }
+
+public:
+    void SetUp() override {
+        init_input_shapes(static_shapes_to_test_representation({{1, 6, 8, 64}, {1, 6, 8, 1}, {1, 6, 8, 1}}));
+        const auto weights = std::make_shared<ov::opset1::Parameter>(ov::element::u2, inputDynamicShapes.at(0));
+        const auto zeroPoints = std::make_shared<ov::opset1::Parameter>(ov::element::u2, inputDynamicShapes.at(1));
+        const auto scale = std::make_shared<ov::opset1::Parameter>(ov::element::f16, inputDynamicShapes.at(2));
+        const auto weightsConvert = std::make_shared<ov::opset1::Convert>(weights, ov::element::f16);
+        const auto zeroPointsConvert = std::make_shared<ov::opset1::Convert>(zeroPoints, ov::element::f16);
+        const auto subtract = std::make_shared<ov::opset1::Subtract>(weightsConvert, zeroPointsConvert);
+        const auto multiply = std::make_shared<ov::opset1::Multiply>(subtract, scale);
+        const auto order = ov::opset1::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3});
+        const auto transpose = std::make_shared<ov::opset1::Transpose>(multiply, order);
+        function = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::opset1::Result>(transpose)},
+                                               ov::ParameterVector{weights, zeroPoints, scale}, "DynDQP00");
+        convert_precisions = {{ov::element::f16, ov::element::f32}};
+        outType = ov::element::f16;
+        abs_threshold = 0.0;
+        rel_threshold = 0.0;
+    }
+};
+
+TEST_F(DynDQP00Test, NPU5010_TestKindSubgraph) {
+    setDefaultHardwareMode();
+    run(Platform::NPU5010);
+}
 
 //
 // u16 -> f16 dynamic dequantization.

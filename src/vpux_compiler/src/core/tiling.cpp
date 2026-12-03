@@ -2627,7 +2627,7 @@ DimArr vpux::getTileDimOrder(mlir::Operation* op, TilingMode tilingMode, Logger 
     // if filter channels > activation channels
     //      First tile at C
     // else tile at H
-    auto& cache = VPU::getGlobalOpTilingCache();
+    auto& cache = VPU::getOpTilingCache(op->getContext());
     auto useCache = cache.isCacheSupported();
     llvm::hash_code opHash{};
     if (useCache) {
@@ -2992,7 +2992,7 @@ DimArr vpux::getTileDimOrder(mlir::Operation* op, TilingMode tilingMode, Logger 
                         return tileDimOrder;
                     })
                     .Case<VPU::GroupQuantCorrectionOp>([](mlir::Operation*) {
-                        return DimArr{Dims4D::Act::N, Dims4D::Act::C};
+                        return DimArr{Dims4D::Act::C};
                     })
                     .Case<VPU::GenericSwLayerOp>([](mlir::Operation* op) {
                         auto layerOp = mlir::cast<VPU::GenericSwLayerOp>(op);
@@ -3261,6 +3261,26 @@ int64_t vpux::getByteAddressableTileAlignment(mlir::Value value, Dim tileDim) {
     }
 
     return CHAR_BIT / std::gcd<int64_t>(bitsPerStep, CHAR_BIT);
+}
+
+Dim vpux::swapActChannelAndHeight(Dim dim) {
+    if (dim == Dims4D::Act::C) {
+        return Dims4D::Act::H;
+    }
+    if (dim == Dims4D::Act::H) {
+        return Dims4D::Act::C;
+    }
+    return dim;
+}
+
+void vpux::swapActChannelAndHeight(TileInfo& tile) {
+    std::swap(tile.shape[Dims4D::Act::C], tile.shape[Dims4D::Act::H]);
+    std::swap(tile.offsets[Dims4D::Act::C], tile.offsets[Dims4D::Act::H]);
+    std::swap(tile.axis[Dims4D::Act::C], tile.axis[Dims4D::Act::H]);
+}
+
+void vpux::swapActChannelAndHeight(MutableArrayRef<int64_t> values) {
+    std::swap(values[Dims4D::Act::C.ind()], values[Dims4D::Act::H.ind()]);
 }
 
 void vpux::adjustMaxNumTilesForSubByteAlignment(SmallVector<int64_t>& maxNumTiles, ShapeRef outputShape,
@@ -4231,7 +4251,7 @@ mlir::FailureOr<HWTilingStrategies> vpux::getHWLayerTilingStrategiesWithTileDimO
     // Then the tiling number would be increased to get a pipelining tiling strategy
     // If no feasible pipelining tiling could be found, fallback to isolated tiling strategy
     const auto tilingModeToCheck = tilingMode == TilingMode::PIPELINING ? TilingMode::ISOLATED : tilingMode;
-    auto& cache = VPU::getGlobalOpTilingCache();
+    auto& cache = VPU::getOpTilingCache(op->getContext());
     const auto opHash = cache.calculateOpHash(op, tileDimOrder);
     auto isolatedTiles = cache.getHWLayerTilingStrategyWithTileDimOrder(op, opHash, tilingModeToCheck, tileDimOrder,
                                                                         outputShape, std::nullopt, log);
@@ -4494,7 +4514,7 @@ std::optional<Dim> vpux::getMaxNonOneDim(ShapeRef inputShape) {
 SmallVector<SmallVector<Dim>> getValidPermutations(mlir::Operation* op, TilingMode tilingMode,
                                                    SmallVector<Dim>& dimensions, Logger log) {
     const auto outputShape = getBoundedShape(op->getResult(0));
-    auto& cache = VPU::getGlobalOpTilingCache();
+    auto& cache = VPU::getOpTilingCache(op->getContext());
     auto useCache = cache.isCacheSupported();
     llvm::hash_code opHash{};
     if (useCache) {

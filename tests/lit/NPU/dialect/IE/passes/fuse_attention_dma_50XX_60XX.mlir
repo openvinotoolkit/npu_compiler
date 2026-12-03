@@ -15,7 +15,7 @@ func.func @Fuse_AttentionDMA_LegalConfig(%arg0: tensor<1x12x3600x16xf16>, %arg1:
   return %2 : tensor<1x12x3600x16xf16>
 
   // CHECK-NOT: IE.Attention(
-  // CHECK: IE.AttentionDMA([[ARG0]], [[ARG1]], [[ARG2]]) {operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0>}
+  // CHECK: IE.AttentionDMA([[ARG0]], [[ARG1]], [[ARG2]]) {operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>}
   // CHECK-SAME: tensor<1x12x3600x16xf16>, tensor<1x12x3600x16xf16>, tensor<1x12x16x3600xf16> -> tensor<1x12x3600x16xf16>
   // CHECK-NOT: IE.SDPA
 }
@@ -52,7 +52,7 @@ func.func @Fuse_AttentionDMA_SeqLenK_LeftAligned_Prefill(%arg0: tensor<1x12x3600
   // CHECK-NOT: IE.Greater
   // CHECK-NOT: IE.Select
   // CHECK-NOT: IE.Attention(
-  // CHECK: IE.AttentionDMA([[ARG0]], [[ARG1]], [[ARG2]], [[SEQLENK]]) {operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0>}
+  // CHECK: IE.AttentionDMA([[ARG0]], [[ARG1]], [[ARG2]], [[SEQLENK]]) {operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0>}
   // CHECK-SAME: tensor<1x12x3600x16xf16>, tensor<1x12x3600x16xf16>, tensor<1x12x16x3600xf16>, tensor<1x1xsi32> -> tensor<1x12x3600x16xf16>
   // CHECK-NOT: IE.SDPA
 }
@@ -86,7 +86,7 @@ func.func @Fuse_AttentionDMA_SeqLenK_LeftAligned_Kvcache(%arg0: tensor<1x12x3600
   // CHECK-NOT: IE.Greater
   // CHECK-NOT: IE.Select
   // CHECK-NOT: IE.Attention(
-  // CHECK: IE.AttentionDMA([[ARG0]], [[ARG1]], [[ARG2]], [[SEQLENK]]) {operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0>}
+  // CHECK: IE.AttentionDMA([[ARG0]], [[ARG1]], [[ARG2]], [[SEQLENK]]) {operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0>}
   // CHECK-SAME: tensor<1x12x3600x16xf16>, tensor<1x12x3600x16xf16>, tensor<1x12x16x3600xf16>, tensor<1x1xsi32> -> tensor<1x12x3600x16xf16>
   // CHECK-NOT: IE.SDPA
 }
@@ -172,6 +172,6 @@ func.func @Fuse_AttentionDMA_DynamicShape(%arg0: tensor<1x6x64x64xf16>, %arg1: t
   // CHECK: [[TRANSPOSE:%.+]] = IE.Transpose([[ARG2]])
   // CHECK-NOT: IE.SDPA
   // CHECK-NOT: IE.Attention(
-  // CHECK: [[OUTPUT:%.+]] = IE.AttentionDMA([[ARG0]], [[ARG1]], [[TRANSPOSE]], [[SCALE:%.+]]) {operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0>}
+  // CHECK: [[OUTPUT:%.+]] = IE.AttentionDMA([[ARG0]], [[ARG1]], [[TRANSPOSE]], [[SCALE:%.+]]) {operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0>}
   // CHECK: return [[OUTPUT]]
 }

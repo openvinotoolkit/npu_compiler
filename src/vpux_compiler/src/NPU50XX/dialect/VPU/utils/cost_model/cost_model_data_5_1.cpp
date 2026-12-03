@@ -16,5 +16,9 @@ namespace VPU {
 #include <vpux/compiler/dialect/VPU/generated/precomputed_strategy_table_builtin_5_1.hpp.inc>
 #endif  // VPUX_BUILTIN_PRECOMPUTED_STRATEGY_TABLE_5_1
 
+#ifdef VPUX_BUILTIN_PRECOMPUTED_IC_STRATEGY_TABLE_5_1
+#include <vpux/compiler/dialect/VPU/generated/precomputed_ic_strategy_table_builtin_5_1.hpp.inc>
+#endif  // VPUX_BUILTIN_PRECOMPUTED_IC_STRATEGY_TABLE_5_1
+
 }  // namespace VPU
 }  // namespace vpux

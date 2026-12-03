@@ -9,6 +9,7 @@
 #include "vpux/compiler/dialect/VPU/utils/distributed_tensor_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/explicit_distribution_utils.hpp"
 #include "vpux/compiler/dialect/config/IR/utils.hpp"
+#include "vpux/compiler/dialect/config/utils/config_option_utils.hpp"
 
 #include "vpux/compiler/core/tiling.hpp"
 #include "vpux/compiler/utils/attributes.hpp"
@@ -466,9 +467,9 @@ mlir::FailureOr<VPU::DistributionInfo> inferReshapedDistribution(ShapeRef inputS
             outAlignment = mlir::succeeded(maybeOutAlignment) ? std::move(maybeOutAlignment.value())
                                                               : SmallVector<int64_t>(outputShape.size(), 1);
         }
-        return VPU::getNonOverlappedDistributedNative(outputShape, mode, distribution.getNumTiles(),
-                                                      distribution.getNumClusters(), outAlignment,
-                                                      distribution.hasUniformDistributedSegments());
+        return VPU::getNonOverlappedDistributedNative(
+                outputShape, mode, distribution.getNumTiles(), distribution.getNumClusters(), outAlignment,
+                distribution.hasUniformDistributedSegments(), inType.getContext());
     }
 
     // SEGMENTED / OVERLAPPED: infer output distribution by mapping tiling dim through AffineReshape
@@ -536,7 +537,7 @@ mlir::FailureOr<VPU::DistributionInfo> inferReshapedDistribution(ShapeRef inputS
                 VPU::DistributionInfo(mode, outNumTiles, {}, {}, {}, distribution.getNumClusters(), outAlignment,
                                       distribution.hasUniformDistributedSegments(), {}, {}, {}, {}, {}, std::nullopt);
 
-        auto perClusterShapes = VPU::getPerClusterMemoryShapes(outputShape, tempDistribution);
+        auto perClusterShapes = VPU::getPerClusterMemoryShapes(inType.getContext(), outputShape, tempDistribution);
         if (!perClusterShapes.has_value()) {
             return mlir::failure();
         }
@@ -549,7 +550,7 @@ mlir::FailureOr<VPU::DistributionInfo> inferReshapedDistribution(ShapeRef inputS
                                                      subbyteAlignment, distribution.hasUniformDistributedSegments(), {},
                                                      {}, {}, {}, {}, std::nullopt);
 
-            perClusterShapes = VPU::getPerClusterMemoryShapes(outputShape, tempDistribution);
+            perClusterShapes = VPU::getPerClusterMemoryShapes(inType.getContext(), outputShape, tempDistribution);
             if (!perClusterShapes.has_value()) {
                 return mlir::failure();
             }
@@ -558,7 +559,8 @@ mlir::FailureOr<VPU::DistributionInfo> inferReshapedDistribution(ShapeRef inputS
         }
 
         return VPU::getNonOverlappedDistributedNative(outputShape, mode, outNumTiles, distribution.getNumClusters(),
-                                                      outAlignment, distribution.hasUniformDistributedSegments());
+                                                      outAlignment, distribution.hasUniformDistributedSegments(),
+                                                      inType.getContext());
     }
 
     // Transform per-cluster shapes and offsets through the dim mapping
@@ -622,10 +624,11 @@ vpux::VPU::AffineReshapeOp::inferCastedTypeAndDistribution(vpux::NDTypeInterface
 
     const auto mode = distribution.getDistributionMode();
 
-    // Segmented-like casting through a reshape is enabled starting with NPU50XX;
-    // earlier archs (e.g. NPU40XX) keep the legacy DUPLICATED-only path.
     if (mode == VPU::DistributionMode::SEGMENTED || mode == VPU::DistributionMode::OVERLAPPED) {
-        if (config::getArch(this->getOperation()) <= config::ArchKind::NPU40XX) {
+        auto op = getOperation();
+        const auto arch = config::getArch(op);
+        if (arch < config::ArchKind::NPU40XX ||
+            (arch == config::ArchKind::NPU40XX && config::getOptimizationLevel(op) < 3)) {
             return mlir::failure();
         }
     }

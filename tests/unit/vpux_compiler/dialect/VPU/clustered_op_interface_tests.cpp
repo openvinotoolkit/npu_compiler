@@ -6,6 +6,7 @@
 #include "common/utils.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/comparison.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/data_type.hpp"
+#include "vpux/compiler/dialect/VPU/IR/ops/dpu.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/eltwise.hpp"
 #include "vpux/compiler/dialect/config/IR/utils.hpp"
 
@@ -34,6 +35,85 @@ void getOp(mlir::OwningOpRef<mlir::ModuleOp>& module, OpTy& result) {
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// checkStrategyCompatibility - in-place NCEEltwiseOp ADD inside VerticalFusion
+//
+// An in-place ADD directly nested in VPU.VerticalFusion supports SplitOverKernel.
+// Clustering and SplitOverHeight remain supported; SplitOverWidth and HKSwitch
+// remain unsupported for in-place execution.
+// ---------------------------------------------------------------------------
+
+TEST_F(MLIR_VPU_ClusteredOpInterface, InplaceEltwiseAddInsideVF_StrategyCompatibility) {
+    constexpr llvm::StringLiteral IR = R"(
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+module @test {
+    func.func @main(%input1: tensor<1x256x16x16xf16, {order = #NHWC}>,
+                    %input2: tensor<1x256x16x16xf16, {order = #NHWC}>)
+            -> tensor<1x256x16x16xf16, {order = #NHWC}> {
+        %fusion = VPU.VerticalFusion (%input1 as %lhs: tensor<1x256x16x16xf16, {order = #NHWC}>,
+                                     %input2 as %rhs: tensor<1x256x16x16xf16, {order = #NHWC}>)
+                attributes {tilingStrategy = [1, 1, 1, 1]} -> tensor<1x256x16x16xf16, {order = #NHWC}> {
+            %add = VPU.NCE.Eltwise(%lhs, %rhs) {
+                is_inplace = true, op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEStub<>,
+                resultSegmentSizes = array<i32: 1, 0, 0, 0>
+            } -> tensor<1x256x16x16xf16, {order = #NHWC}>
+            VPU.Yield %add
+        }
+        return %fusion : tensor<1x256x16x16xf16, {order = #NHWC}>
+    }
+}
+)";
+
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(IR, &ctx);
+    ASSERT_TRUE(module);
+    VPU::NCEEltwiseOp eltwiseOp = nullptr;
+    getOp(module, eltwiseOp);
+    ASSERT_NE(eltwiseOp, nullptr);
+
+    EXPECT_TRUE(eltwiseOp.checkStrategyCompatibility(VPU::MultiClusterStrategy::SplitOverKernel, 4));
+    EXPECT_TRUE(eltwiseOp.checkStrategyCompatibility(VPU::MultiClusterStrategy::Clustering, 4));
+    EXPECT_TRUE(eltwiseOp.checkStrategyCompatibility(VPU::MultiClusterStrategy::SplitOverHeight, 4));
+    EXPECT_FALSE(eltwiseOp.checkStrategyCompatibility(VPU::MultiClusterStrategy::SplitOverWidth, 4));
+    EXPECT_FALSE(eltwiseOp.checkStrategyCompatibility(VPU::MultiClusterStrategy::HKSwitch, 4));
+}
+
+// ---------------------------------------------------------------------------
+// checkStrategyCompatibility - in-place NCEEltwiseOp ADD outside VerticalFusion
+//
+// The same in-place ADD directly nested in a function rejects SplitOverKernel.
+// Clustering and SplitOverHeight remain supported; SplitOverWidth and HKSwitch
+// remain unsupported. The VF-only exception must not enable SOK outside VF.
+// ---------------------------------------------------------------------------
+
+TEST_F(MLIR_VPU_ClusteredOpInterface, InplaceEltwiseAddOutsideVF_StrategyCompatibility) {
+    constexpr llvm::StringLiteral IR = R"(
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+module @test {
+    func.func @main(%input1: tensor<1x256x16x16xf16, {order = #NHWC}>,
+                    %input2: tensor<1x256x16x16xf16, {order = #NHWC}>)
+            -> tensor<1x256x16x16xf16, {order = #NHWC}> {
+        %add = VPU.NCE.Eltwise(%input1, %input2) {
+            is_inplace = true, op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEStub<>,
+            resultSegmentSizes = array<i32: 1, 0, 0, 0>
+        } -> tensor<1x256x16x16xf16, {order = #NHWC}>
+        return %add : tensor<1x256x16x16xf16, {order = #NHWC}>
+    }
+}
+)";
+
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(IR, &ctx);
+    ASSERT_TRUE(module);
+    VPU::NCEEltwiseOp eltwiseOp = nullptr;
+    getOp(module, eltwiseOp);
+    ASSERT_NE(eltwiseOp, nullptr);
+
+    EXPECT_FALSE(eltwiseOp.checkStrategyCompatibility(VPU::MultiClusterStrategy::SplitOverKernel, 4));
+    EXPECT_TRUE(eltwiseOp.checkStrategyCompatibility(VPU::MultiClusterStrategy::Clustering, 4));
+    EXPECT_TRUE(eltwiseOp.checkStrategyCompatibility(VPU::MultiClusterStrategy::SplitOverHeight, 4));
+    EXPECT_FALSE(eltwiseOp.checkStrategyCompatibility(VPU::MultiClusterStrategy::SplitOverWidth, 4));
+    EXPECT_FALSE(eltwiseOp.checkStrategyCompatibility(VPU::MultiClusterStrategy::HKSwitch, 4));
+}
 
 // ---------------------------------------------------------------------------
 // isOperationSplitOverWidthCompatible — EqualOp

@@ -172,9 +172,7 @@ void TilingStrategyAssignmentPass::safeRunOnFunc() {
     std::mutex prefetchSetMutex;
     std::mutex strategiesMapMutex;
     auto cleanup = [&]() {
-        auto& cache = VPU::getGlobalOpTilingCache();
-        cache.printStats(_log);
-        cache.cleanUp();
+        VPU::getOpTilingCache(&getContext()).printStats(_log);
         VPU::removeDynamicDimAlignment(func);
     };
     const auto opsToTile = func.getOps<VPU::TilingBuilderOpInterface>();

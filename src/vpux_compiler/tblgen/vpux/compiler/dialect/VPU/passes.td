@@ -662,6 +662,25 @@ def PatternBasedVF : PassBase<"pattern-based-vf", "vpux::FunctionPass"> {
         2. SDPA: Convolution -> SoftMax -> {Convolution, Reduce -> Convolution} -> Eltwise
         3. SDPA: MatMul -> Eltwise -> SoftMax -> MatMul
         4. Dynamic dequantization: optional MemPermute -> DynamicDequantize -> Convolution
+        5. Dynamic-dequant convolution branches followed by an input-channel accumulation Eltwise chain
+        DynamicDequantize -> Convolution merges require SplitOverKernel dequantization and align Conv to SplitOverKernel.
+        With one configured tile, the base chain also accepts dequantization and Conv when neither has a
+        multi-cluster strategy, preserving the existing tiling without adding a SplitOverKernel strategy.
+        After SOH-to-SOK alignment, the search starts with the multidimensional channel limit and retries
+        with the standard channel limit only on failure, retaining the per-cluster cap.
+        Multidimensional merges cap channel tiling at the floor of
+        output channels divided by the configured cluster count and the pipeline-tiling minimum channel size.
+        This bound applies to both aligned and already-SplitOverKernel convolutions during both tiling searches,
+        including channel refinement after spatial adjustment, to limit repeated activation reads.
+        Rejected merges preserve the original Conv strategy and tiling.
+        Accumulation patterns provide reserved-memory accounting and support DPU/SHAVE double buffering.
+        Accumulation merges require a scheduler implementing the pipelined scheduling interface.
+        Their channel search is capped by output channels divided by the configured cluster count and
+        the output operation's minimum efficient channel size from updateTilingSizeForOpAlignment.
+        Rejected accumulation merges fall back to separate branches.
+        For slab accounting and calculator-backed patterns, pipelining validates per-operation working sets
+        and double buffering validates distinct step buffers against full CMX, including reserved memory.
+        Ordinary VF pipelining retains the 95% CMX limit
         Matching chains are merged first so that the generic VF algorithm processes the resulting regions.
     }];
 
@@ -707,6 +726,24 @@ def MergeVfSubgraphs : PassBase<"merge-vertical-fusion-subgraphs", "vpux::Functi
         these versions are as follows:
         - v1 only enables pipelining for the pattern NCE -> SW -> NCE.
         - v2 supports generic pipelining for any subgraph that includes both DPU and ActShave executor
+
+        v2 selects the tiling of a merged subgraph through merge tiling policies, tried in order:
+        - Reduction: the current VF ends with an operation which declares reduction dims through
+          VerticalFusionOpInterface::getReductionDims, and its first operand is produced exclusively
+          by the previous VF through pure view ops. The merged VF is tiled over the reduction dim,
+          optionally combined with a non-reduction dim. The search starts from the producer tiling on the
+          linked dim, so no reduction split is made when the merged subgraph fits without it.
+          The multi-cluster strategy of the producer is aligned to the reduction operation.
+          The merge is accepted by the regular cost comparison. Partial results of a split reduction stay
+          in CMX: their size is reserved in scheduling validation, and the output write is counted only
+          for the last tile of each output slice.
+        - ConvPostEltwise: pinned NCE convolution followed by an eltwise keeps the convolution tiling.
+        - General: searches the allowed dims of the merged subgraph.
+
+            VF { Producer }  [R, C]                         VF { Producer
+                  |                                               |
+            VF { view ops                ======>                view ops
+                 ReductionOp }  [1, C]                          ReductionOp }  tilingStrategy[R] = nR
     }];
 
     let constructor = "vpux::VPU::createMergeVfSubgraphsPass()";
@@ -750,7 +787,11 @@ def VerticalFusionOutlining : PassBase<"vertical-fusion-outlining", "vpux::Modul
 
     let description = [{
         Apply outlining on graph with vertical fusion regions as the point where we separate the graph.
-        Flag options controll the outlining process based on thresholds.
+        Flag options control the outlining process based on thresholds.
+        Keep eligible producers with their consumers to enable DDR transfer optimization across outlining boundaries.
+        Views over function arguments are duplicated into each consumer function when every view value has at most
+        one compute consumer; a view value read by several compute operations stays shared so its data is loaded
+        from DDR only once.
         The following function:
 
         func.func @main (%arg) {
@@ -816,6 +857,21 @@ def VfTiling : PassBase<"vertical-fusion-tiling", "vpux::FunctionPass"> {
         operations that fit within CMX memory constraints. Computes tile dimensions along
         spatial axes so each fused subgraph executes in CMX-sized chunks, then replaces the
         VerticalFusionOp wrapper with the tiled operation sequence.
+
+        The steps which depend on the kind of tiling are implemented by a strategy selected per VF:
+        DefaultVFTilingStrategy tiles the VF outputs and joins the tiles with Concat;
+        ReductionVFTilingStrategy is selected when the tiling strategy splits a reduction dim of the output operation.
+
+        When the tiling strategy splits a reduction dim of the output operation
+        (VerticalFusionOpInterface::getReductionDims), tiles divide the reduced operand instead of the output.
+        Tiles of one output slice are emitted consecutively, and each tile receives the result of the previous
+        tile through VerticalFusionOpInterface::setReductionAccumulator. The last result of each output slice
+        replaces the VF result; distinct output slices are joined with Concat.
+
+            tile 0: Slice -> Producer -> views -> ReductionOp(slice 0)          = acc0
+            tile 1: Slice -> Producer -> views -> ReductionOp(slice 1, acc0)    = acc1
+            ...
+            result = acc(n-1)
     }];
 
     let constructor = "vpux::VPU::createVfTilingPass()";
@@ -1722,6 +1778,15 @@ def ApplyTiling : PassBase<"apply-tiling", "vpux::FunctionPass"> {
         explicit VPU.Slice and VPU.Concat sequences. For each operation with an attached tiling
         strategy, generates per-tile sliced inputs, creates tiled operation instances, and
         concatenates partial results, transforming logical tiles into concrete IR operations.
+        All VF-tagged operations remove standalone tiling loop IDs while preserving VF IDs
+        and tile coordinates, even without a tiling strategy.
+        For non-VF operations, a strategy producing at least MIN_TILING_LOOP_OPS tiles
+        gets a new tiling loop ID and clears existing tile coordinates. Smaller strategies keep
+        the existing loop ID or allocate one if absent.
+        General tiling preserves coordinates on different axes and combines indices on the same axis.
+        Siblings in retained groups use the same nested indexing on axes split again by general tiling,
+        including SCF-tiled siblings. SCF-only groups keep their coordinates unchanged.
+        Operations without a tiling strategy otherwise keep their loop metadata unchanged.
     }];
 
     let constructor = "vpux::VPU::createApplyTilingPass()";
@@ -2011,9 +2076,19 @@ def EnsureNCEOpsSizeRequirements : PassBase<"ensure-nce-ops-size-requirements", 
         concat-axis size and the NCE channel alignment.
         The output channel (OC) check for NCEConvolutionOp and NCEEltwiseOp can be
         independently controlled via skip-conv-oc and skip-eltwise-oc options.
+        Output-channel tiles materialized by this pass share a tiling loop identity and carry
+        per-tile coordinates so later tiling can retain one scheduling region.
+        Existing tiling and VF identities are preserved. ApplyTiling later applies its
+        tile-count-based grouping policy independently of which pass created the tiles.
         Split-channel rewriting for DynamicDequantize weight chains can be enabled
         with enable-split-channel-for-dynamic-dequantize for platforms that support
         DynamicDequantize convolution vertical-fusion patterns.
+        With enable-ic-strategy-table, convolutions whose descriptor matches an entry of the
+        precomputed IC strategy table are split over IC into the chunk count of that entry, instead
+        of the pipelining-aware heuristic split. An entry that cannot be applied leaves the default
+        IC split, with a warning. The resulting convolutions carry `ptc_ic_tiling` (the chunk count on
+        each chunk, 1 for an entry that keeps the convolution unsplit) so that later IC splitting does not
+        re-split them.
 
         For MatMuls that can be split over kernels split is deferred until strategy is
         assigned. This is to allow SOK for MatMuls.
@@ -2048,6 +2123,11 @@ def EnsureNCEOpsSizeRequirements : PassBase<"ensure-nce-ops-size-requirements", 
             "enableSplitChannelForDynamicDequantize", "enable-split-channel-for-dynamic-dequantize",
             "bool", "false",
             "Enable split-channel rewriting for DynamicDequantize weight chains"
+        >,
+        Option<
+            "enableICStrategyTable", "enable-ic-strategy-table",
+            "bool", "false",
+            "Apply IC chunk counts from the precomputed IC strategy table to matching convolutions"
         >
     ];
 
@@ -2072,6 +2152,8 @@ def ConvolutionSplitOverInputChannel : PassBase<"convolution-split-over-input-ch
         The pattern is skipped when:
         - The operation has quantized inputs, weights, or outputs
         - The operation has sparse inputs or weights
+        - The operation carries `ptc_ic_tiling`: its IC split is pinned by the IC strategy table
+          in EnsureNCEOpsSizeRequirements
         - The operation has only a 1D tiling strategy
         - The operation already supports pipelining with the current strategy
         - A profitability check fails: the DMA reload overhead of 2D tiling must exceed
@@ -2207,7 +2289,10 @@ def OptimizeConcat : PassBase<"optimize-concat", "vpux::FunctionPass"> {
         Optimizes redundant Concat operations introduced by tiling. Applies these patterns:
         - EliminateConcat: removes a Concat when all users are Slice ops whose output is a
           sub-tensor of one of the Concat inputs. Also handles an intermediate PermuteCast
-          between Concat and Slice when present.
+          between Concat and Slice when present. Successful reconnections invalidate the
+          standalone tiling loop indices and tile coordinates of the affected producer
+          and consumer groups so their operations can be scheduled independently.
+          Coordinates are preserved when a VF loop identity remains.
         - EliminateSameSiblingConcat: deduplicates sibling Concat ops that share the same
           root activation input, same offsets, same types, and whose constant inputs are
           splat values with identical content. Redundant siblings are replaced by the
@@ -2367,13 +2452,18 @@ def SetTargetIndependentPassOptions : PassBase<"set-target-independent-options",
         Categories of options stored include: auto-padding (ODU/IDU), NCE reduce support,
         FP16 compressed convolution, VPUNN pre-split, ODU local region, SE-pointer operations,
         QDQ optimization, adaptive stripping, weights table reuse mode, unbounded dynamism mode, profiling,
-        asymmetric zero-point handling, weights dynamic dequantization, and architecture-specific
+        asymmetric zero-point handling, weights dynamic dequantization, optimization level, and architecture-specific
         options such as sprLUT, DCIM, and power optimization.
     }];
 
     let constructor = "vpux::VPU::createSetTargetIndependentPassOptionsPass()";
 
     let options = [
+        Option<
+            "optimizationLevel", "optimization-level",
+            "int", "1",
+            "Compilation optimization level"
+        >,
         Option<
             "enableAutoPaddingODU", "enable-auto-padding-odu",
             "bool", "false",

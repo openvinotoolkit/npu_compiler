@@ -5,6 +5,8 @@
 
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/full_prefetch_vf_scheduling.hpp"
 #include "vpux/compiler/dialect/VPU/utils/tile_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_utils.hpp"
+#include "vpux/compiler/utils/attributes.hpp"
 
 #include <llvm/ADT/SetOperations.h>
 
@@ -22,6 +24,29 @@ bool FullPrefetchingVFScheduling::validateScenario(VFConfig& config, const Tilin
     }
 
     auto* largest = config.getLargestOp();
+    const auto thresholdCMXSize = getTotalCMXFragmentationAwareSize(largest);
+    const auto tilingStrategy = getVFTilingStrategy(config, tilingInfo);
+    const auto twoDimTilingWithOneFusionDim = getTwoDimTilingWithOneFusionDimInfo(config, tilingStrategy);
+    if (twoDimTilingWithOneFusionDim.has_value()) {
+        // Required CMX = W_largest + max(I_slab_nonshared, O_slab_nonshared) + R.
+        // W_largest already holds the current tile input and output. The previous output is drained before the
+        // next input is prefetched into the released space, so both transfers overlap the current compute without
+        // being live at the same time.
+        constexpr size_t tileIndex = 0;
+        const auto operations = getVFTileMemoryOperations(config);
+        const auto usage = getVFSlabPrefetchIO(config, tilingInfo, operations);
+        const auto opTiling = tilingInfo->getRef(largest, tileIndex);
+        if (!usage.has_value() || !opTiling.has_value()) {
+            return false;
+        }
+        const auto& opTilingValue = opTiling->get();
+        const auto largestOpSize =
+                config.getOperationRequiredCMX(largest, opTilingValue.second, opTilingValue.first.tiles);
+        const auto requiredSize =
+                largestOpSize + std::max(usage->externalInputSize, usage->externalOutputSize) + reservedMemory;
+        return requiredSize < thresholdCMXSize;
+    }
+
     // assuming almost all tiles are same
     const auto index = 0;
     auto inputSize = getInputsSize(config, tilingInfo);
@@ -38,7 +63,6 @@ bool FullPrefetchingVFScheduling::validateScenario(VFConfig& config, const Tilin
     ignoredOps.insert(config.getOutputs().begin(), config.getOutputs().end());
     auto ops = llvm::set_difference(config.getVFOperations(), ignoredOps);
     auto sharedSize = getSharedSizeByAllTiles(ops.getArrayRef(), config, tilingInfo);
-    const auto thresholdCMXSize = getTotalCMXFragmentationAwareSize(largest);
     return (inputSize + outputSize + largestOpSize + sharedSize + reservedMemory) < thresholdCMXSize;
 }
 

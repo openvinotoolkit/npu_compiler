@@ -15,6 +15,7 @@
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 
 #include "vpux/compiler/core/layers.hpp"
+#include "vpux/compiler/core/tiling.hpp"
 #include "vpux/compiler/utils/attributes.hpp"
 #include "vpux/compiler/utils/rewriter.hpp"
 #include "vpux/compiler/utils/walk_utils.hpp"
@@ -631,9 +632,9 @@ VPU::DistributedTensorType DynamicDequantWeightsTypeRewriter::createAlignedType(
                                                                                 ArrayRef<int64_t> alignment,
                                                                                 int64_t numClusters,
                                                                                 bool uniformDistributedSegments) const {
-    const auto distribution =
-            VPU::getNonOverlappedDistributedNative(baseType.getShape(), VPU::DistributionMode::SEGMENTED, numTiles,
-                                                   numClusters, alignment, uniformDistributedSegments);
+    const auto distribution = VPU::getNonOverlappedDistributedNative(
+            baseType.getShape(), VPU::DistributionMode::SEGMENTED, numTiles, numClusters, alignment,
+            uniformDistributedSegments, baseType.getContext());
     const auto distributionAttr = VPU::DistributionInfo::getAttrFromClass(baseType.getContext(), distribution);
 
     return mlir::cast<VPU::DistributedTensorType>(
@@ -790,7 +791,13 @@ mlir::LogicalResult DynamicDequantWeightsTypeRewriter::matchAndRewrite(VPU::NCEC
                               filterDistribution.getNumClusters(), filterDistribution.hasUniformDistributedSegments());
     VPU::DistributedTensorType newDequantZeroPointType = nullptr;
     if (dequantZeroPointDistType != nullptr) {
-        newDequantZeroPointType = createAlignedType(dequantZeroPointDistType, dequantNumTiles, dequantAlignment,
+        auto zeroPointNumTiles = dequantNumTiles;
+        auto zeroPointAlignment = dequantAlignment;
+        if (dynamicDequant.getTransposeZp()) {
+            swapActChannelAndHeight(zeroPointNumTiles);
+            swapActChannelAndHeight(zeroPointAlignment);
+        }
+        newDequantZeroPointType = createAlignedType(dequantZeroPointDistType, zeroPointNumTiles, zeroPointAlignment,
                                                     filterDistribution.getNumClusters(),
                                                     filterDistribution.hasUniformDistributedSegments());
     }

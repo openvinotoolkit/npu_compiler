@@ -1602,7 +1602,9 @@ void FeasibleMemoryScheduler::applyLoopSchedule(const ComputeRegion& computeRegi
     }
 
     // prefetch operations for the last two loop iterations
-    for (const auto& loopIteration : irange(explicitSchedule.size() - 2, explicitSchedule.size())) {
+    // Loops with fewer than two iterations have nothing to prefetch for beyond the single iteration
+    const auto firstPrefetchIteration = explicitSchedule.size() > 2 ? explicitSchedule.size() - 2 : 0;
+    for (const auto& loopIteration : irange(firstPrefetchIteration, explicitSchedule.size())) {
         _log.nest(2).trace("Try to prefetch for loop {0}", loopIteration);
         auto buffersToPrefetch = loopPrefetch(computeRegion, loopIteration);
         // allocate prefetch ops
@@ -1664,11 +1666,15 @@ void FeasibleMemoryScheduler::scheduleComputeOps() {
 
         // Check deps for 1st loop
         for (const auto& opInfo : computeRegion.schedulingLoop->loopBodies[0]) {
-            // some deps can be added for compute op ordering
+            // For each queue, loopNextIdx is the maximum index of all first-iteration compute ops
+            // and insertionPoint (the latest global dependency index, or zero if none).
+            // Accumulate every compute op on every queue: compute-ordering dependencies may require
+            // non-loop ops between the first and last loop compute ops to run before loop entry.
+            // Including insertionPoint also allows global dependencies to run before loop entry.
+            // Non-loop compute ops beyond this per-queue boundary are deferred until after the loop.
             if (opInfo.allocationType == AllocationType::COMPUTE) {
                 const auto queueType = getQueueType(opInfo.opIdx);
-                loopNextIdx[queueType] = std::max(opInfo.opIdx, insertionPoint);
-                break;
+                loopNextIdx[queueType] = std::max({loopNextIdx[queueType], opInfo.opIdx, insertionPoint});
             }
         }
         break;

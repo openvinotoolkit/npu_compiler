@@ -4031,13 +4031,15 @@ mlir::Operation* NGraphImporter::parseNode(mlir::OpBuilder& builder,
     const auto getUnitAttr = [&](bool value) {
         return value ? mlir::UnitAttr::get(_ctx) : nullptr;
     };
+    const mlir::Value querySeqLens =
+            IE::hasGroupQueryAttentionQuerySeqLens(origNode) ? inputs[*IE::GQA_QUERY_SEQLENS_INPUT_IDX] : nullptr;
 
     auto op = IE::GroupQueryAttentionOp::create(
             builder, createLocation(origNode), getInput(GQAInput::QUERY), getInput(GQAInput::KEY),
             getInput(GQAInput::VALUE), getInput(GQAInput::PAST_KEY), getInput(GQAInput::PAST_VALUE),
             getInput(GQAInput::SEQLENS_K), getInput(GQAInput::TOTAL_SEQUENCE_LENGTH), getInput(GQAInput::COS_CACHE),
             getInput(GQAInput::SIN_CACHE), getInput(GQAInput::POSITION_IDS), getInput(GQAInput::ATTENTION_BIAS),
-            getInput(GQAInput::HEAD_SINK), getInput(GQAInput::K_SCALE), getInput(GQAInput::V_SCALE),
+            getInput(GQAInput::HEAD_SINK), getInput(GQAInput::K_SCALE), getInput(GQAInput::V_SCALE), querySeqLens,
             getIntAttr(_ctx, origNode->get_num_heads()), getIntAttr(_ctx, origNode->get_kv_num_heads()),
             builder.getF32FloatAttr(origNode->get_scale()), getUnitAttr(origNode->get_do_rotary()),
             getUnitAttr(origNode->get_rotary_interleaved()), getIntAttr(_ctx, origNode->get_kv_cache_bit_width()),

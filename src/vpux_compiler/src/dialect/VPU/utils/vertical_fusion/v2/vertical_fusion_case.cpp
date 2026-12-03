@@ -146,6 +146,10 @@ std::optional<VFScenario> VFCase::getScenario() const {
     return _vfScheduling->getType();
 }
 
+bool VFCase::isPipelinedScenario() const {
+    return isInitialized() && std::dynamic_pointer_cast<IVFPipelinedScheduling<VFConfigType>>(_vfScheduling) != nullptr;
+}
+
 mlir::ArrayAttr VFCase::getTiling() {
     auto outputs = _config.getOutputs();
     VPUX_THROW_WHEN(outputs.empty(), "No outputs for VF");
@@ -167,7 +171,7 @@ const TilingOperationStorage::UPtr& VFCase::getTilingStorage() const {
     return _vfTilingStorage;
 }
 
-bool VFCase::isInitialized() {
+bool VFCase::isInitialized() const {
     return _vfScheduling != nullptr &&
            llvm::all_of(_split,
                         [](const auto& item) {

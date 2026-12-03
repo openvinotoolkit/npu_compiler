@@ -16,7 +16,9 @@
 #include "vpux/compiler/dialect/VPU/utils/conv_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/distributed_tensor_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/generate_tiling.hpp"
+#include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/nce_invariant.hpp"
+#include "vpux/compiler/dialect/VPU/utils/precomputed_strategy_table_cache.hpp"
 #include "vpux/compiler/dialect/config/IR/resources.hpp"
 #include "vpux/compiler/dialect/config/IR/utils.hpp"
 #include "vpux/compiler/dialect/const/ops.hpp"
@@ -77,6 +79,15 @@ static int64_t combineOptionalAlignments(int64_t lhs, int64_t rhs) {
     return std::lcm(lhs, rhs);
 }
 
+// Returns the DynamicDequantize producing the convolution filter through single-use view-like ops, if any.
+static VPU::DynamicDequantizeOp getFilterDynamicDequantize(VPU::NCEConvolutionOp convOp) {
+    auto currentOp = convOp.getFilter().getDefiningOp();
+    while (mlir::isa_and_present<VPU::ViewLikeOpInterface>(currentOp) && currentOp->hasOneUse()) {
+        currentOp = currentOp->getOperand(0).getDefiningOp();
+    }
+    return mlir::dyn_cast_if_present<VPU::DynamicDequantizeOp>(currentOp);
+}
+
 static int64_t getAlignmentFromDynamicDequantize(mlir::Operation* op, bool enableSplitChannelForDynamicDequantize) {
     if (!enableSplitChannelForDynamicDequantize) {
         return 0;
@@ -88,14 +99,11 @@ static int64_t getAlignmentFromDynamicDequantize(mlir::Operation* op, bool enabl
     }
     auto weights = nceConvOp.getFilter();
 
-    // Walk through view-like ops
-    auto currentOp = weights.getDefiningOp();
-    while (mlir::isa_and_present<VPU::ViewLikeOpInterface>(currentOp) && currentOp->hasOneUse()) {
-        currentOp = currentOp->getOperand(0).getDefiningOp();
-    }
-    if (!mlir::isa_and_present<VPU::DynamicDequantizeOp>(currentOp) || !currentOp->hasOneUse()) {
+    auto dequantizeOp = getFilterDynamicDequantize(nceConvOp);
+    if (dequantizeOp == nullptr || !dequantizeOp->hasOneUse()) {
         return 0;
     }
+    auto currentOp = dequantizeOp.getOperation();
 
     auto filterShape = getShape(weights);
     auto dequantInShape = getShape(currentOp->getOperand(0));
@@ -127,12 +135,14 @@ static int64_t getAlignmentFromDynamicDequantize(mlir::Operation* op, bool enabl
     // per split must also keep every operand byte-addressable. Exclude operands that broadcast along H from this
     // alignment calculation.
     int64_t subByteGroupFactor = 1;
+    auto dequantOp = mlir::cast<VPU::DynamicDequantizeOp>(currentOp);
     for (auto operand : currentOp->getOperands()) {
+        const auto operandAxis = dequantOp.isTransposedZp(operand) ? swapActChannelAndHeight(actH) : actH;
         const auto operandShape = getShape(operand);
-        if (operandShape.size() <= static_cast<size_t>(actH.ind()) || operandShape[actH] == 1) {
+        if (operandShape.size() <= static_cast<size_t>(operandAxis.ind()) || operandShape[operandAxis] == 1) {
             continue;
         }
-        subByteGroupFactor = std::lcm(subByteGroupFactor, getByteAddressableTileAlignment(operand, actH));
+        subByteGroupFactor = std::lcm(subByteGroupFactor, getByteAddressableTileAlignment(operand, operandAxis));
     }
 
     return groupSize * subByteGroupFactor;
@@ -201,14 +211,17 @@ static int64_t getAlignmentFromConcatSlicePattern(mlir::Operation* op) {
 
 class EnsureNCEOpSizeRequirements final : public mlir::OpInterfaceRewritePattern<VPU::TilingBuilderOpInterface> {
 public:
-    EnsureNCEOpSizeRequirements(mlir::MLIRContext* ctx, Logger log)
-            : mlir::OpInterfaceRewritePattern<VPU::TilingBuilderOpInterface>(ctx), _log(log) {
+    EnsureNCEOpSizeRequirements(mlir::MLIRContext* ctx, LoopIndexAllocator& loopIndexAllocator, Logger log)
+            : mlir::OpInterfaceRewritePattern<VPU::TilingBuilderOpInterface>(ctx),
+              _loopIndexAllocator(loopIndexAllocator),
+              _log(log) {
         this->setDebugName("EnsureNCEOpSizeRequirements");
     }
     mlir::LogicalResult matchAndRewrite(VPU::TilingBuilderOpInterface origOp,
                                         mlir::PatternRewriter& rewriter) const final;
 
 private:
+    LoopIndexAllocator& _loopIndexAllocator;
     Logger _log;
 };
 
@@ -303,6 +316,17 @@ mlir::LogicalResult EnsureNCEOpSizeRequirements::matchAndRewrite(VPU::TilingBuil
     }
 
     _log.nest(1).trace("Apply Tiling Strategy for {0} with {1}", op->getName(), nTilesOnDim);
+    // TODO: E#241256 Move tiling to the later tiling strategy assignment pass for cost-based decisions.
+    // Moving tiling out of this pass has broad impact and risks regressions in tiling strategy selection,
+    // vertical fusion, and scheduling, so the existing tiling behavior is retained here.
+    // Group output-channel tiles under one loop ID, preserving any existing tiling or VF group.
+    // Assign the ID before applyTileStrategy so generated tiles inherit the same ID and get tile coordinates.
+    // Spatial-only splits do not create a new loop group.
+    if (nTilesOnDim[Dims4D::Act::C] > 1 && !op->hasAttr(TILING_LOOP_INDEX_ATTR_NAME) &&
+        !op->hasAttr(VF_LOOP_INDEX_ATTR_NAME)) {
+        const auto loopIndex = _loopIndexAllocator.getNextTilingLoopIndex();
+        op->setAttr(TILING_LOOP_INDEX_ATTR_NAME, TilingLoopIndexAttr::get(op->getContext(), loopIndex));
+    }
     return VPU::applyTileStrategy(origOp, tilesNew.value(), rewriter, log.nest());
 }
 
@@ -432,28 +456,142 @@ static int64_t computeMaxPipelinableIC(VPU::NCEConvolutionOp op) {
     return std::min(maxTileIC, VPU::NCEInvariant::VPU_DIMENSION_LIMIT);
 }
 
+// IC alignment each chunk of an IC split must satisfy; 0 if it cannot be derived.
+// Shared by the pipelining heuristic and the IC strategy table, so both produce chunks the hardware accepts.
+static int64_t getTileICAlignment(VPU::NCEConvolutionOp origOp, int64_t icAlign) {
+    const auto kernelShape = getShape(origOp.getFilter());
+    const auto filterRank = kernelShape.size();
+    const auto kernelW = kernelShape[VPU::NCEInvariant::getFilterKernelXDim(filterRank)];
+    const auto kernelH = kernelShape[VPU::NCEInvariant::getFilterKernelYDim(filterRank)];
+
+    auto weightsType = mlir::cast<vpux::NDTypeInterface>(origOp.getFilter().getType());
+    auto alignedOp = mlir::dyn_cast<IE::AlignedChannelsOpInterface>(origOp.getOperation());
+    const auto inAlignment = alignedOp.getInputChannelAlignment();
+    const auto weightsAlignment =
+            VPU::NCEInvariant::getWeightSetAlignment(origOp.getOperation(), weightsType.getElementType());
+
+    // Weights alignment applies to IC * KH * KW, so reduce it to an IC-only requirement.
+    const auto kernelSpatialSize = kernelH * kernelW;
+    const auto weightsICAlignmentDivisor = std::gcd(weightsAlignment, kernelSpatialSize);
+    if (weightsICAlignmentDivisor == 0) {
+        return 0;
+    }
+    const auto weightsICAlignment = weightsAlignment / weightsICAlignmentDivisor;
+
+    auto tileICAlignment = std::lcm(inAlignment, weightsICAlignment);
+    if (icAlign != 0) {
+        tileICAlignment = std::lcm(tileICAlignment, icAlign);
+    }
+    return tileICAlignment;
+}
+
+// Operand preconditions of splitNCEConvolutionOverIC that the descriptor key does not cover: the key hashes
+// shapes, layouts and element types only, so a sparse or runtime-table convolution can match an entry tuned for
+// a dense one. The split helper cannot rewrite a non-constant weights table and supports a non-constant scale
+// table only with an f16/f32 output; ConvolutionSplitOverInputChannel applies the same checks. Such a
+// convolution keeps the default IC decision instead.
+static bool canApplyICStrategy(VPU::NCEConvolutionOp convOp) {
+    if (hasSparseInputOrFilter(convOp)) {
+        return false;
+    }
+    const auto weightsOrBiasTable =
+            convOp.getWeightsTable() != nullptr ? convOp.getWeightsTable() : convOp.getWeightTableBias();
+    if (weightsOrBiasTable != nullptr && weightsOrBiasTable.getDefiningOp<Const::DeclareOp>() == nullptr) {
+        return false;
+    }
+    const auto scaleTable = convOp.getWeightTableScale();
+    if (scaleTable != nullptr && scaleTable.getDefiningOp<Const::DeclareOp>() == nullptr) {
+        const auto outElemType = mlir::cast<vpux::NDTypeInterface>(convOp.getOutput().getType()).getElementType();
+        return outElemType.isF16() || outElemType.isF32();
+    }
+    return true;
+}
+
+// Tiles for exactly numChunks aligned IC chunks within the hardware IC limit, or failure. Uses the same IC
+// alignment as the heuristic split; a table entry is applied exactly as written or not at all, never adjusted.
+static mlir::FailureOr<OutputTiling> getICStrategyTiles(VPU::NCEConvolutionOp convOp, int64_t numChunks,
+                                                        bool enableSplitChannelForDynamicDequantize) {
+    const auto icAlign = combineOptionalAlignments(
+            getAlignmentFromConcatSlicePattern(convOp),
+            getAlignmentFromDynamicDequantize(convOp, enableSplitChannelForDynamicDequantize));
+    const auto tileICAlignment = getTileICAlignment(convOp, icAlign);
+    const auto inputShape = getShape(convOp.getInput());
+    const auto inChannelDim = VPU::NCEInvariant::getActChannelDim(inputShape.size());
+    if (tileICAlignment == 0 || numChunks > inputShape[inChannelDim] / tileICAlignment) {
+        return mlir::failure();
+    }
+
+    Shape nTilesOnDim(inputShape.size(), 1);
+    nTilesOnDim[inChannelDim] = numChunks;
+    SmallVector<int64_t> alignment(inputShape.size(), 1);
+    alignment[inChannelDim.ind()] = tileICAlignment;
+    auto tiles = fillDividedTiles(nTilesOnDim, inputShape, std::optional<ArrayRef<int64_t>>(alignment));
+    if (mlir::failed(tiles) || tiles->size() != static_cast<size_t>(numChunks) ||
+        llvm::any_of(*tiles, [&](const TileInfo& tile) {
+            return tile.shape[inChannelDim] > VPU::NCEInvariant::VPU_DIMENSION_LIMIT;
+        })) {
+        return mlir::failure();
+    }
+    return tiles;
+}
+
 //
 //  EnsureConvICRequirements
 //
 
 class EnsureConvICRequirements final : public mlir::OpRewritePattern<VPU::NCEConvolutionOp> {
 public:
-    EnsureConvICRequirements(mlir::MLIRContext* ctx, bool enableSplitChannelForDynamicDequantize, Logger log)
+    EnsureConvICRequirements(mlir::MLIRContext* ctx, bool enableSplitChannelForDynamicDequantize,
+                             const llvm::DenseMap<mlir::Operation*, OutputTiling>& icTiling, Logger log)
             : mlir::OpRewritePattern<VPU::NCEConvolutionOp>(ctx),
               _enableSplitChannelForDynamicDequantize(enableSplitChannelForDynamicDequantize),
+              _icTiling(icTiling),
               _log(log) {
         this->setDebugName("EnsureConvICRequirements");
     }
     mlir::LogicalResult matchAndRewrite(VPU::NCEConvolutionOp origOp, mlir::PatternRewriter& rewriter) const final;
 
 private:
+    SmallVector<VPU::NCEConvolutionOp> splitOverIC(VPU::NCEConvolutionOp origOp, const OutputTiling& tiles,
+                                                   mlir::PatternRewriter& rewriter) const;
+
     bool _enableSplitChannelForDynamicDequantize;
+    const llvm::DenseMap<mlir::Operation*, OutputTiling>& _icTiling;
     Logger _log;
 };
+
+SmallVector<VPU::NCEConvolutionOp> EnsureConvICRequirements::splitOverIC(VPU::NCEConvolutionOp origOp,
+                                                                         const OutputTiling& tiles,
+                                                                         mlir::PatternRewriter& rewriter) const {
+    auto weightInput = origOp.getFilter();
+    // check for parent weight shave dequantize op
+    auto weightDequantizeOp = weightInput.getDefiningOp<VPU::DequantizeOp>();
+    if (weightDequantizeOp != nullptr) {
+        weightInput = weightDequantizeOp.getInput();
+    }
+
+    SmallVector<VPU::NCEConvolutionOp> convOps;
+    SmallVector<VPU::NCEEltwiseOp> addOps;
+    SmallVector<VPU::DequantizeOp> dequantizeOps;
+    auto results = VPU::splitNCEConvolutionOverIC(origOp, weightInput, convOps, addOps, dequantizeOps, tiles,
+                                                  weightDequantizeOp, rewriter, _log.nest());
+    rewriter.replaceOp(origOp, mlir::ValueRange(results));
+    return convOps;
+}
 
 mlir::LogicalResult EnsureConvICRequirements::matchAndRewrite(VPU::NCEConvolutionOp origOp,
                                                               mlir::PatternRewriter& rewriter) const {
     _log.trace("[{0}] Got '{1}' at '{2}'", this->getDebugName(), origOp->getName(), origOp->getLoc());
+
+    // IC strategy table entry accepted in safeRunOnFunc: split into exactly its chunks and tag them with the chunk
+    // count, so that this pass and ConvolutionSplitOverInputChannel do not re-split them with their heuristics.
+    if (const auto ptc = _icTiling.find(origOp.getOperation()); ptc != _icTiling.end()) {
+        const auto numChunks = getIntAttr(rewriter, ptc->second.size());
+        for (auto convOp : splitOverIC(origOp, ptc->second, rewriter)) {
+            convOp->setAttr(VPU::ptcICTilingAttr, numChunks);
+        }
+        return mlir::success();
+    }
 
     // Split over IC supported only for NCEConvolutionOp
     // TODO: E#70421
@@ -479,33 +617,14 @@ mlir::LogicalResult EnsureConvICRequirements::matchAndRewrite(VPU::NCEConvolutio
         return mlir::failure();
     }
 
-    const auto kernelShape = getShape(origOp.getFilter());
-    const auto filterRank = kernelShape.size();
-    const auto kernelW = kernelShape[VPU::NCEInvariant::getFilterKernelXDim(filterRank)];
-    const auto kernelH = kernelShape[VPU::NCEInvariant::getFilterKernelYDim(filterRank)];
-
     const auto concatAlignment = getAlignmentFromConcatSlicePattern(origOp);
     const auto dynamicDequantizeAlignment =
             getAlignmentFromDynamicDequantize(origOp, _enableSplitChannelForDynamicDequantize);
     const auto icAlign = combineOptionalAlignments(concatAlignment, dynamicDequantizeAlignment);
 
-    auto weightsType = mlir::cast<vpux::NDTypeInterface>(origOp.getFilter().getType());
-    auto alignedOp = mlir::dyn_cast<IE::AlignedChannelsOpInterface>(origOp.getOperation());
-    const auto inAlignment = alignedOp.getInputChannelAlignment();
-    const auto weightsAlignment =
-            VPU::NCEInvariant::getWeightSetAlignment(origOp.getOperation(), weightsType.getElementType());
-
-    // Weights alignment applies to IC * KH * KW, so reduce it to an IC-only requirement.
-    const auto kernelSpatialSize = kernelH * kernelW;
-    const auto weightsICAlignmentDivisor = std::gcd(weightsAlignment, kernelSpatialSize);
-    if (weightsICAlignmentDivisor == 0) {
+    const auto tileICAlignment = getTileICAlignment(origOp, icAlign);
+    if (tileICAlignment == 0) {
         return mlir::failure();
-    }
-    const auto weightsICAlignment = weightsAlignment / weightsICAlignmentDivisor;
-
-    auto tileICAlignment = std::lcm(inAlignment, weightsICAlignment);
-    if (icAlign != 0) {
-        tileICAlignment = std::lcm(tileICAlignment, icAlign);
     }
 
     // Keep concat-sized tiles when concat alignment meets or exceeds the pipelining budget
@@ -538,18 +657,7 @@ mlir::LogicalResult EnsureConvICRequirements::matchAndRewrite(VPU::NCEConvolutio
         return mlir::failure();
     }
 
-    auto weightInput = origOp.getFilter();
-    // check for parent weight shave dequantize op
-    auto weightDequantizeOp = weightInput.getDefiningOp<VPU::DequantizeOp>();
-    if (weightDequantizeOp != nullptr) {
-        weightInput = weightDequantizeOp.getInput();
-    }
-
-    SmallVector<VPU::NCEConvolutionOp> convOps;
-    SmallVector<VPU::NCEEltwiseOp> addOps;
-    SmallVector<VPU::DequantizeOp> dequantizeOps;
-    auto results = VPU::splitNCEConvolutionOverIC(origOp, weightInput, convOps, addOps, dequantizeOps, tiles.value(),
-                                                  weightDequantizeOp, rewriter, _log.nest());
+    auto convOps = splitOverIC(origOp, tiles.value(), rewriter);
 
     if (preserveConcatAlignedSplit) {
         for (auto [tile, convOp] : llvm::zip_equal(tiles.value(), convOps)) {
@@ -558,8 +666,6 @@ mlir::LogicalResult EnsureConvICRequirements::matchAndRewrite(VPU::NCEConvolutio
             }
         }
     }
-
-    rewriter.replaceOp(origOp, mlir::ValueRange(results));
 
     return mlir::success();
 }
@@ -729,12 +835,20 @@ mlir::LogicalResult SplitMemPermuteAndDynamicDequantizeOp::matchAndRewrite(VPU::
 
         auto scaleSlice = createSliceForTile(origOp.getScale(), rewriteInfo.dequantizeOutputTile,
                                              appendLoc(sliceOp.getLoc(), "_dequantize_scale_{0}", index));
-        auto zeroPointSlice = createSliceForTile(origOp.getZp(), rewriteInfo.dequantizeOutputTile,
-                                                 appendLoc(sliceOp.getLoc(), "_dequantize_zp_{0}", index));
+        mlir::Value zeroPointSlice = nullptr;
+        if (const auto zeroPoint = origOp.getZp()) {
+            auto zeroPointTile = rewriteInfo.dequantizeOutputTile;
+            if (origOp.getTransposeZp()) {
+                swapActChannelAndHeight(zeroPointTile);
+            }
+            zeroPointSlice = createSliceForTile(zeroPoint, zeroPointTile,
+                                                appendLoc(sliceOp.getLoc(), "_dequantize_zp_{0}", index));
+        }
 
         auto newDequantizeOp =
                 VPU::DynamicDequantizeOp::create(rewriter, appendLoc(origOp.getLoc(), "_c_tile_{0}", index), inputSlice,
                                                  scaleSlice, zeroPointSlice, origOp.getDstElemTypeAttr());
+        newDequantizeOp.setTransposeZpAttr(origOp.getTransposeZpAttr());
         if (origOp.getMultiClusterStrategyAttr() != nullptr) {
             newDequantizeOp.setMultiClusterStrategyAttr(origOp.getMultiClusterStrategyAttr());
         }
@@ -782,12 +896,13 @@ public:
     explicit EnsureNCEOpsSizeRequirementsPass(bool enableOutputEnsurance,
                                               bool enableDequantWeightEnsuranceBeforeStrategy, SkipOCMode skipConvOC,
                                               SkipOCMode skipEltwiseOC, bool enableSplitChannelForDynamicDequantize,
-                                              Logger log) {
+                                              bool enableICStrategyTable, Logger log) {
         this->enableOutputEnsurance = enableOutputEnsurance;
         this->enableDequantWeightEnsuranceBeforeStrategy = enableDequantWeightEnsuranceBeforeStrategy;
         this->skipConvOC = skipConvOC;
         this->skipEltwiseOC = skipEltwiseOC;
         this->enableSplitChannelForDynamicDequantize = enableSplitChannelForDynamicDequantize;
+        this->enableICStrategyTable = enableICStrategyTable;
         Base::initLogger(log, Base::getArgumentName());
     }
 
@@ -803,6 +918,69 @@ void EnsureNCEOpsSizeRequirementsPass::safeRunOnFunc() {
     auto& ctx = getContext();
     auto func = getOperation();
     auto moduleOp = func->getParentOfType<mlir::ModuleOp>();
+    LoopIndexAllocator loopIndexAllocator(func);
+
+    // IC strategy table: tuned IC chunk counts for known projection convolutions replace the pipelining heuristic.
+    // Every entry is checked here, before the conversion: an accepted entry stores its tiles in icTiling, which the
+    // legality callback and EnsureConvICRequirements consume; an entry that cannot be applied leaves the
+    // convolution to the default IC decision, so a table entry never causes a compilation failure.
+    // The table is tuned for NPU5010 only; NPU5020 shares the arch kind hashed in the keys, so the platform is
+    // checked here, which also excludes developer overrides on other platforms.
+    const auto* icTable = enableICStrategyTable && config::getPlatform(func) == config::Platform::NPU5010
+                                  ? &VPU::loadICStrategyTable(func)
+                                  : nullptr;
+    // Keyed by the original convolutions, which stay alive until the conversion commits its changes.
+    llvm::DenseMap<mlir::Operation*, OutputTiling> icTiling;
+    if (icTable != nullptr && !icTable->empty()) {
+        int64_t numCandidates = 0;
+        int64_t numSplit = 0;
+        int64_t numUnsplit = 0;
+        int64_t numFallback = 0;
+        func.walk([&](VPU::NCEConvolutionOp convOp) {
+            // Any convolution can match: the descriptor key (shapes, layouts, element types, strides, padding,
+            // arch kind, engine kind, DPU tiles) identifies the projection whether its filter comes from
+            // DynamicDequantize directly or through a data-moving op such as an f16 weight transpose.
+            // Convolutions already decided by the table (when the pass runs again on its output) are left alone.
+            if (convOp->hasAttr(VPU::ptcICTilingAttr)) {
+                return;
+            }
+            ++numCandidates;
+            const auto key = VPU::getOpStrategyHashKey(convOp);
+            const auto strategy = icTable->find(key);
+            if (strategy == icTable->end()) {
+                _log.trace("IC strategy table: no entry {0} for '{1}'", key, convOp->getLoc());
+                return;
+            }
+            // Entries on unsupported operands, and unsplit entries above the hardware IC limit, are infeasible and
+            // fall back like any other.
+            const bool isApplicable = canApplyICStrategy(convOp);
+            const auto inputShape = getShape(convOp.getInput());
+            const auto inputC = inputShape[VPU::NCEInvariant::getActChannelDim(inputShape.size())];
+            if (isApplicable && strategy->second == 1 && inputC <= VPU::NCEInvariant::VPU_DIMENSION_LIMIT) {
+                _log.debug("IC strategy table: entry {0} keeps '{1}' unsplit", key, convOp->getLoc());
+                convOp->setAttr(VPU::ptcICTilingAttr, getIntAttr(&ctx, int64_t(1)));
+                ++numUnsplit;
+                return;
+            }
+            auto tiles = isApplicable
+                                 ? getICStrategyTiles(convOp, strategy->second, enableSplitChannelForDynamicDequantize)
+                                 : mlir::FailureOr<OutputTiling>(mlir::failure());
+            if (mlir::failed(tiles)) {
+                _log.warning("IC strategy table entry {0} (ic_tiling={1}) cannot be applied to '{2}'; using the "
+                             "default IC split",
+                             key, strategy->second, convOp->getLoc());
+                ++numFallback;
+                return;
+            }
+            _log.debug("IC strategy table: entry {0} splits '{1}' into {2} IC chunks", key, convOp->getLoc(),
+                       strategy->second);
+            icTiling[convOp.getOperation()] = std::move(tiles.value());
+            ++numSplit;
+        });
+        _log.debug("IC strategy table: {0} of {1} candidate convolutions matched ({2} split, {3} unsplit, {4} "
+                   "fallback)",
+                   numSplit + numUnsplit + numFallback, numCandidates, numSplit, numUnsplit, numFallback);
+    }
 
     mlir::ConversionTarget target(ctx);
     mlir::RewritePatternSet patterns(&ctx);
@@ -823,6 +1001,14 @@ void EnsureNCEOpsSizeRequirementsPass::safeRunOnFunc() {
 
         // For NCEConvolutionOp use the dynamic pipelining-aware IC threshold.
         auto convOp = mlir::cast<VPU::NCEConvolutionOp>(op);
+        // The IC split of convolutions tagged with ptc_ic_tiling is decided by the table: only the hardware limit still
+        // applies, not the pipelining threshold. Convolutions with an accepted entry must be rewritten.
+        if (convOp->hasAttr(VPU::ptcICTilingAttr)) {
+            return inputShape[inChannelDim] <= VPU::NCEInvariant::VPU_DIMENSION_LIMIT;
+        }
+        if (icTiling.contains(op)) {
+            return false;
+        }
         const int64_t maxTileIC = computeMaxPipelinableIC(convOp);
         if (shouldSkipICSplitDueToConcatAlignment(convOp, maxTileIC)) {
             return true;
@@ -830,10 +1016,11 @@ void EnsureNCEOpsSizeRequirementsPass::safeRunOnFunc() {
         return inputShape[inChannelDim] <= maxTileIC;
     });
 
-    patterns.add<EnsureConvICRequirements>(&ctx, enableSplitChannelForDynamicDequantize, _log);
+    patterns.add<EnsureConvICRequirements>(&ctx, enableSplitChannelForDynamicDequantize, icTiling, _log);
 
     if (mlir::failed(mlir::applyPartialConversion(getOperation(), target, std::move(patterns)))) {
         signalPassFailure();
+        return;
     }
 
     func.walk([](VPU::NCEConvolutionOp convOp) {
@@ -970,7 +1157,7 @@ void EnsureNCEOpsSizeRequirementsPass::safeRunOnFunc() {
     });
 
     mlir::RewritePatternSet nceSizeRequirementPatterns(&ctx);
-    nceSizeRequirementPatterns.add<EnsureNCEOpSizeRequirements>(&ctx, _log);
+    nceSizeRequirementPatterns.add<EnsureNCEOpSizeRequirements>(&ctx, loopIndexAllocator, _log);
 
     if (mlir::failed(mlir::applyPartialConversion(getOperation(), target, std::move(nceSizeRequirementPatterns)))) {
         signalPassFailure();
@@ -1076,8 +1263,8 @@ void EnsureNCEOpsSizeRequirementsPass::safeRunOnFunc() {
 
 std::unique_ptr<mlir::Pass> vpux::VPU::createEnsureNCEOpsSizeRequirementsPass(
         bool enableOutputEnsurance, bool enableDequantWeightEnsuranceBeforeStrategy, SkipOCMode skipConvOC,
-        SkipOCMode skipEltwiseOC, bool enableSplitChannelForDynamicDequantize, Logger log) {
+        SkipOCMode skipEltwiseOC, bool enableSplitChannelForDynamicDequantize, bool enableICStrategyTable, Logger log) {
     return std::make_unique<EnsureNCEOpsSizeRequirementsPass>(
             enableOutputEnsurance, enableDequantWeightEnsuranceBeforeStrategy, skipConvOC, skipEltwiseOC,
-            enableSplitChannelForDynamicDequantize, log);
+            enableSplitChannelForDynamicDequantize, enableICStrategyTable, log);
 }

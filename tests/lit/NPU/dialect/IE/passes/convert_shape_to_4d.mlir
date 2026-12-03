@@ -2899,7 +2899,7 @@ func.func @SDPA(%arg0: tensor<32x1x96xf16>, %arg1: tensor<32x1024x96xf16>, %arg2
 // CHECK-SAME:  ([[Q:%.+]]: tensor<32x1x96xf16>, [[K:%.+]]: tensor<32x1024x96xf16>, [[V:%.+]]: tensor<32x96x1024xf16>, [[PASTK:%.+]]: tensor<32x1024x96xf16>, [[PASTV:%.+]]: tensor<32x96x1024xf16>)
 func.func @AttentionDMAWithKvCache(%q: tensor<32x1x96xf16>, %k: tensor<32x1024x96xf16>, %v: tensor<32x96x1024xf16>, %pastK: tensor<32x1024x96xf16>, %pastV: tensor<32x96x1024xf16>)
         -> (tensor<32x1x96xf16>, tensor<32x1024x96xf16>, tensor<32x96x1024xf16>) {
-    %output, %presentK, %presentV = IE.AttentionDMA(%q, %k, %v, %pastK, %pastV) {operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0>}
+    %output, %presentK, %presentV = IE.AttentionDMA(%q, %k, %v, %pastK, %pastV) {operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0>}
         : tensor<32x1x96xf16>, tensor<32x1024x96xf16>, tensor<32x96x1024xf16>, tensor<32x1024x96xf16>, tensor<32x96x1024xf16>
         -> tensor<32x1x96xf16>, tensor<32x1024x96xf16>, tensor<32x96x1024xf16>
     return %output, %presentK, %presentV : tensor<32x1x96xf16>, tensor<32x1024x96xf16>, tensor<32x96x1024xf16>
@@ -2914,7 +2914,7 @@ func.func @AttentionDMAWithKvCache(%q: tensor<32x1x96xf16>, %k: tensor<32x1024x9
 // CHECK-SAME{LITERAL}:     shape_value = [1, 32, 1024, 96]} : tensor<32x1024x96xf16> -> tensor<1x32x1024x96xf16>
 // CHECK:               [[AR_PASTV:%.+]] = IE.AffineReshape([[PASTV]])
 // CHECK-SAME{LITERAL}:     shape_value = [1, 32, 96, 1024]} : tensor<32x96x1024xf16> -> tensor<1x32x96x1024xf16>
-// CHECK:               [[OUTPUT:%.+]], [[PRESENTK:%.+]], [[PRESENTV:%.+]] = IE.AttentionDMA([[AR_Q]], [[AR_K]], [[AR_V]], [[AR_PASTK]], [[AR_PASTV]]) {operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0>}
+// CHECK:               [[OUTPUT:%.+]], [[PRESENTK:%.+]], [[PRESENTV:%.+]] = IE.AttentionDMA([[AR_Q]], [[AR_K]], [[AR_V]], [[AR_PASTK]], [[AR_PASTV]]) {operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0>}
 // CHECK-SAME:              tensor<1x32x1x96xf16>, tensor<1x32x1024x96xf16>, tensor<1x32x96x1024xf16>, tensor<1x32x1024x96xf16>, tensor<1x32x96x1024xf16>
 // CHECK-SAME:              -> tensor<1x32x1x96xf16>, tensor<1x32x1024x96xf16>, tensor<1x32x96x1024xf16>
 // CHECK:               [[AR_OUT:%.+]] = IE.AffineReshape([[OUTPUT]])
