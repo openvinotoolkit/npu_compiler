@@ -13,7 +13,7 @@ onnxruntime-tools>=1.7.0
 onnxscript==0.7.2
 
 # Hugging Face Hub
-huggingface_hub>=2.4.0
+huggingface_hub>=2.5.0
 hf-xet>=1.8.0
 typing-extensions>=4.16.0
 
@@ -21,12 +21,12 @@ typing-extensions>=4.16.0
 pillow>=13.0.0
 requests>=2.34.2
 tqdm>=4.70.1
-accelerate>=1.15.0
+accelerate>=1.16.0
 urllib3>=2.8.0
-filelock>=4.2.9
+filelock>=4.3.1
 idna>=3.20
-ml-dtypes>=0.6.0
+ml-dtypes>=0.7.0
 anyio>=4.16.0
 fsspec>=2026.9.0
-certifi>=2026.10.23
+certifi>=2026.11.20
 tokenizers>=0.23.3
