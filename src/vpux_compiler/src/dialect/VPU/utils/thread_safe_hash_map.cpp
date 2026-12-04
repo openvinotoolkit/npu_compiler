@@ -164,4 +164,5 @@ template class ThreadSafeHashMap<llvm::hash_code, Byte>;
 template class ThreadSafeHashMap<llvm::hash_code, size_t>;
 template class ThreadSafeHashMap<llvm::hash_code, std::optional<VPU::TemporalTilingInfo>>;
 template class ThreadSafeHashMap<mlir::Operation*, llvm::hash_code>;
+template class ThreadSafeHashMap<llvm::hash_code, llvm::hash_code>;
 }  // namespace vpux

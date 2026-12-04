@@ -4615,19 +4615,19 @@ func.func @DequantizeWeightsTiledOverOutputChannels(%arg0: tensor<1x768x11x7xf16
   return %conv : tensor<1x768x11x7xf16, {order = #NHWC}>
 }
 
-// CHECK-DAG:   [[C384:%.+]] = arith.constant 384 : index
+// CHECK-DAG:   [[STEP:%.+]] = arith.constant {{256|384}} : index
 // CHECK-DAG:   [[C768:%.+]] = arith.constant 768 : index
 // CHECK-DAG:   [[C0:%.+]] = arith.constant 0 : index
 // CHECK-DAG:   [[CST_W:%.+]] = const.Declare tensor<768x768x1x1x!qElemType, {order = #NHWC}>
 // CHECK:       [[EMPTY:%.+]] = tensor.empty() : tensor<1x768x11x7xf16, {order = #NHWC}>
-// CHECK:       [[LOOP:%.+]] = scf.for [[IV:%.+]] = [[C0]] to [[C768]] step [[C384]] iter_args([[ITER:%.+]] = [[EMPTY]])
-// CHECK:         [[W_SLICE:%.+]] = tensor.extract_slice [[CST_W]][[[IV]], 0, 0, 0] [384, 768, 1, 1] [1, 1, 1, 1]
-// CHECK-SAME:      to tensor<384x768x1x1x!qElemType, {order = #NHWC}>
+// CHECK:       [[LOOP:%.+]] = scf.for [[IV:%.+]] = [[C0]] to [[C768]] step [[STEP]] iter_args([[ITER:%.+]] = [[EMPTY]])
+// CHECK:         [[W_SLICE:%.+]] = tensor.extract_slice [[CST_W]][[[IV]], 0, 0, 0] [{{256|384}}, 768, 1, 1] [1, 1, 1, 1]
+// CHECK-SAME:      to tensor<{{256|384}}x768x1x1x!qElemType, {order = #NHWC}>
 // CHECK:         [[DQ:%.+]] = VPU.Dequantize([[W_SLICE]]) {dstElemType = f16}
-// CHECK-SAME:      -> tensor<384x768x1x1xf16, {order = #NHWC}>
-// CHECK:         [[CONV:%.+]] = VPU.NCE.Convolution([[ARG0]], [[DQ]]) rawFilterShape [384, 768, 1, 1]
-// CHECK-SAME:      -> tensor<1x384x11x7xf16, {order = #NHWC}>
-// CHECK:         [[INSERT:%.+]] = tensor.insert_slice [[CONV]] into [[ITER]][0, [[IV]], 0, 0] [1, 384, 11, 7] [1, 1, 1, 1]
+// CHECK-SAME:      -> tensor<{{256|384}}x768x1x1xf16, {order = #NHWC}>
+// CHECK:         [[CONV:%.+]] = VPU.NCE.Convolution([[ARG0]], [[DQ]]) rawFilterShape [{{256|384}}, 768, 1, 1]
+// CHECK-SAME:      -> tensor<1x{{256|384}}x11x7xf16, {order = #NHWC}>
+// CHECK:         [[INSERT:%.+]] = tensor.insert_slice [[CONV]] into [[ITER]][0, [[IV]], 0, 0] [1, {{256|384}}, 11, 7] [1, 1, 1, 1]
 // CHECK:         scf.yield [[INSERT]] : tensor<1x768x11x7xf16, {order = #NHWC}>
 // CHECK:       return [[LOOP]] : tensor<1x768x11x7xf16, {order = #NHWC}>
 

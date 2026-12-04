@@ -208,6 +208,16 @@ def VPU_SWOpInterface : OpInterface<"SWOpInterface"> {
             [{
                 return vpux::VPU::supportSwOpLoweringAsDMA($_op);
             }]
+            >,
+        InterfaceMethod<
+            "Check if the tile of layer will be lowered as DMA op, e.g. the tile of operation in VF fits into CMX "
+            "while the whole operation does not",
+            "bool", "supportTileLoweringAsDMA",
+            (ins "const vpux::TileInfo&":$inputTile, "const vpux::TileInfo&":$outputTile),
+            [{}],
+            [{
+                return vpux::VPU::supportSwOpLoweringAsDMA($_op.getOperation());
+            }]
             >
     ];
 }
@@ -695,6 +705,31 @@ def VPU_VerticalFusionOpInterface : OpInterface<"VerticalFusionOpInterface"> {
             [{}],
             [{
                 return {};
+            }]
+        >,
+
+        InterfaceMethod<
+            [{
+                Axes of the first operand which are reduced to size 1 in the result.
+                VF may tile such an axis: each tile computes a partial result over its
+                slice and accumulates it into the result of the previous tile.
+                A reduction tile is encoded as an output tile whose `axis` value on the
+                reduction dimension is greater than 1, while its shape and offset on
+                that dimension address the first operand.
+            }],
+            "DimArr", "getReductionDims", (ins),
+            [{}],
+            [{
+                return {};
+            }]
+        >,
+
+        InterfaceMethod<
+            "Chain the partial result of the previous reduction tile into the operation",
+            "void", "setReductionAccumulator", (ins "mlir::Value":$accumulator),
+            [{}],
+            [{
+                VPUX_THROW("Operation {0} does not support reduction accumulation", $_op->getName());
             }]
         >
     ];

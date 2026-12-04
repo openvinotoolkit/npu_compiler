@@ -6,6 +6,7 @@
 #include "vpux/compiler/dialect/IE/IR/ops/data_type.hpp"
 #include "vpux/compiler/dialect/core/IR/tensor_attr.hpp"
 #include "vpux/compiler/utils/error.hpp"
+#include "vpux/compiler/utils/quantization.hpp"
 #include "vpux/compiler/utils/verifier_utils.hpp"
 
 using namespace vpux;
@@ -27,11 +28,28 @@ mlir::LogicalResult vpux::IE::DynamicDequantizeOp::verify() {
         }
     }
 
-    if (const auto zp = getZp()) {
-        if (isZeroPointsTypeValidForQuantization(*this, zp).failed()) {
-            return mlir::failure();
-        }
+    const auto zp = getZp();
+    if (zp != nullptr && isZeroPointsTypeValidForQuantization(*this, zp).failed()) {
+        return mlir::failure();
+    }
 
+    if (getTransposeZp()) {
+        if (zp == nullptr) {
+            return errorAt(*this, "transposeZp requires a zero-point operand");
+        }
+        const auto inputType = mlir::cast<NDTypeInterface>(input.getType());
+        const auto scaleType = mlir::cast<NDTypeInterface>(getScale().getType());
+        const auto zpType = mlir::cast<NDTypeInterface>(zp.getType());
+        if (!isTransposedU2ZpLayout(inputType.getShape(), inputType.getElementType(), scaleType.getShape(),
+                                    scaleType.getElementType(), zpType.getShape(), zpType.getElementType(),
+                                    getDstElemType())) {
+            return errorAt(*this, "transposeZp requires U2 input [1,G,T,64], F16 scale [1,G,T,1], U2 ZP [1,T,G,1] "
+                                  "and F16 output");
+        }
+        return mlir::success();
+    }
+
+    if (zp != nullptr) {
         const auto zpShape = to_small_vector(mlir::cast<NDTypeInterface>(zp.getType()).getShape());
         if (inputShape.size() != zpShape.size()) {
             return errorAt(*this, "ZeroPoint doesn't have same rank as input tensor.");

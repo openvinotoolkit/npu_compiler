@@ -541,6 +541,11 @@ int64_t getSubByteAlignmentFactor(mlir::Operation* op);
 
 int64_t getByteAddressableTileAlignment(mlir::Value value, Dim tileDim);
 
+// Exchange activation C and H, e.g. to map DynamicDequantize transposeZp output coordinates to zero-point ones.
+Dim swapActChannelAndHeight(Dim dim);
+void swapActChannelAndHeight(TileInfo& tile);
+void swapActChannelAndHeight(MutableArrayRef<int64_t> values);
+
 void adjustMaxNumTilesForSubByteAlignment(SmallVector<int64_t>& maxNumTiles, ShapeRef outputShape,
                                           int64_t subByteAlignmentFactor);
 void updateTilingSizeForOpAlignment(mlir::Operation* op, ShapeRef outputShape, int64_t& minChannelSize,

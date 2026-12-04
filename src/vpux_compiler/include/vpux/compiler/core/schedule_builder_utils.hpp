@@ -24,7 +24,7 @@ namespace vpux {
 
 // It is beneficial to have at least this many iterations in a loop to consider it for loop-based scheduling
 static constexpr size_t MIN_TILING_LOOP_OPS = 5;
-static constexpr size_t MIN_VF_LOOP_OPS = 2;
+static constexpr size_t MIN_VF_LOOP_OPS = 1;
 // Only consider vf loops when there are at least this many compute ops in each loop body
 static constexpr size_t MIN_VF_LOOP_BODY_COMPUTE_OPS = 2;
 
@@ -103,6 +103,9 @@ struct OpAllocationInfo {
     VPURT::TaskQueueType queueType;
     SmallVector<mlir::Value> inBuffers;
     SmallVector<mlir::Value> outBuffers;
+    // Auxiliary reads stay allocated, but must not rotate executor input working sets.
+    // TODO: The need for auxiliaryInputs should be clarified as part of E#240845
+    SmallVector<mlir::Value, 1> auxiliaryInputs;
     AllocationType allocationType;
     size_t executorDemand;
     // Estimated cycle cost of the op, read from cycleCostAttrName (set earlier in the
@@ -121,6 +124,15 @@ struct ComputeExplicitSchedule {
     explicit ComputeExplicitSchedule(const OpAllocationInfo& allocInfo, SmallVector<mlir::Value> deallocations,
                                      SmallVector<std::pair<mlir::Value, vpux::AddressType>> allocations)
             : allocInfo(allocInfo), deallocations(std::move(deallocations)), allocations(std::move(allocations)) {
+    }
+
+    explicit ComputeExplicitSchedule(const OpAllocationInfo& allocInfo, SmallVector<mlir::Value> deallocations,
+                                     SmallVector<std::pair<mlir::Value, vpux::AddressType>> allocations,
+                                     size_t templatePos)
+            : allocInfo(allocInfo),
+              deallocations(std::move(deallocations)),
+              allocations(std::move(allocations)),
+              templatePos(templatePos) {
     }
 
     OpAllocationInfo allocInfo;
@@ -151,6 +163,10 @@ struct LoopScheduleResult {
     // Keep one previous VF iteration scheduled while the next iteration runs.
     // This is disabled when the schedule already hoists work across iterations.
     bool enableIterationOverlap = false;
+
+    // Diagnostics for the selected VF pipelining strategy.
+    size_t pipelineHoistedEntries = 0;
+    size_t pipelineHoistedComputeOps = 0;
 
     bool empty() const {
         return schedule.empty();
@@ -205,6 +221,9 @@ struct ComputeRegion {
     void printFormat(llvm::raw_ostream& os) const {
         os << "ComputeRegion {\n"
            << "  size : " << size;
+        if (isICInnerVFRegion) {
+            os << ", ICInnerVFRegion";
+        }
         os << ", dependencies: [ ";
         for (size_t dep : dependencies) {
             os << dep << " ";
@@ -277,6 +296,10 @@ private:
 public:
     // Nested structure for representing multidimensional tiling
     std::unique_ptr<SchedulingLoop> schedulingLoop;
+    // True only for the recognized inner-IC dequant/conv/add VF pattern.
+    // TODO [E#202070] Revisit this pattern detection and handling in the VF loop allocator
+    bool isICInnerVFRegion = false;
+    bool isDecoderVFRegion = false;
 
     // dependencies and consumers outside of region
     SmallVector<size_t> dependencies;
@@ -294,6 +317,12 @@ public:
     ValueOrderedSet externalBuffers;
     vpux::AddressType baseAlignment;
     size_t prefetchOpCount = 0;
+
+    // VF scenario selected by the high-level tiling logic. The empty string
+    // means that the scenario attribute did not survive to this scheduling
+    // region (for example for legacy IR).
+    std::string requestedVfStrategy;
+    size_t vfLoopIndex = std::numeric_limits<size_t>::max();
 };
 
 using ComputeRegionVec = std::vector<ComputeRegion>;
@@ -309,8 +338,10 @@ struct ComputeRegionsSchedule {
     // Data-in operation indices eligible for prefetching
     llvm::DenseSet<size_t> loopPrefetchInd;
 };
+// vfOpOrder records every original VF body member, including input and output DMAs, and compute ops.
 ComputeRegionVec getComputeRegionsFromAsyncExec(AliasesInfo& aliasInfo, AsyncDepsInfo& depsInfo,
-                                                Logger log = Logger::global());
+                                                Logger log = Logger::global(),
+                                                const llvm::DenseMap<mlir::Operation*, size_t>* vfOpOrder = nullptr);
 
 struct BufferEqualityTopology {
     SmallVector<uint32_t> inClassIds;

@@ -3,10 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "vpux/compiler/NPU40XX/dialect_pipeline_strategy.hpp"
 #include "vpux/compiler/dialect/VPU/IR/attributes.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops_interfaces.hpp"
 #include "vpux/compiler/dialect/VPU/IR/types.hpp"
 #include "vpux/compiler/dialect/VPU/transforms/passes.hpp"
+#include "vpux/compiler/dialect/config/IR/attributes.hpp"
+#include "vpux/compiler/dialect/config/utils/config_option_utils.hpp"
 
 #include "vpux/compiler/init/interfaces_registry.hpp"
 
@@ -67,7 +70,105 @@ void testDistributedAttr(llvm::StringLiteral inputIR, vpux::NDTypeInterface inpu
 }
 
 using MLIR_DistributedCastOpInterfaceTest = vpux::VPU::arch37xx::UnitTest;
+using MLIR_DistributedCastOpInterfaceArch40XXTest = vpux::VPU::arch40xx::UnitTest;
 using MLIR_DistributedCastOpInterfaceArch50XXTest = vpux::VPU::arch50xx::UnitTest;
+
+TEST_F(MLIR_DistributedCastOpInterfaceArch40XXTest, AffineReshapeOptimizationLevel) {
+    constexpr llvm::StringLiteral inputIR = R"(
+                #NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+                #NWCH = affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>
+                module @test attributes {config.platform = #config.platform<NPU4000>} {
+                        func.func @main(%arg0: tensor<1x128x16x16xf16, {order = #NHWC}>) -> tensor<1x128x1x256xf16, {order = #NWCH}> {
+                                %0 = VPU.AffineReshape(%arg0) {dim_mapping = [[0], [1, 2], [3], [3]], shape_value = [1, 128, 1, 256]}
+                                                : tensor<1x128x16x16xf16, {order = #NHWC}> -> tensor<1x128x1x256xf16, {order = #NWCH}>
+                                return %0 : tensor<1x128x1x256xf16, {order = #NWCH}>
+                        }
+                }
+        )";
+
+    const Shape shape = {1, 128, 16, 16};
+    const auto inputType = vpux::getTensorType(shape, mlir::Float16Type::get(&ctx), DimsOrder::NHWC,
+                                               vpux::IndexedSymbolAttr::get(&ctx, CMX_NAME));
+    const SmallVector<int64_t> numTiles = {1, 1, 2, 1};
+    const PerClusterShapesOffsetsVec clusterShapes = {{1, 128, 8, 16}, {1, 128, 8, 16}};
+    const PerClusterShapesOffsetsVec clusterOffsets = {{0, 0, 0, 0}, {0, 0, 8, 0}};
+
+    for (const int level : {0, 1, 2, 3}) {
+        SCOPED_TRACE(level);
+        auto module = mlir::parseSourceString<mlir::ModuleOp>(inputIR, &ctx);
+        ASSERT_TRUE(module.get() != nullptr);
+        module.get()->removeAttr(config::PlatformAttr::name);
+        VPU::InitCompilerOptions initOptions(config::Platform::NPU4000, config::CompilationMode::DefaultHW);
+        DefaultHWOptions40XX options;
+        options.optimizationLevel = level;
+        auto strategy = createDialectPipelineStrategy40XX(&initOptions, &options);
+        mlir::PassManager passManager(&ctx);
+        strategy->initializePipeline(passManager, Logger::global());
+        ASSERT_TRUE(mlir::succeeded(passManager.run(*module)));
+
+        auto func = module->lookupSymbol<mlir::func::FuncOp>("main");
+        ASSERT_TRUE(func != nullptr);
+        auto reshape = mlir::dyn_cast<VPU::DistributedCastOpInterface>(func.front().front());
+        ASSERT_TRUE(reshape != nullptr);
+        EXPECT_EQ(config::getOptimizationLevel(reshape.getOperation()), level);
+
+        for (auto mode : {VPU::DistributionMode::SEGMENTED, VPU::DistributionMode::OVERLAPPED}) {
+            SCOPED_TRACE(static_cast<int>(mode));
+            auto distribution = VPU::DistributionInfo(mode, numTiles, {}, {}, {}, 2, {}, {}, clusterShapes,
+                                                      clusterOffsets, clusterShapes, clusterOffsets, {}, std::nullopt);
+            auto result = reshape.inferCastedTypeAndDistribution(inputType, distribution);
+            EXPECT_EQ(mlir::succeeded(result), level >= 3);
+            if (mlir::succeeded(result)) {
+                const SmallVector<int64_t> expectedNumTiles = {1, 1, 1, 2};
+                const PerClusterShapesOffsetsVec expectedShapes = {{1, 128, 1, 128}, {1, 128, 1, 128}};
+                EXPECT_EQ(result->second.getNumTiles(), ArrayRef<int64_t>(expectedNumTiles));
+                EXPECT_EQ(result->second.getMemoryShapes(), ArrayRef<SmallVector<int64_t>>(expectedShapes));
+            }
+        }
+    }
+}
+
+TEST_F(MLIR_DistributedCastOpInterfaceTest, AffineReshapeOptimizationLevel3) {
+    constexpr llvm::StringLiteral inputIR = R"(
+                #NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+                #NWCH = affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>
+                module @test {
+                        func.func @main(%arg0: tensor<1x128x16x16xf16, {order = #NHWC}>) -> tensor<1x128x1x256xf16, {order = #NWCH}> {
+                                %0 = VPU.AffineReshape(%arg0) {dim_mapping = [[0], [1, 2], [3], [3]], shape_value = [1, 128, 1, 256]}
+                                                : tensor<1x128x16x16xf16, {order = #NHWC}> -> tensor<1x128x1x256xf16, {order = #NWCH}>
+                                return %0 : tensor<1x128x1x256xf16, {order = #NWCH}>
+                        }
+                }
+        )";
+
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(inputIR, &ctx);
+    ASSERT_TRUE(module.get() != nullptr);
+    VPU::InitCompilerOptions initOptions(config::Platform::NPU3720, config::CompilationMode::DefaultHW);
+    initOptions.optimizationLevel = 3;
+    mlir::PassManager passManager(&ctx);
+    VPU::buildInitCompilerPipeline(passManager, initOptions, Logger::global());
+    ASSERT_TRUE(mlir::succeeded(passManager.run(*module)));
+
+    auto func = module->lookupSymbol<mlir::func::FuncOp>("main");
+    ASSERT_TRUE(func != nullptr);
+    auto reshape = mlir::dyn_cast<VPU::DistributedCastOpInterface>(func.front().front());
+    ASSERT_TRUE(reshape != nullptr);
+    EXPECT_EQ(config::getOptimizationLevel(reshape.getOperation()), 3);
+
+    const Shape shape = {1, 128, 16, 16};
+    const auto inputType = vpux::getTensorType(shape, mlir::Float16Type::get(&ctx), DimsOrder::NHWC,
+                                               vpux::IndexedSymbolAttr::get(&ctx, CMX_NAME));
+    const SmallVector<int64_t> numTiles = {1, 1, 2, 1};
+    const PerClusterShapesOffsetsVec clusterShapes = {{1, 128, 8, 16}, {1, 128, 8, 16}};
+    const PerClusterShapesOffsetsVec clusterOffsets = {{0, 0, 0, 0}, {0, 0, 8, 0}};
+
+    for (auto mode : {VPU::DistributionMode::SEGMENTED, VPU::DistributionMode::OVERLAPPED}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        auto distribution = VPU::DistributionInfo(mode, numTiles, {}, {}, {}, 2, {}, {}, clusterShapes, clusterOffsets,
+                                                  clusterShapes, clusterOffsets, {}, std::nullopt);
+        EXPECT_TRUE(mlir::failed(reshape.inferCastedTypeAndDistribution(inputType, distribution)));
+    }
+}
 
 TEST_F(MLIR_DistributedCastOpInterfaceTest, QuantizeCast) {
     constexpr llvm::StringLiteral inputIR = R"(

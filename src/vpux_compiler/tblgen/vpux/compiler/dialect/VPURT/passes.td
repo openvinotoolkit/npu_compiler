@@ -590,6 +590,17 @@ def CheckWlmPageSplitConstraints : PassBase<"check-wlm-page-split-constraints", 
         barrier reprogramming DMA dependencies, enqueue DMA correctness, and DMA
         enqueue ordering. For both Partial and Full WLM, verifies fetch DMA
         dependencies around DPU and SHV execution groups.
+
+        For Full WLM on platforms where SHV tasks submit DMAs through SkipDMAs, also verifies DMAs submitted
+        from SHV tasks. For each SHV logical task with DMA submission:
+        - every skip descriptor of every SHV task has a Fetch DMA and a SkipDMA of the same tile and list,
+          and every SHV task has one SkipDMA on each DMA queue of the logical task
+        - SkipDMAs on each DMA queue are contiguous, have no barriers, and are preceded by one sync DMA
+          and followed by one release DMA
+        - there is no dependency between SHV tasks and SkipDMAs in either direction
+        - Fetch DMAs precede sync DMAs and SHV tasks
+        - Fetch DMAs follow the release DMA on the same DMA queue of the previous logical task on the same tile,
+          because all logical tasks store SkipDMA descriptors of a tile at the same CMX location
     }];
 
     let constructor = "vpux::VPURT::createCheckWlmPageSplitConstraintsPass()";

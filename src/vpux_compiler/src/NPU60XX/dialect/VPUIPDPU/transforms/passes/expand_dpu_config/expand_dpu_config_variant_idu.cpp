@@ -24,7 +24,7 @@ mlir::LogicalResult buildIDUNthwNtk(mlir::OpBuilder& builder, const mlir::Locati
     if (dpuTaskType == VPUIP::NCETaskType::ELTWISE) {
         mpeFrequentMode = VPU::MPEMode::CUBOID_8x16;
     }
-    // EISW-170316 - Hardware only supports MPE_Mode_CUBOID_16x16 for depthwise conv, maxPool and avgPool
+    // E#170316 - Hardware only supports MPE_Mode_CUBOID_16x16 for depthwise conv, maxPool and avgPool
     else if (dpuTaskType == VPUIP::NCETaskType::DWCONV || dpuTaskType == VPUIP::NCETaskType::MAXPOOL ||
              dpuTaskType == VPUIP::NCETaskType::AVEPOOL) {
         mpeFrequentMode = VPU::MPEMode::CUBOID_16x16;

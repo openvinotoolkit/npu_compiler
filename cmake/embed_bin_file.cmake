@@ -5,7 +5,8 @@
 
 function(npu_embed_bin_file)
     set(options)
-    set(oneValueArgs TARGET SOURCE_FILE HEADER_FILE VARIABLE_NAME)
+    # MINIMUM_SIZE: smallest accepted file size in bytes (default 1000, which catches git-lfs pointer files)
+    set(oneValueArgs TARGET SOURCE_FILE HEADER_FILE VARIABLE_NAME MINIMUM_SIZE)
     set(multiValueArgs)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
@@ -33,6 +34,7 @@ function(npu_embed_bin_file)
             -DSOURCE_FILE=${ARG_SOURCE_FILE}
             -DHEADER_FILE=${ARG_HEADER_FILE}
             -DVARIABLE_NAME=${ARG_VARIABLE_NAME}
+            -DMINIMUM_SIZE=${ARG_MINIMUM_SIZE}
             -P ${PROJECT_SOURCE_DIR}/cmake/prepare_cost_model_binary.cmake
         COMMENT "Generating VPUNN header '${ARG_HEADER_FILE}'"
         VERBATIM)

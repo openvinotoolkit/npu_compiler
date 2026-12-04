@@ -75,10 +75,9 @@ bool hasEnqueue(VPURegMapped::TaskOpInterface task, std::optional<int64_t> first
     return enquIt != users.end();
 }
 
-int64_t addEnqueueForOp(mlir::MLIRContext* ctx, mlir::func::FuncOp netFunc, mlir::Value listHead,
+int64_t addEnqueueForOp(mlir::MLIRContext* ctx, VPUMI40XX::MappedInferenceOp mpi, mlir::Value listHead,
                         const VPURegMapped::TaskType taskType, VPURegMapped::EnqueueOp firstEnqueueOp,
                         std::optional<int64_t> firstTaskIdxWithEnqueueDma) {
-    auto mpi = VPUMI40XX::getMPI(netFunc);
     auto builder = mlir::OpBuilder(mpi.getOperation());
     int64_t bootstrapWorkItems = 0;
     if (!listHead) {
@@ -202,7 +201,7 @@ void AddBootstrapWorkItemsPass::safeRunOnFunc() {
                 }
 
                 auto bootstrapWorkItems =
-                        addEnqueueForOp(ctx, netFunc, curHead, taskType, firstEnqueue, firstTaskIdxWithEnqueueDma);
+                        addEnqueueForOp(ctx, mpi, curHead, taskType, firstEnqueue, firstTaskIdxWithEnqueueDma);
                 _log.nest().trace("Added {0} bootstrap work items", bootstrapWorkItems);
                 totalNumberBootstrapWorkItems += bootstrapWorkItems;
             }

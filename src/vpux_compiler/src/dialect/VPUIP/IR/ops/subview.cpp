@@ -483,6 +483,11 @@ mlir::LogicalResult ComposeSubView::matchAndRewrite(VPUIP::SubViewOp origOp, mli
         return mlir::failure();
     }
 
+    // The composed SubView would lose per_cluster_offsets and be lowered with a single shared offset
+    if (origOp.getPerClusterOffsets() || producerSubViewOp.getPerClusterOffsets()) {
+        return mlir::failure();
+    }
+
     auto finalOffsets = parseIntArrayAttr<int64_t>(producerSubViewOp.getStaticOffsets());
     const auto secondOffsets = parseIntArrayAttr<int64_t>(origOp.getStaticOffsets());
     for (auto i : irange(finalOffsets.size())) {
@@ -519,6 +524,44 @@ mlir::LogicalResult VPUIP::SubViewOp::verify() {
 
     if (getExplicitOutputShapes().has_value() != getExplicitOutputOffsets().has_value()) {
         return errorAt(op, "explicit_output_shapes and explicit_output_offsets must be set together");
+    }
+
+    if (getPerClusterOffsets()) {
+        auto sourceType = mlir::dyn_cast<VPUIP::DistributedBufferType>(getSource().getType());
+        if (sourceType == nullptr ||
+            sourceType.getDistribution().getMode().getValue() != VPU::DistributionMode::SEGMENTED) {
+            return errorAt(op, "per_cluster_offsets requires a SEGMENTED distributed source, got {0}",
+                           getSource().getType());
+        }
+        if (!getExplicitOutputOffsets().has_value()) {
+            return errorAt(op, "per_cluster_offsets requires explicit_output_shapes and explicit_output_offsets");
+        }
+
+        if (const auto strides = getStaticStrides()) {
+            if (llvm::any_of(parseIntArrayAttr<int64_t>(strides.value()), [](int64_t stride) {
+                    return stride != 1;
+                })) {
+                return errorAt(op, "per_cluster_offsets requires unit static_strides");
+            }
+        }
+
+        // The per-cluster offsets end up on the DeclareBuffer (perClusterBufferOffset) and are only honoured by the
+        // per-cluster DMA unrolling of the DMA input of NNDMA / ConvertDMA; other tasks, other DMA ops and DMA output
+        // buffers would use the shared base offset.
+        for (auto* user : getResult().getUsers()) {
+            if (auto copyOp = mlir::dyn_cast<VPUIP::CopyOp>(user)) {
+                if (copyOp.getInput() == getResult() && copyOp.getOutputBuff() != getResult()) {
+                    continue;
+                }
+            } else if (mlir::isa<VPUIP::NNDMAOp, VPUIP::ConvertDMAOp>(user)) {
+                auto dmaOp = mlir::cast<VPUIP::DMATypeOpInterface>(user);
+                if (dmaOp.getInput() == getResult() && dmaOp.getOutputBuff() != getResult()) {
+                    continue;
+                }
+            }
+            return errorAt(op, "per_cluster_offsets SubView can only be used as a DMA input, got '{0}'",
+                           user->getName());
+        }
     }
 
     mlir::SmallVector<mlir::Type> inferredTypes;

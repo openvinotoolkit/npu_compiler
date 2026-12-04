@@ -55,6 +55,20 @@ private:
     Logger _log;
 };
 
+// SubView of a distributed buffer with explicit output shapes and offsets whose start differs between clusters:
+// an OVERLAPPED source, or a SEGMENTED one marked with per_cluster_offsets by OptimizeCopies.
+bool hasPerClusterBufferOffsets(VPUIP::SubViewOp subViewOp) {
+    if (!subViewOp.getExplicitOutputShapes().has_value() || !subViewOp.getExplicitOutputOffsets().has_value()) {
+        return false;
+    }
+    auto inputDistType = mlir::dyn_cast<VPUIP::DistributedBufferType>(subViewOp.getSource().getType());
+    if (inputDistType == nullptr) {
+        return false;
+    }
+    return subViewOp.getPerClusterOffsets() ||
+           inputDistType.getDistribution().getMode().getValue() == VPU::DistributionMode::OVERLAPPED;
+}
+
 Byte ViewLikeRewrite::calculateOffset(mlir::Value val) const {
     Byte offset(0);
 
@@ -68,14 +82,9 @@ Byte ViewLikeRewrite::calculateOffset(mlir::Value val) const {
 
     if (auto subViewOp = mlir::dyn_cast_or_null<VPUIP::SubViewOp>(val.getDefiningOp())) {
         // When explicit output shapes and offsets are set on a SubViewOp with an OVERLAPPED
-        // distributed input, the per-cluster byte offset is computed via
-        // perClusterBufferOffsetAttrName during unrolling instead.
-        auto inputDistType = mlir::dyn_cast<VPUIP::DistributedBufferType>(subViewOp.getSource().getType());
-        bool isOverlappedWithExplicitAttrs =
-                subViewOp.getExplicitOutputShapes().has_value() && subViewOp.getExplicitOutputOffsets().has_value() &&
-                inputDistType != nullptr &&
-                (inputDistType.getDistribution().getMode().getValue() == VPU::DistributionMode::OVERLAPPED);
-        if (!isOverlappedWithExplicitAttrs) {
+        // distributed input, or the SubViewOp is marked with per_cluster_offsets, the per-cluster
+        // byte offset is computed via perClusterBufferOffsetAttrName during unrolling instead.
+        if (!hasPerClusterBufferOffsets(subViewOp)) {
             offset += subViewOp.getByteOffset();
         }
     }
@@ -218,15 +227,14 @@ mlir::LogicalResult ViewLikeRewrite::matchAndRewrite(mlir::ViewLikeOpInterface o
                                                                             offset.count(), swizzlingKey);
 
     // When replacing a SubViewOp that slices a DistributedBuffer on the same axis as the
-    // distribution tiling axis, attach per-cluster buffer offsets (shape-level) so that
-    // UnrollDistributedOps can compute the correct per-cluster byte offsets.
-    // The per-cluster buffer offset = subViewStaticOffsets + output perClusterMemoryShapeOffsets,
-    // giving each cluster's actual offset in the input buffer's coordinate space.
+    // distribution tiling axis (OVERLAPPED source or per_cluster_offsets), attach per-cluster buffer offsets
+    // (shape-level) so that UnrollDistributedOps can compute the correct per-cluster byte offsets. The per-cluster
+    // buffer offset = subViewStaticOffsets + output perClusterMemoryShapeOffsets, giving each cluster's actual offset
+    // in the input buffer's coordinate space.
     if (auto subViewOp = mlir::dyn_cast<VPUIP::SubViewOp>(origOp.getOperation())) {
         auto outputDistType = mlir::dyn_cast<VPUIP::DistributedBufferType>(subViewOp.getResult().getType());
         auto inputDistType = mlir::dyn_cast<VPUIP::DistributedBufferType>(subViewOp.getSource().getType());
-        if (outputDistType != nullptr && inputDistType != nullptr && subViewOp.getExplicitOutputOffsets().has_value() &&
-            (inputDistType.getDistribution().getMode().getValue() == VPU::DistributionMode::OVERLAPPED)) {
+        if (outputDistType != nullptr && inputDistType != nullptr && hasPerClusterBufferOffsets(subViewOp)) {
             const auto subViewOffsets = parseIntArrayAttr<int64_t>(subViewOp.getStaticOffsets());
             const auto outputPerClusterOffsets = outputDistType.getPerClusterMemoryShapeOffsets();
             const auto inputPerClusterOffsets = inputDistType.getPerClusterMemoryShapeOffsets();

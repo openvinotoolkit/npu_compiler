@@ -2523,20 +2523,53 @@ func.func @GroupedMatMulAssignedSOG(%arg0:  tensor<4x1x32x64x1xf16, {order =#GNH
 
 // -----
 
-// CHECK-LABEL: @GroupQuantCorrectionAssignedSOB
-func.func @GroupQuantCorrectionAssignedSOB(%actOut: tensor<8x96x1x1xf16>, %actIn: tensor<8x1x1x64xf16>,
+#GNHWC = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d3, d4, d2)>
+
+config.Resources 4 of @NCE at 1.700000e+03 MHz {
+    config.ExecutorResource 1 of @DPU
+}
+
+// CHECK-LABEL: @GroupedMatMulWithGroupQuantCorrectionAssignedSOK
+func.func @GroupedMatMulWithGroupQuantCorrectionAssignedSOK(
+        %activation: tensor<4x1x64x1x1xf16, {order = #GNHWC}>,
+        %weights: tensor<4x64x64x1x1xf16, {order = #GNHWC}>,
+        %groupActivation: tensor<4x1x1x64xf16>, %scales: tensor<4x64x1x1xf16>,
+        %zeroPoints: tensor<4x64x1x1xui2>) -> tensor<1x64x1x1xf32> {
+    %matmul = VPU.NCE.MatMul(%activation, %weights) rawFilterShape [4, 1, 64, 64, 1] {
+        resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
+        ppe = #VPU.PPEStub<>, strides = [1, 1]
+    } -> tensor<4x1x64x1x1xf16, {order = #GNHWC}>
+    %partials = VPU.Reshape(%matmul) {shape_value = [4, 64, 1, 1]}
+        : tensor<4x1x64x1x1xf16, {order = #GNHWC}> -> tensor<4x64x1x1xf16>
+    %corrected = VPU.GroupQuantCorrection(%partials, %groupActivation, %scales, %zeroPoints)
+        : tensor<4x64x1x1xf16>, tensor<4x1x1x64xf16>, tensor<4x64x1x1xf16>, tensor<4x64x1x1xui2>
+        -> tensor<1x64x1x1xf32>
+    return %corrected : tensor<1x64x1x1xf32>
+
+    // CHECK: [[MATMUL:%.+]] = VPU.NCE.MatMul
+    // CHECK-SAME: multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverKernel>
+    // CHECK: [[PARTIALS:%.+]] = VPU.Reshape([[MATMUL]])
+    // CHECK: [[CORRECTED:%.+]] = VPU.GroupQuantCorrection([[PARTIALS]],
+    // CHECK: return [[CORRECTED]]
+}
+
+// -----
+
+// CHECK-LABEL: @GroupQuantCorrectionGroupsAssignedSOK
+func.func @GroupQuantCorrectionGroupsAssignedSOK(%actOut: tensor<8x96x1x1xf16>, %actIn: tensor<8x1x1x64xf16>,
                                            %scales: tensor<8x96x1x1xf16>, %zp: tensor<8x96x1x1xui2>)
-        -> tensor<8x96x1x1xf16> {
+        -> tensor<1x96x1x1xf32> {
     %0 = VPU.GroupQuantCorrection(%actOut, %actIn, %scales, %zp)
         : tensor<8x96x1x1xf16>, tensor<8x1x1x64xf16>, tensor<8x96x1x1xf16>, tensor<8x96x1x1xui2>
-        -> tensor<8x96x1x1xf16>
-    return %0 : tensor<8x96x1x1xf16>
+        -> tensor<1x96x1x1xf32>
+    return %0 : tensor<1x96x1x1xf32>
 
     // CHECK:      [[GQC:%.+]] = VPU.GroupQuantCorrection([[ACT_OUT:%.+]], [[ACT_IN:%.+]], [[SCALES:%.+]], [[ZP:%.+]]) {
-    // CHECK-SAME:   multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverBatch>}
+    // CHECK-SAME:   multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverKernel>}
     // CHECK-SAME:   : tensor<8x96x1x1xf16>, tensor<8x1x1x64xf16>, tensor<8x96x1x1xf16>, tensor<8x96x1x1xui2>
-    // CHECK-SAME:   -> tensor<8x96x1x1xf16>
-    // CHECK:      return [[GQC]] : tensor<8x96x1x1xf16>
+    // CHECK-SAME:   -> tensor<1x96x1x1xf32>
+    // CHECK:      return [[GQC]] : tensor<1x96x1x1xf32>
 }
 
 // -----
@@ -2544,17 +2577,17 @@ func.func @GroupQuantCorrectionAssignedSOB(%actOut: tensor<8x96x1x1xf16>, %actIn
 // CHECK-LABEL: @GroupQuantCorrectionAssignedSOK
 func.func @GroupQuantCorrectionAssignedSOK(%actOut: tensor<1x8208x1x1xf16>, %actIn: tensor<1x1x1x64xf16>,
                                            %scales: tensor<1x8208x1x1xf16>, %zp: tensor<1x8208x1x1xui2>)
-        -> tensor<1x8208x1x1xf16> {
+        -> tensor<1x8208x1x1xf32> {
     %0 = VPU.GroupQuantCorrection(%actOut, %actIn, %scales, %zp)
         : tensor<1x8208x1x1xf16>, tensor<1x1x1x64xf16>, tensor<1x8208x1x1xf16>, tensor<1x8208x1x1xui2>
-        -> tensor<1x8208x1x1xf16>
-    return %0 : tensor<1x8208x1x1xf16>
+        -> tensor<1x8208x1x1xf32>
+    return %0 : tensor<1x8208x1x1xf32>
 
     // CHECK:      [[GQC:%.+]] = VPU.GroupQuantCorrection([[ACT_OUT:%.+]], [[ACT_IN:%.+]], [[SCALES:%.+]], [[ZP:%.+]]) {
     // CHECK-SAME:   multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverKernel>}
     // CHECK-SAME:   : tensor<1x8208x1x1xf16>, tensor<1x1x1x64xf16>, tensor<1x8208x1x1xf16>, tensor<1x8208x1x1xui2>
-    // CHECK-SAME:   -> tensor<1x8208x1x1xf16>
-    // CHECK:      return [[GQC]] : tensor<1x8208x1x1xf16>
+    // CHECK-SAME:   -> tensor<1x8208x1x1xf32>
+    // CHECK:      return [[GQC]] : tensor<1x8208x1x1xf32>
 }
 
 // -----
@@ -2562,17 +2595,17 @@ func.func @GroupQuantCorrectionAssignedSOK(%actOut: tensor<1x8208x1x1xf16>, %act
 // CHECK-LABEL: @GroupQuantCorrectionWithUnalignedChannelsAssignedClustering
 func.func @GroupQuantCorrectionWithUnalignedChannelsAssignedClustering(
         %actOut: tensor<1x8209x1x1xf16>, %actIn: tensor<1x1x1x64xf16>, %scales: tensor<1x8209x1x1xf16>,
-        %zp: tensor<1x8209x1x1xui2>) -> tensor<1x8209x1x1xf16> {
+        %zp: tensor<1x8209x1x1xui2>) -> tensor<1x8209x1x1xf32> {
     %0 = VPU.GroupQuantCorrection(%actOut, %actIn, %scales, %zp)
         : tensor<1x8209x1x1xf16>, tensor<1x1x1x64xf16>, tensor<1x8209x1x1xf16>, tensor<1x8209x1x1xui2>
-        -> tensor<1x8209x1x1xf16>
-    return %0 : tensor<1x8209x1x1xf16>
+        -> tensor<1x8209x1x1xf32>
+    return %0 : tensor<1x8209x1x1xf32>
 
     // CHECK:      [[GQC:%.+]] = VPU.GroupQuantCorrection([[ACT_OUT:%.+]], [[ACT_IN:%.+]], [[SCALES:%.+]], [[ZP:%.+]]) {
     // CHECK-SAME:   multiClusterStrategy = #VPU.multi_cluster_strategy<Clustering>}
     // CHECK-SAME:   : tensor<1x8209x1x1xf16>, tensor<1x1x1x64xf16>, tensor<1x8209x1x1xf16>, tensor<1x8209x1x1xui2>
-    // CHECK-SAME:   -> tensor<1x8209x1x1xf16>
-    // CHECK:      return [[GQC]] : tensor<1x8209x1x1xf16>
+    // CHECK-SAME:   -> tensor<1x8209x1x1xf32>
+    // CHECK:      return [[GQC]] : tensor<1x8209x1x1xf32>
 }
 
 // -----

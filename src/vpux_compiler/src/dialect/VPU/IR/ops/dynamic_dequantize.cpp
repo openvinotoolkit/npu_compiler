@@ -4,17 +4,24 @@
 //
 
 #include "vpux/compiler/core/attributes/stride_reqs.hpp"
+#include "vpux/compiler/core/tiling.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/data_type.hpp"
 #include "vpux/compiler/dialect/VPU/utils/const_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/explicit_distribution_utils.hpp"
 #include "vpux/compiler/dialect/config/IR/utils.hpp"
+#include "vpux/compiler/utils/attributes.hpp"
 #include "vpux/compiler/utils/error.hpp"
 #include "vpux/compiler/utils/kernel_data_type.hpp"
+#include "vpux/compiler/utils/quantization.hpp"
 #include "vpux/compiler/utils/verifier_utils.hpp"
 
 #include <numeric>
 
 using namespace vpux;
+
+bool vpux::VPU::DynamicDequantizeOp::isTransposedZp(mlir::Value operand) {
+    return getTransposeZp() && operand == getZp();
+}
 
 mlir::LogicalResult vpux::VPU::DynamicDequantizeOp::verify() {
     const auto input = getInput();
@@ -40,11 +47,22 @@ mlir::LogicalResult vpux::VPU::DynamicDequantizeOp::verify() {
     }
 
     const auto zp = getZp();
-    if (zp != nullptr) {
-        if (isZeroPointsTypeValidForQuantization(*this, zp).failed()) {
-            return mlir::failure();
-        }
+    if (zp != nullptr && isZeroPointsTypeValidForQuantization(*this, zp).failed()) {
+        return mlir::failure();
+    }
 
+    if (getTransposeZp()) {
+        if (zp == nullptr) {
+            return errorAt(*this, "transposeZp requires a zero-point operand");
+        }
+        const auto zpType = mlir::cast<vpux::NDTypeInterface>(zp.getType());
+        if (!isTransposedU2ZpLayout(inputType.getShape(), inputType.getElementType(), scaleType.getShape(),
+                                    scaleType.getElementType(), zpType.getShape(), zpType.getElementType(),
+                                    getDstElemType())) {
+            return errorAt(*this, "transposeZp requires U2 input [1,G,T,64], F16 scale [1,G,T,1], U2 ZP [1,T,G,1] "
+                                  "and F16 output");
+        }
+    } else if (zp != nullptr) {
         const auto zpShape = to_small_vector(mlir::cast<mlir::ShapedType>(zp.getType()).getShape());
         if (inputShape.size() != zpShape.size()) {
             return errorAt(*this, "ZeroPoint doesn't have same rank as input tensor.");
@@ -72,6 +90,12 @@ mlir::LogicalResult vpux::VPU::DynamicDequantizeOp::verify() {
                                   scaleMemShape[innerDim] == 1 && zpMemShape[innerDim] == 1,
                           "U2 DynamicDequantizeOp requires a U2 zero point, rank 1-to-4 tensors, and physical inner "
                           "dimensions [64], [1], and [1] for input, scale, and zero point");
+        if (getTransposeZp()) {
+            VPUX_THROW_UNLESS(inputType.getDimsOrder() == DimsOrder::NCHW &&
+                                      scaleType.getDimsOrder() == DimsOrder::NCHW &&
+                                      zpType.getDimsOrder() == DimsOrder::NCHW,
+                              "transposeZp requires NCHW operands");
+        }
 
         // Matching outer volumes allow reshaping; singleton scale dimensions allow broadcasting.
         const auto outerVolume = [&](const MemShape& memShape) {
@@ -123,7 +147,16 @@ mlir::LogicalResult vpux::VPU::DynamicDequantizeOp::inferReturnTypes(
 //
 
 InputTiling vpux::VPU::DynamicDequantizeOp::backInferTileInfo(const vpux::TileInfo& outputTile, vpux::Logger) {
-    return backInferEltwiseTile(this->getOperation(), outputTile);
+    auto inputTiling = backInferEltwiseTile(this->getOperation(), outputTile);
+    if (getTransposeZp()) {
+        auto& zeroPointTile = inputTiling.tiles[2];
+        zeroPointTile = outputTile;
+        swapActChannelAndHeight(zeroPointTile);
+        zeroPointTile.shape[Dims4D::Act::W] = 1;
+        zeroPointTile.offsets[Dims4D::Act::W] = 0;
+        zeroPointTile.axis[Dims4D::Act::W] = 1;
+    }
+    return inputTiling;
 }
 
 void vpux::VPU::DynamicDequantizeOp::adjustAttrs(const TilingInfo&, const TileInfo&) {
@@ -136,7 +169,7 @@ mlir::FailureOr<OutputTiling> vpux::VPU::DynamicDequantizeOp::getTilingStrategy(
 
 void vpux::VPU::DynamicDequantizeOp::build(mlir::OpBuilder& builder, mlir::OperationState& state, mlir::Value input,
                                            mlir::Value scale, /*optional*/ mlir::Value zp, mlir::TypeAttr dstElemType) {
-    build(builder, state, input, scale, zp, dstElemType, nullptr);
+    build(builder, state, input, scale, zp, dstElemType, nullptr, nullptr);
 }
 
 //

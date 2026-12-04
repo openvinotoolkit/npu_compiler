@@ -349,5 +349,6 @@ void vpux::VPU::buildSMPipeline(mlir::OpPassManager& pm, const vpux::MCAndTiling
                                                            /*enableDequantWeightEnsuranceBeforeStrategy=*/false,
                                                            /*skipConvOC=*/SkipOCMode::SKIP_NONE,
                                                            /*skipEltwiseOC=*/SkipOCMode::SKIP_NONE,
-                                                           /*enableSplitChannelForDynamicDequantize=*/false, log));
+                                                           /*enableSplitChannelForDynamicDequantize=*/false,
+                                                           /*enableICStrategyTable=*/false, log));
 }

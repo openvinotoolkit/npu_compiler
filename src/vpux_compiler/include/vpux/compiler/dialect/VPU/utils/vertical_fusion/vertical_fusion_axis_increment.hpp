@@ -38,25 +38,10 @@ public:
 };
 
 /*
- Class defines functions to operate with channels dimension
+ Class defines the common way to calculate the tiles limit for channels dimension
 */
-class ChannelsVFAxisIncrement : public IVFAxisIncrement {
+class ChannelsVFAxisIncrementBase : public DefaultVFAxisIncrement {
 public:
-    /*
-     Get median value between two values
-    */
-    int64_t getMiddleValue(int64_t min, int64_t max) const override;
-
-    /*
-     Increase the value of tiles, not exceeding the limit
-    */
-    void increasedValue(int64_t& value, int64_t limit) const override;
-
-    /*
-     Decrease the value of tiles, not exceeding the limit
-    */
-    void decreasedValue(int64_t& value, int64_t limit) const override;
-
     /*
      Get the limit of tiles based on several values
     */

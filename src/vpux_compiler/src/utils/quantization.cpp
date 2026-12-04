@@ -5,6 +5,7 @@
 
 #include "vpux/compiler/utils/quantization.hpp"
 #include "vpux/compiler/core/attributes/shape.hpp"
+#include "vpux/compiler/core/layers.hpp"
 #include "vpux/compiler/core/types/quantile_types/types.hpp"
 #include "vpux/compiler/dialect/VPU/IR/attributes.hpp"
 #include "vpux/compiler/dialect/VPU/utils/eltwise_utils.hpp"
@@ -1104,6 +1105,26 @@ bool vpux::isLowFpTypeQuantized(mlir::Type type) {
         return true;
     }
     return false;
+}
+
+bool vpux::isTransposedU2ZpLayout(ShapeRef inputShape, mlir::Type inputElemType, ShapeRef scaleShape,
+                                  mlir::Type scaleElemType, ShapeRef zpShape, mlir::Type zpElemType,
+                                  mlir::Type dstElemType) {
+    const auto isU2 = [](mlir::Type type) {
+        if (const auto qType = mlir::dyn_cast<mlir::quant::QuantizedType>(type)) {
+            return qType.getStorageTypeIntegralWidth() == 2 && !qType.isSigned();
+        }
+        return type.isUnsignedInteger(2);
+    };
+    if (inputShape.size() != 4 || scaleShape.size() != 4 || zpShape.size() != 4) {
+        return false;
+    }
+
+    using namespace Dims4D::Act;
+    return isU2(inputElemType) && isU2(zpElemType) && scaleElemType.isF16() && dstElemType.isF16() &&
+           inputShape[N] == 1 && inputShape[W] == TRANSPOSED_ZP_GROUP_SIZE && scaleShape[N] == 1 &&
+           scaleShape[C] == inputShape[C] && scaleShape[H] == inputShape[H] && scaleShape[W] == 1 && zpShape[N] == 1 &&
+           zpShape[C] == inputShape[H] && zpShape[H] == inputShape[C] && zpShape[W] == 1;
 }
 
 bool vpux::isNF4SpecQuantized(mlir::Type type) {

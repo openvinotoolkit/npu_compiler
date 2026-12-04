@@ -64,6 +64,9 @@ void CheckWlmPageSplitConstraintsPass::safeRunOnFunc() {
         barrierPagesSplitHandler.verifyBarProgDmaDependencies(func);
         barrierPagesSplitHandler.verifyEnqueueDmas(func);
         barrierPagesSplitHandler.verifyEnqueueOfDmas(func);
+        if (config::isShvToDmaImplicitDep(config::getArch(func))) {
+            VPURT::verifyShvSubmitDmaGroups(barrierInfo, _log);
+        }
     }
     // Once we have enqueues inserted, check if FetchTasks have all required dependencies
     auto& execGroupAnalysis = getAnalysis<ExecutionGroupAnalysis>();

@@ -39,6 +39,7 @@
 #include "vpux/compiler/dialect/VPUMI37XX/network_description.hpp"
 #include "vpux/compiler/dialect/bytecode/IR/serialize.hpp"
 #include "vpux/compiler/dialect/config/IR/attributes.hpp"
+#include "vpux/compiler/dialect/config/IR/dialect.hpp"
 #include "vpux/compiler/dialect/config/IR/utils.hpp"
 #include "vpux/compiler/dialect/config/utils/config_option_utils.hpp"
 #include "vpux/compiler/dialect/const/constant_transformations_control.hpp"
@@ -715,6 +716,20 @@ CompilerSetup::CompilerSetup(const vpux::OV::Config& config, Logger& log) {
     threadPoolLog.info("MLIR multi-threading is {0}", ctx->isMultithreadingEnabled() ? "enabled" : "disabled");
 }
 
+// Replaces the setup with a fresh one before retrying a failed compilation attempt, as the old context may be spoiled.
+// DeveloperConfig attached the compiler profiler to the old context, so attach it to the new one as well; otherwise
+// the profiler would record the failed attempt but not the retry. The new profiler writes to the same output, so the
+// profile covers the retry only: the compilation that produces the result.
+void recreateSetupForRetry(std::unique_ptr<CompilerSetup>& setup, const vpux::OV::Config& config, Logger& log) {
+    setup = CompilerSetup::create(config, log);
+    const auto compilerProfilerTool = getCompilerProfilerTool(config);
+    if (!compilerProfilerTool.empty()) {
+        // ensure NPU action handler is registered in the context:
+        setup->ctx->getOrLoadDialect<vpux::config::ConfigDialect>();
+        compilerProfilerTool.configureActionHandler(setup->ctx.get());
+    }
+}
+
 std::tuple<std::shared_ptr<ov::Model>, const vpux::OV::Config> debatchModel(const std::shared_ptr<ov::Model>& model,
                                                                             const vpux::OV::Config& config,
                                                                             size_t partitionCount, Logger& log) {
@@ -789,6 +804,9 @@ CompilationResult compileImpl(std::unique_ptr<CompilerSetup>& setup, const std::
         const auto& batchType = config.get<vpux::OV::BATCH_MODE>();
         if (batchType == vpux::OV::BatchMode::AUTO) {
             log.info("An error occurred during network compilation so fallback on compiler batch mode {0}", ex.what());
+            // The failed attempt may have left state in the context, e.g. OpTilingCache entries computed for another
+            // configuration, so continue with a fresh one, as the fallback below does.
+            recreateSetupForRetry(setup, config, log);
         } else {
             VPUX_THROW(ex.what());
         }
@@ -812,7 +830,7 @@ CompilationResult compileImpl(std::unique_ptr<CompilerSetup>& setup, const std::
             // TODO E####-160706
             // For simplicity we create a new MLIRContext as the old one may be spoiled and inconsisted as it is not
             // exception safety
-            setup = CompilerSetup::create(config, log);
+            recreateSetupForRetry(setup, config, log);
             auto moduleOp = compileModel(*setup->ctx, model, originalParameters, originalResults, devConf, rootTiming,
                                          config, log);
             return CompilationResult{std::move(moduleOp), model};

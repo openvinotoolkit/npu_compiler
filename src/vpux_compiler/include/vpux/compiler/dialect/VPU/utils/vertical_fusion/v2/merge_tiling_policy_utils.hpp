@@ -25,4 +25,10 @@ VPU::MultiClusterStrategy getMultiClusterStrategy(
         VPU::ClusteredOpInterface clusteredOp,
         const DenseMap<VPU::ClusteredOpInterface, VPU::MultiClusterStrategy>& rollbackStrategy);
 
+// Finds a strategy for the parent op whose output distribution, inferred through the view ops, is compatible with
+// the user input distribution.
+mlir::FailureOr<VPU::MultiClusterStrategy> alignParentMCStrategy(
+        const OpWithViewInputs& parentOpInfo, VPU::ClusteredOpInterface userOp,
+        const DenseMap<VPU::ClusteredOpInterface, VPU::MultiClusterStrategy>& rollbackStrategy);
+
 }  // namespace vpux::VPU::VF::v2::details

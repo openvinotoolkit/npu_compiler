@@ -262,26 +262,26 @@ module @ConcatSliceUsers {
 // CHECK: DataInfo "input" : tensor<1x32x256x256xf16>
 // CHECK: DataInfo "output" : tensor<1x48x256x256xf16>
 
-// CHECK: func.func nested @main_vf1([[ARG:%.+]]: tensor<1x32x256x256xf16, {order = #NHWC}>) -> (tensor<1x32x256x256xf16, {order = #NHWC}>, tensor<1x16x256x256xf16, {order = #NHWC}>) {
+// CHECK: func.func nested @main_vf1([[ARG:%.+]]: tensor<1x32x256x256xf16, {order = #NHWC}>) -> tensor<1x48x256x256xf16, {order = #NHWC}> {
 // CHECK:  [[VF:%.+]] = VPU.VerticalFusion ([[ARG]] as {{[^:]+}}: tensor<1x32x256x256xf16, {order = #NHWC}>) attributes {tilingStrategy = [1, 1, 4, 1]} -> tensor<1x32x256x256xf16, {order = #NHWC}> {
 // CHECK:                [[VFOP:%.+]] = VPU.SoftMax({{[^:]+}}) {axisInd = 1 : i64, multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>} : tensor<1x32x256x256xf16, {order = #NHWC}> -> tensor<1x32x256x256xf16, {order = #NHWC}>
 // CHECK:                VPU.Yield [[VFOP]]
 // CHECK:               }
 // CHECK:  [[SLICE:%.+]] = VPU.Slice [[VF]] [0, 16, 0, 0] [1, 16, 256, 256] : tensor<1x32x256x256xf16, {order = #NHWC}> to tensor<1x16x256x256xf16, {order = #NHWC}>
 // CHECK:  [[CONCAT:%.+]] = VPU.Concat([[VF]], [[SLICE]])
-// CHECK:  [[SLICE1:%.+]] = VPU.Slice [[CONCAT]] [0, 0, 0, 0] [1, 32, 256, 256] : tensor<1x48x256x256xf16, {order = #NHWC}> to tensor<1x32x256x256xf16, {order = #NHWC}>
-// CHECK:  [[SLICE2:%.+]] = VPU.Slice [[CONCAT]] [0, 32, 0, 0] [1, 16, 256, 256] : tensor<1x48x256x256xf16, {order = #NHWC}> to tensor<1x16x256x256xf16, {order = #NHWC}>
-// CHECK:  return [[SLICE1]], [[SLICE2]] : tensor<1x32x256x256xf16, {order = #NHWC}>, tensor<1x16x256x256xf16, {order = #NHWC}>
+// CHECK:  return [[CONCAT]] : tensor<1x48x256x256xf16, {order = #NHWC}>
 
-// CHECK: func.func nested @main_vf2([[ARG0:%.+]]: tensor<1x32x256x256xf16, {order = #NHWC}>, [[ARG1:%.+]]: tensor<1x16x256x256xf16, {order = #NHWC}>) -> tensor<1x48x256x256xf16, {order = #NHWC}> {
-// CHECK:  [[SM0:%.+]] = VPU.SoftMax([[ARG0]]) {axisInd = 1 : i64, multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>, tilingStrategy = [1, 1, 4, 1]} : tensor<1x32x256x256xf16, {order = #NHWC}> -> tensor<1x32x256x256xf16, {order = #NHWC}>
-// CHECK:  [[SM1:%.+]] = VPU.SoftMax([[ARG1]]) {axisInd = 1 : i64, multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>, tilingStrategy = [1, 1, 4, 1]} : tensor<1x16x256x256xf16, {order = #NHWC}> -> tensor<1x16x256x256xf16, {order = #NHWC}>
+// CHECK: func.func nested @main_vf2([[ARG0:%.+]]: tensor<1x48x256x256xf16, {order = #NHWC}>) -> tensor<1x48x256x256xf16, {order = #NHWC}> {
+// CHECK:  [[SLICE1:%.+]] = VPU.Slice [[ARG0]] [0, 0, 0, 0] [1, 32, 256, 256] : tensor<1x48x256x256xf16, {order = #NHWC}> to tensor<1x32x256x256xf16, {order = #NHWC}>
+// CHECK:  [[SLICE2:%.+]] = VPU.Slice [[ARG0]] [0, 32, 0, 0] [1, 16, 256, 256] : tensor<1x48x256x256xf16, {order = #NHWC}> to tensor<1x16x256x256xf16, {order = #NHWC}>
+// CHECK:  [[SM0:%.+]] = VPU.SoftMax([[SLICE1]]) {axisInd = 1 : i64, multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>, tilingStrategy = [1, 1, 4, 1]} : tensor<1x32x256x256xf16, {order = #NHWC}> -> tensor<1x32x256x256xf16, {order = #NHWC}>
+// CHECK:  [[SM1:%.+]] = VPU.SoftMax([[SLICE2]]) {axisInd = 1 : i64, multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>, tilingStrategy = [1, 1, 4, 1]} : tensor<1x16x256x256xf16, {order = #NHWC}> -> tensor<1x16x256x256xf16, {order = #NHWC}>
 // CHECK:  [[CONCAT:%.+]] = VPU.Concat([[SM0]], [[SM1]])
 // CHECK:  return [[CONCAT]] : tensor<1x48x256x256xf16, {order = #NHWC}>
 
 // CHECK: func.func @main([[ARG0:%.+]]: tensor<1x32x256x256xf16, {order = #NHWC}>) -> tensor<1x48x256x256xf16, {order = #NHWC}> {
-// CHECK:  [[CALL0:%.+]]:2 = call @main_vf1([[ARG0]]) : (tensor<1x32x256x256xf16, {order = #NHWC}>) -> (tensor<1x32x256x256xf16, {order = #NHWC}>, tensor<1x16x256x256xf16, {order = #NHWC}>)
-// CHECK-NEXT:  [[CALL1:%.+]] = call @main_vf2([[CALL0]]#0, [[CALL0]]#1) : (tensor<1x32x256x256xf16, {order = #NHWC}>, tensor<1x16x256x256xf16, {order = #NHWC}>) -> tensor<1x48x256x256xf16, {order = #NHWC}>
+// CHECK:  [[CALL0:%.+]] = call @main_vf1([[ARG0]]) : (tensor<1x32x256x256xf16, {order = #NHWC}>) -> tensor<1x48x256x256xf16, {order = #NHWC}>
+// CHECK-NEXT:  [[CALL1:%.+]] = call @main_vf2([[CALL0]]) : (tensor<1x48x256x256xf16, {order = #NHWC}>) -> tensor<1x48x256x256xf16, {order = #NHWC}>
 // CHECK-NEXT:  return [[CALL1]] : tensor<1x48x256x256xf16, {order = #NHWC}>
 
 // -----
@@ -605,3 +605,103 @@ module @TiledConvolutionSlicesWithInterveningVF {
 // CHECK:     func.func @main
 // CHECK:       [[OUTLINE:%[0-9]+]]:2 = call @main_vf1
 // CHECK:       return [[OUTLINE]]#0, [[OUTLINE]]#1
+
+// -----
+
+module @SharedSmallActivation {
+  net.NetworkInfo entryPoint : @main
+    inputsInfo : {
+      DataInfo "input" : tensor<1x16x4x4xf16>
+      DataInfo "other" : tensor<1x16x4x4xf16>
+    }
+    outputsInfo : {
+      DataInfo "other" : tensor<1x16x4x4xf16>
+      DataInfo "first" : tensor<1x16x4x4xf16>
+      DataInfo "second" : tensor<1x16x4x4xf16>
+    }
+  func.func @main(%input: tensor<1x16x4x4xf16>, %other: tensor<1x16x4x4xf16>) -> (tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>) {
+    %independent = VPU.VerticalFusion (%other as %arg: tensor<1x16x4x4xf16>) attributes {tilingStrategy = [1, 1, 2, 1]} -> tensor<1x16x4x4xf16> {
+      %value = VPU.SoftMax(%arg) {axisInd = 1 : i64} : tensor<1x16x4x4xf16> -> tensor<1x16x4x4xf16>
+      VPU.Yield %value
+    }
+    %shared = VPU.SoftMax(%input) {axisInd = 1 : i64} : tensor<1x16x4x4xf16> -> tensor<1x16x4x4xf16>
+    %first = VPU.VerticalFusion (%shared as %arg: tensor<1x16x4x4xf16>) attributes {tilingStrategy = [1, 1, 2, 1]} -> tensor<1x16x4x4xf16> {
+      %value = VPU.SoftMax(%arg) {axisInd = 1 : i64} : tensor<1x16x4x4xf16> -> tensor<1x16x4x4xf16>
+      VPU.Yield %value
+    }
+    %second = VPU.VerticalFusion (%shared as %arg: tensor<1x16x4x4xf16>) attributes {tilingStrategy = [1, 1, 2, 1]} -> tensor<1x16x4x4xf16> {
+      %value = VPU.SoftMax(%arg) {axisInd = 1 : i64} : tensor<1x16x4x4xf16> -> tensor<1x16x4x4xf16>
+      VPU.Yield %value
+    }
+    return %independent, %first, %second : tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>
+  }
+}
+
+// CHECK-LABEL: module @SharedSmallActivation
+// CHECK: func.func nested @main_vf1
+// CHECK: VPU.VerticalFusion
+// CHECK: return
+// CHECK: func.func nested @main_vf2
+// CHECK: [[SHARED:%.+]] = VPU.SoftMax
+// CHECK: [[FIRST:%.+]] = VPU.VerticalFusion ([[SHARED]] as
+// CHECK: [[SECOND:%.+]] = VPU.VerticalFusion ([[SHARED]] as
+// CHECK: return [[FIRST]], [[SECOND]]
+// CHECK-NOT: func.func nested
+// CHECK: func.func @main
+// CHECK: call @main_vf1
+// CHECK: call @main_vf2
+// CHECK-NOT: call
+// CHECK: return
+
+// -----
+
+module @SharedActivationWithInterveningCompute {
+  net.NetworkInfo entryPoint : @main
+    inputsInfo : {
+      DataInfo "input" : tensor<1x16x4x4xf16>
+      DataInfo "other" : tensor<1x16x4x4xf16>
+    }
+    outputsInfo : {
+      DataInfo "first" : tensor<1x16x4x4xf16>
+      DataInfo "other" : tensor<1x16x4x4xf16>
+      DataInfo "second" : tensor<1x16x4x4xf16>
+    }
+  func.func @main(%input: tensor<1x16x4x4xf16>, %other: tensor<1x16x4x4xf16>) -> (tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>) {
+    %shared = VPU.SoftMax(%input) {axisInd = 1 : i64} : tensor<1x16x4x4xf16> -> tensor<1x16x4x4xf16>
+    %first = VPU.VerticalFusion (%shared as %arg: tensor<1x16x4x4xf16>) attributes {tilingStrategy = [1, 1, 2, 1]} -> tensor<1x16x4x4xf16> {
+      %value = VPU.SoftMax(%arg) {axisInd = 1 : i64} : tensor<1x16x4x4xf16> -> tensor<1x16x4x4xf16>
+      VPU.Yield %value
+    }
+    %independent = VPU.VerticalFusion (%other as %arg: tensor<1x16x4x4xf16>) attributes {tilingStrategy = [1, 1, 2, 1]} -> tensor<1x16x4x4xf16> {
+      %value = VPU.SoftMax(%arg) {axisInd = 1 : i64} : tensor<1x16x4x4xf16> -> tensor<1x16x4x4xf16>
+      VPU.Yield %value
+    }
+    %second = VPU.VerticalFusion (%shared as %arg: tensor<1x16x4x4xf16>) attributes {tilingStrategy = [1, 1, 2, 1]} -> tensor<1x16x4x4xf16> {
+      %value = VPU.SoftMax(%arg) {axisInd = 1 : i64} : tensor<1x16x4x4xf16> -> tensor<1x16x4x4xf16>
+      VPU.Yield %value
+    }
+    return %first, %independent, %second : tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>
+  }
+}
+
+// CHECK-LABEL: module @SharedActivationWithInterveningCompute
+// CHECK: func.func nested @main_vf1
+// CHECK: VPU.SoftMax
+// CHECK: return
+// CHECK: func.func nested @main_vf2
+// CHECK: VPU.VerticalFusion
+// CHECK: return
+// CHECK: func.func nested @main_vf3
+// CHECK: VPU.VerticalFusion
+// CHECK: return
+// CHECK: func.func nested @main_vf4
+// CHECK: VPU.VerticalFusion
+// CHECK: return
+// CHECK-NOT: func.func nested
+// CHECK: func.func @main
+// CHECK: [[SHARED:%.+]] = call @main_vf1
+// CHECK: call @main_vf2([[SHARED]])
+// CHECK: call @main_vf3
+// CHECK: call @main_vf4([[SHARED]])
+// CHECK-NOT: call
+// CHECK: return

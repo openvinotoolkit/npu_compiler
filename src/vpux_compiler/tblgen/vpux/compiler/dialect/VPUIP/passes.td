@@ -1010,6 +1010,13 @@ def AddAsyncSchedulingDependencies : PassBase<"add-async-scheduling-dependencies
         groups. This keeps each DynamicDequantize producer close to its convolution consumer
         instead of scheduling producers from later groups too early.
 
+        The dependency is added only when all convolution consumers of the previous
+        DynamicDequantize are placed before it in IR, the IR order is not changed:
+          - linear VF tiling places the DynamicDequantize after all consumers of the previous one,
+            the dependency is added
+          - pipelined VF tiling places it after the first consumer of the previous one to execute it
+            in parallel with the rest of the consumers, the dependency is skipped
+
         TODO(E227196): Remove this pass after the scheduler handles input-only producers
         just in time without artificial dependencies.
     }];
@@ -2564,11 +2571,14 @@ def UnrollPermuteDMA : PassBase<"unroll-permute-dma", "vpux::FunctionPass"> {
 // AddSwKernelCacheHandlingOps
 //
 
-def AddSwKernelCacheHandlingOps : PassBase<"add-sw-kernel-cache-handling-ops", "vpux::FunctionPass"> {
+def AddSwKernelCacheHandlingOps : PassBase<"add-sw-kernel-cache-handling-ops", "vpux::ModulePass"> {
     let summary = "Add cache-handling ops for SW Kernels";
 
     let description = [{
         This pass adds CACHE_FLUSH or CACHE_FLUSH_INVALIDATE when needed.
+
+        The pass runs at module scope and visits SW kernels sequentially so that functions
+        reuse cache-helper declarations in the shared VPU.SW module without concurrent insertion.
 
         CACHE_FLUSH will be added when at least one output buffer is located in DDR and at least one of its
         consumers is not an ActSHAVE such that the ActSHAVE cache is flushed after the ActSHAVE Kernel writes
@@ -3148,12 +3158,15 @@ def UngroupBufferSectionRewriterExecutor : PassBase<"run-ungroup-buffer-section-
 // UnrollShaveCacheOps
 //
 
-def UnrollShaveCacheOps : PassBase<"unroll-shave-cache-ops", "vpux::FunctionPass"> {
-    let summary = "Replace once ShaveCacheOps with multiple ones according to number of SHAVEs";
+def UnrollShaveCacheOps : PassBase<"unroll-shave-cache-ops", "vpux::ModulePass"> {
+    let summary = "Unroll cache-handling operations across SHAVE queues";
 
     let description = [{
-        We need to have dedicated ShaveCacheOp per each SHAVE in order to properly generate the cache handling code during codegen.
-        This pass replaces single ShaveCacheOp with multiple ones according to number of SHAVEs which require cache handling.
+        Replicate cache-handling operations for the tile and list indices of SW kernels
+        connected through wait and update barriers.
+
+        The pass runs at module scope and visits SW kernels sequentially so that functions
+        reuse cache-helper declarations in the shared VPU.SW module without concurrent insertion.
     }];
 
     let constructor = "vpux::VPUIP::createUnrollShaveCacheOpsPass()";
@@ -3224,27 +3237,33 @@ def PrepareShaveSubmitDMAs :
 //
 
 def InsertShaveSubmitSkipDMAs : PassBase<"insert-shave-submit-skip-dmas", "vpux::FunctionPass"> {
-    let summary = "Insert barrier-less SkipDMAs immediately after each SHV submit task";
+    let summary = "Insert barrier-less SkipDMAs after the SHV submit tasks of each logical task";
 
     let description = [{
         Split stage 2 for SHV submit DMA legalization.
         This pass performs the second half of SHV submit DMA legalization. It locates all SHV tasks
         that carry DMA descriptors (created by prepare-shave-submit-dmas) and materializes the
-        SkipDMA operations immediately after each SHV task in IR order.
+        SkipDMA operations of each logical task as one contiguous group per DMA queue, placed
+        right after the last SHV task of that logical task in IR order.
+
+        SkipDMAs of a logical task on a DMA queue must be contiguous: finalize-skip-dma-chains links
+        them into a closed loop. A non-skip DMA inside the group is not part of the loop: it runs only if
+        the loop exits through the preceding SkipDMA, possibly several times, otherwise never.
+        DMAs placed between the SHV tasks (e.g. barrier programming DMAs) therefore run before the loop.
 
         SkipDMAs do not receive barrier dependencies. Correct ordering is guaranteed by two properties:
         1. Barrier structure: the pipeline is ordered as GuardSync -> barrier -> SHV -> barrier ->
-           ReleaseSyncDMA, so any SkipDMA placed after the SHV task is implicitly after the guard sync
+           ReleaseSyncDMA, so any SkipDMA placed after the SHV tasks is implicitly after the guard sync
            by virtue of barrier relationships alone.
-        2. The DMA enqueue logic recognizes the SkipDMA placed directly after an SHV task as having
-           an implicit dependency on that task and computes the correct hardware enqueue location.
+        2. The DMA enqueue logic recognizes the last SkipDMA of a logical task as having an implicit
+           dependency on the SHV tasks of that logical task and computes the correct hardware enqueue location.
 
-        The pass copies the WLM page from the SHV task anchor to every newly inserted SkipDMA.
+        The pass copies the WLM page from the last SHV task of the logical task to every newly inserted SkipDMA.
 
         A graph after split stage 2 looks like:
 
-        |-> SHV[list0](withDMA) -> SkipDMA(list0_DDR), SkipDMA(list0_CMX), ...
-        |-> SHV[list1](withDMA) -> SkipDMA(list1_DDR), SkipDMA(list1_CMX), ...
+        |-> SHV[list0](withDMA) -> DMA (not dependent on SHV tasks of the logical task) ->
+        |-> SHV[list1](withDMA) -> SkipDMA(list0_DDR), SkipDMA(list1_DDR), SkipDMA(list0_CMX), SkipDMA(list1_CMX), ...
         Overall, the two split passes preserve the original SHV submit DMA legalization semantics
         while allowing fetch/sync preparation and SkipDMA materialization to be invoked separately.
     }];

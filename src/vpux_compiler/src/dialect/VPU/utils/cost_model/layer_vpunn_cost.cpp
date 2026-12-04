@@ -9,7 +9,9 @@
 #include "vpux/compiler/dialect/VPU/IR/ops/activation.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/data_movement.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/internal.hpp"
+#include "vpux/compiler/dialect/VPU/IR/ops/normalization.hpp"
 #include "vpux/compiler/dialect/VPU/interfaces/cost_model_shave_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/distributed_tensor_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/multi_cluster_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/singleton_cache.hpp"
 #include "vpux/compiler/dialect/VPU/utils/sparsity_utils.hpp"
@@ -126,6 +128,91 @@ constexpr size_t PRELU_SLOPE_OPERAND_IDX = 1;
 // experimental value is set as the minimum cost for those ops
 constexpr StrategyCost SMALL_SW_COST_THRESHOLD = 12000;
 
+// Tiles split on the innermost dimension move one short burst per row. Profiling on NPU50XX measured ~55-95 ns per row
+// for 64-128 B rows, so their DDR DMAs are bound by the row count rather than by the transferred bytes.
+constexpr uint64_t STRIDED_DMA_ROW_OVERHEAD_CYCLES = 100;
+// Rows from 256 B on stream at 9-25 GB/s on NPU50XX, so only shorter rows are row-bound.
+constexpr int64_t STRIDED_DMA_MAX_ROW_BYTES = 128;
+// Splits of short rows (e.g. 256-512 B) keep the bursts nearly contiguous and showed no slowdown.
+constexpr int64_t STRIDED_DMA_MIN_FULL_ROW_BYTES = 2048;
+
+namespace {
+
+StrategyCost getStridedDMARowsCost(vpux::NDTypeInterface type, int64_t numTilesOnLowestDim) {
+    if (auto sparseTensorType = mlir::dyn_cast<VPU::SparseTensorType>(type)) {
+        type = mlir::cast<vpux::NDTypeInterface>(sparseTensorType.getData());
+    }
+    const auto order = type.getDimsOrder();
+    const auto lowestDim = order.dimAt(order.numDims() - 1);
+    const auto shape = mlir::isa<VPU::DistributedTensorType>(type)
+                               ? Shape(mlir::cast<VPU::DistributedTensorType>(type).getLargestCompactShape())
+                               : Shape(type.getShape());
+    if (shape[lowestDim] <= 0) {
+        return 0;
+    }
+    const auto rowBytes = shape[lowestDim] * type.getElemTypeSize().count() / CHAR_BIT;
+    if (rowBytes > STRIDED_DMA_MAX_ROW_BYTES || rowBytes * numTilesOnLowestDim < STRIDED_DMA_MIN_FULL_ROW_BYTES) {
+        return 0;
+    }
+    const auto numRows = static_cast<uint64_t>(shape.totalSize() / shape[lowestDim]);
+    return static_cast<StrategyCost>(
+            std::min<uint64_t>(numRows * STRIDED_DMA_ROW_OVERHEAD_CYCLES, VPU::INVALID_COST_BASE - 1));
+}
+
+// SplitOverKernel can leave clusters with different channel counts, depending on the alignment of the distributed
+// input. TileActShaveKernelTask then has to cut every cluster at a common channel offset, which overloads one SHAVE on
+// the larger clusters. Return how much slower the most loaded SHAVE is than an even SHAVE split of the largest cluster.
+double getMvnUnevenShaveSplitFactor(VPU::MVNOp mvn, vpux::NDTypeInterface tiledInputType) {
+    auto clusteredOp = mlir::cast<VPU::ClusteredOpInterface>(mvn.getOperation());
+    const auto strategy = clusteredOp.getMultiClusterStrategy();
+    if (!strategy.has_value() || strategy.value() != VPU::MultiClusterStrategy::SplitOverKernel) {
+        return 1.0;
+    }
+    auto shaveActExec = config::getTileExecutor(mvn->getParentOfType<mlir::ModuleOp>())
+                                .getSubExecutor(config::ExecutorKind::SHAVE_ACT);
+    const int64_t numShaves = shaveActExec != nullptr ? shaveActExec.getCount() : 0;
+    if (numShaves <= 1) {
+        return 1.0;
+    }
+
+    auto distributedType = mlir::dyn_cast<VPU::DistributedTensorType>(tiledInputType);
+    if (distributedType == nullptr) {
+        const auto numClusters = VPU::getOptimalNumClusters(clusteredOp, tiledInputType.getShape(), strategy.value());
+        if (numClusters <= 1) {
+            return 1.0;
+        }
+        distributedType = mlir::dyn_cast_or_null<VPU::DistributedTensorType>(VPU::getDistributedActivationTypeFromOp(
+                clusteredOp, mvn->getOpOperand(0), tiledInputType, numClusters, strategy.value()));
+        if (distributedType == nullptr) {
+            return 1.0;
+        }
+    }
+
+    SmallVector<int64_t> clusterChannels;
+    for (const auto& shape : distributedType.getPerClusterComputeShapes()) {
+        clusterChannels.push_back(shape[Dims4D::Act::C]);
+    }
+    if (clusterChannels.size() <= 1) {
+        return 1.0;
+    }
+    const auto [minIt, maxIt] = std::minmax_element(clusterChannels.begin(), clusterChannels.end());
+    if (*minIt == *maxIt) {
+        return 1.0;
+    }
+
+    // Mirrors ClusterSwKernelRewriter::calculateOutputTiles: prefer the largest cluster's SHAVE tile as the common
+    // offset, fall back to the smallest one when it leaves nothing for the last SHAVE of a small cluster.
+    const auto largestTile = divUp(*maxIt, numShaves);
+    const auto commonTile = *minIt > largestTile * (numShaves - 1) ? largestTile : divUp(*minIt, numShaves);
+    int64_t bottleneck = 0;
+    for (auto clusterSize : clusterChannels) {
+        bottleneck = std::max({bottleneck, commonTile, clusterSize - commonTile * (numShaves - 1)});
+    }
+    return static_cast<double>(bottleneck) / static_cast<double>(largestTile);
+}
+
+}  // namespace
+
 StrategyCost vpux::VPU::correctSwOpCost(VPU::SWOpInterface swOp, ArrayRef<vpux::NDTypeInterface> tiledInputTypes,
                                         StrategyCost cost) {
     // avoid scaling: could overflow uint32_t and wrap below the invalid-cost threshold
@@ -165,6 +252,11 @@ StrategyCost vpux::VPU::correctSwOpCost(VPU::SWOpInterface swOp, ArrayRef<vpux::
                 !isPReluSlopeVectorized(tiledInputTypes[PRELU_SLOPE_OPERAND_IDX], vectorSize)) {
                 cost *= SW_COST_CORRECTION_FACTOR_FOR_PRELU;
             }
+        }
+    } else if (auto mvn = mlir::dyn_cast<VPU::MVNOp>(swOp.getOperation())) {
+        if (!tiledInputTypes.empty()) {
+            const auto splitFactor = getMvnUnevenShaveSplitFactor(mvn, tiledInputTypes.front());
+            cost = static_cast<StrategyCost>(std::ceil(static_cast<double>(cost) * splitFactor));
         }
     }
     return cost;
@@ -207,6 +299,7 @@ LayerVPUNNCost::LayerVPUNNCost(mlir::func::FuncOp func, std::shared_ptr<VPUNN::V
         : _vpunnCostModel(std::move(layerCostModel)), _log(log) {
     auto module = func->getParentOfType<mlir::ModuleOp>();
     _arch = config::getArch(module);
+    _platform = config::getPlatform(module);
     auto vpuDev = getVPUDeviceType(module);
     auto tileOp = config::getTileExecutor(module);
     auto dpuExec = tileOp.getSubExecutor(config::ExecutorKind::DPU);
@@ -233,6 +326,7 @@ void LayerVPUNNCost::printNNCacheStatistics() const {
 
 LayerVPUNNCost::LayerVPUNNCost(LayerVPUNNCost&& other) noexcept
         : _arch(other._arch),
+          _platform(other._platform),
           _numTiles(other._numTiles),
           _numDPUs(other._numDPUs),
           _numShaveActs(other._numShaveActs),
@@ -258,20 +352,28 @@ StrategyCost LayerVPUNNCost::getStrategyCost(mlir::Operation* operation, const V
 }
 
 StrategyCost LayerVPUNNCost::getSpillingTypeCost(vpux::NDTypeInterface type, vpux::DmaDirectionType dmaDirection,
-                                                 const std::optional<ShapeRef>& tileAxis) const {
+                                                 const std::optional<ShapeRef>& tileAxis,
+                                                 bool applyStridedRowsCost) const {
     StrategyCost cost = getDMACost(type, _arch, _vpuDevice, _vpunnCostModel->get_TheoreticalDMA_cost_model_shared(),
                                    _numDMAPorts, dmaDirection);
 
     // TODO: Ticket E#213641, remove this after stride DMA cost is accurate
     bool isStrided = tileAxis.has_value() && isTiledOnLowestDim(tileAxis.value(), type.getDimsOrder());
     applyStrideDMACorrectionForTile(type, isStrided, cost, _arch, /*isFullSearchVersion=*/false);
+    // Calibrated on NPU5020 only so far; to be extended to other platforms once measured there.
+    if (applyStridedRowsCost && isStrided && _platform == config::Platform::NPU5020 &&
+        !usesStrideAwareDMACostModel(_arch) && cost < VPU::INVALID_COST_BASE) {
+        cost = std::max(cost,
+                        getStridedDMARowsCost(
+                                type, tileAxis.value()[type.getDimsOrder().dimAt(type.getDimsOrder().numDims() - 1)]));
+    }
 
     return cost;
 }
 
 SmallVector<StrategyCost> LayerVPUNNCost::getSpillingWriteCostsForAllTiles(
         mlir::Operation* operation, const VPUNNCostParameters& parameters,
-        std::function<vpux::NDTypeInterface(const TileInfo&)> getOutputType) const {
+        std::function<vpux::NDTypeInterface(const TileInfo&)> getOutputType, bool applyStridedRowsCost) const {
     if (VPU::isPureViewOp(operation)) {
         return {0};
     }
@@ -354,7 +456,7 @@ SmallVector<StrategyCost> LayerVPUNNCost::getSpillingWriteCostsForAllTiles(
     spillWriteCosts.reserve(tiling.size());
     for (const auto& tileInfo : tiling) {
         auto tiledType = getOutputType(tileInfo);
-        auto cost = getSpillingTypeCost(tiledType, DmaDirectionType::CMX_TO_DDR, tiling[0].axis);
+        auto cost = getSpillingTypeCost(tiledType, DmaDirectionType::CMX_TO_DDR, tiling[0].axis, applyStridedRowsCost);
         if (mlir::succeeded(factor)) {
             cost = checked_cast<uint32_t>(std::floor(factor.value() * cost));
         }

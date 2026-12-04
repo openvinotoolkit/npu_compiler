@@ -42,7 +42,8 @@ void BackendPipelineStrategy40XX::buildELFPipeline(mlir::OpPassManager& pm, cons
         if (config.get<vpux::OV::TURBO>()) {
             overwriteIfUnset(options->optimizationLevel, 3);
         }
-        setupParamsAccordingToOptimizationLevel(options->optimizationLevel, *options);
+        setupParamsAccordingToOptimizationLevel(options->optimizationLevel, *options,
+                                                getCompilerDynamicQuantization(config).value_or(false));
         setupPWLMParams(*options, config.get<vpux::OV::LOG_LEVEL>());
         dpuDryRunMode = VPU::getDPUDryRunMode(options->dpuDryRun);
         backendCompilationOptions->enableDMAProfiling =

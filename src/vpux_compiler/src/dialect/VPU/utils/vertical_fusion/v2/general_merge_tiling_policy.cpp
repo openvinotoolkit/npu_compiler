@@ -29,24 +29,7 @@ bool GeneralMergeTilingPolicy::match(VFConfig&, VFConfig&) const {
 mlir::FailureOr<VPU::MultiClusterStrategy> GeneralMergeTilingPolicy::alignMCStrategy(
         const OpWithViewInputs& parentOpInfo, VPU::ClusteredOpInterface userOp,
         const DenseMap<VPU::ClusteredOpInterface, VPU::MultiClusterStrategy>& rollbackStrategy) const {
-    auto parentOp = parentOpInfo.clusteredOp;
-    if (!VF::v2::supportMultiClusterStrategyAdjustmentInVF(parentOp.getOperation())) {
-        return mlir::failure();
-    }
-    auto parentStrategy = parentOp.getMultiClusterStrategy().value();
-    SmallVector<VPU::MultiClusterStrategy> potentialStrategies = {VPU::MultiClusterStrategy::HKSwitch,
-                                                                  VPU::MultiClusterStrategy::SplitOverHeight,
-                                                                  VPU::MultiClusterStrategy::SplitOverKernel};
-    if (auto currentStrategy = llvm::find(potentialStrategies, parentStrategy);
-        currentStrategy != potentialStrategies.end()) {
-        potentialStrategies.erase(currentStrategy);
-    }
-
-    MultiClusterStrategyMap strategies(rollbackStrategy.begin(), rollbackStrategy.end());
-    if (!tryAdjustStrategy(parentOp, parentOpInfo, userOp, strategies, potentialStrategies)) {
-        return mlir::failure();
-    }
-    return strategies.at(parentOp);
+    return details::alignParentMCStrategy(parentOpInfo, userOp, rollbackStrategy);
 }
 
 SmallVector<VFSplit> GeneralMergeTilingPolicy::getSplits(DimArrRef dimsToCheck, DimArrRef allowedDims,

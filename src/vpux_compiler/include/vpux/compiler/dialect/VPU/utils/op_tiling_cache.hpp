@@ -16,6 +16,7 @@
 namespace VPUNN {
 struct VPULayerStrategy;
 struct DPULayer;
+enum class VPUTilingStrategy;
 }  // namespace VPUNN
 
 namespace vpux {
@@ -36,6 +37,8 @@ using PerClusterShapeCacheItem = std::optional<SmallVector<Shape>>;
 Cache for possible tiling strategies for an operation with specified multi cluster strategy, tiling dim order and
 tiling mode.
 Uses ThreadSafeHashMap for automatic selection between TBB and mutex-based implementations.
+One instance exists per MLIR context; use getOpTilingCache() to access it. Entries are never removed while the context
+is alive, so the maps' own thread safety is enough for function passes running in parallel on one module.
 */
 class OpTilingCache {
 public:
@@ -63,7 +66,17 @@ public:
 
     llvm::hash_code calculateVPUNNLayerHash(const VPUNN::DPULayer& vpunnLayer,
                                             const VPUNN::VPULayerStrategy& vpunnStrategy);
-    llvm::hash_code calculateVPUNNLayersHash(ArrayRef<VPUNN::DPULayer> vpunnLayer);
+    llvm::hash_code calculateVPUNNLayersHash(ArrayRef<VPUNN::DPULayer> vpunnLayers,
+                                             VPUNN::VPUTilingStrategy vpunnTilingStrategy, int64_t numDPU);
+
+    // Keys of the op DPU cost entries. Besides the op, they cover the VPUNN strategy and resources, which the op hash
+    // does not: the strategy also depends on the op's consumers, e.g. SOK vs SOK_NO_BROADCAST.
+    llvm::hash_code calculateOpDPUCostHash(mlir::Operation* op, const OutputTiling& outputTiling,
+                                           mlir::Attribute multiClusterStrategyAttr,
+                                           const VPUNN::VPULayerStrategy& vpunnStrategy);
+    llvm::hash_code calculatePreSplitOpDPUCostHash(mlir::Operation* op, const OutputTiling& outputTiling,
+                                                   mlir::Attribute multiClusterStrategyAttr,
+                                                   VPUNN::VPUTilingStrategy vpunnTilingStrategy, int64_t numDPU);
 
     llvm::hash_code calculateShapeAndDistributionHash(ShapeRef shape, const VPU::DistributionInfo& distribution);
 
@@ -105,8 +118,6 @@ public:
     void updateTemporalTilingInfo(llvm::hash_code opHash, const std::optional<TemporalTilingInfo>& info);
 
     bool isCacheSupported();
-
-    void cleanUp();
 
     void printStats(Logger& logger) const;
 
@@ -151,9 +162,9 @@ private:
     std::atomic<uint64_t> _temporalTilingAccessCount{0};
 };
 
-// Global instance accessor
-// This provides singleton-like behavior for the tiling cache
-OpTilingCache& getGlobalOpTilingCache();
+// Returns the cache owned by the given MLIR context. It lives in the VPU dialect's SingletonCache, so every context,
+// and therefore every compilation, has its own cache, destroyed together with the context.
+OpTilingCache& getOpTilingCache(mlir::MLIRContext* ctx);
 
 }  // namespace VPU
 }  // namespace vpux

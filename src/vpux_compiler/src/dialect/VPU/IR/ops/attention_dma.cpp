@@ -79,17 +79,17 @@ void vpux::VPU::AttentionDMAOp::build(::mlir::OpBuilder& odsBuilder, ::mlir::Ope
                                       ::mlir::Value pastK, ::mlir::Value pastV, ::mlir::Value inputMask,
                                       ::mlir::Value inputScale, ::mlir::Value inputSink, ::mlir::Value inputBias,
                                       ::mlir::Value seqLenK, ::mlir::Value kScale, ::mlir::Value vScale,
-                                      ::mlir::IntegerAttr padSizeS, ::mlir::IntegerAttr localWindowSize,
-                                      ::mlir::UnitAttr smoothSoftmax, ::mlir::UnitAttr slidingWindowCache,
-                                      ::mlir::UnitAttr vTransposed) {
+                                      ::mlir::Value querySeqLen, ::mlir::IntegerAttr padSizeS,
+                                      ::mlir::IntegerAttr localWindowSize, ::mlir::UnitAttr smoothSoftmax,
+                                      ::mlir::UnitAttr slidingWindowCache, ::mlir::UnitAttr vTransposed) {
     auto loc = odsState.location;
     auto module = getModuleOp(odsBuilder);
     auto auxBufferType = getAuxiliaryBufferType(module);
     auto auxBuffer = VPU::createEmptyAuxiliaryBuffer(odsBuilder, loc, auxBufferType);
 
     build(odsBuilder, odsState, inputQ, inputK, inputV, pastK, pastV, inputMask, inputScale, inputSink, inputBias,
-          auxBuffer, seqLenK, kScale, vScale, padSizeS, localWindowSize, smoothSoftmax, slidingWindowCache, vTransposed,
-          nullptr);
+          auxBuffer, seqLenK, kScale, vScale, querySeqLen, padSizeS, localWindowSize, smoothSoftmax, slidingWindowCache,
+          vTransposed, nullptr);
 }
 
 //
@@ -121,6 +121,10 @@ bool vpux::VPU::AttentionDMAOp::fitsAndLegalForNonFlashKernel(VPU::AttentionDMAO
     }
 
     if (origOp.getPastK() != nullptr && origOp.getPastV() != nullptr) {
+        return false;
+    }
+    // A right-padded query chunk is handled only by the flash kernel.
+    if (origOp.getQuerySeqLen() != nullptr) {
         return false;
     }
     if (origOp.getInputSink() != nullptr) {
@@ -213,4 +217,79 @@ bool vpux::VPU::AttentionDMAOp::fitsAndLegalForNonFlashKernel(VPU::AttentionDMAO
 
     const auto totalSize = vpux::VPU::calculateAlignedBuffersMemoryRequirement(config::getArch(module), buffersSize);
     return totalSize <= getTotalCMXSize(module);
+}
+
+// Conservative CMX bound of the TSL kernels (attentionDmaComputeTslChunking): the GQA group folds into tSL rows that
+// are allocated whole, plus one double-buffered 32-row KV block and the fixed buffers.
+// tSL is the static query length (Q shape is [..., tSL, e]). TSL1 runs one independent worker per SHAVE and splits the
+// CMX left after the shared driver/sync reservations evenly, so it is sized against one worker's private slice; TSL8
+// shares the whole tile budget.
+bool vpux::VPU::AttentionDMAOp::fitsFoldedTslKernel(VPU::AttentionDMAOp op) {
+    const auto qRawShape = getShape(op.getInputQ()).raw();
+    const int64_t tSL = qRawShape[qRawShape.size() - 2];
+    if (mlir::ShapedType::isDynamic(tSL) || tSL <= 0) {
+        return false;
+    }
+    const int64_t numWorkers =
+            tSL == 1 ? static_cast<VPU::SwIoDmaOpInterface>(op).getDuplicatedNumShaves() : int64_t{1};
+    // A static axis keeps its own size: legacy bounds can differ from it, so a bound only stands in for a dynamic axis.
+    const auto dimFromEnd = [](mlir::Value value, size_t fromEnd) {
+        const auto rawShape = getShape(value).raw();
+        const int64_t raw = rawShape[rawShape.size() - fromEnd];
+        return mlir::ShapedType::isDynamic(raw) ? getBoundedShape(value).raw()[rawShape.size() - fromEnd] : raw;
+    };
+    const auto kRawShape = getShape(op.getInputK()).raw();
+    const int64_t qHeads = dimFromEnd(op.getInputQ(), 3);
+    const int64_t kvHeadsBound = dimFromEnd(op.getInputK(), 3);
+    // An unbounded query-head count has no numeric ceiling to fold into a conservative row estimate.
+    if (mlir::ShapedType::isDynamic(qHeads)) {
+        return false;
+    }
+    // A dynamic KV-head count can be as low as 1 at runtime, which maximizes the GQA fold ratio: use
+    // that worst case instead of the dimension's upper bound, which would otherwise underestimate rows.
+    // getBoundedShape would replace a bounded-dynamic dim with its bound, hiding that it can still be
+    // dynamic at runtime, so dynamism is checked against the original (unbounded) K shape.
+    const bool kvHeadsDynamic = mlir::ShapedType::isDynamic(kRawShape[kRawShape.size() - 3]);
+    const int64_t worstCaseKvHeads = kvHeadsDynamic ? int64_t{1} : kvHeadsBound;
+    // A statically empty KV-head dimension has no valid GQA fold ratio: reject rather than divide by zero.
+    if (worstCaseKvHeads <= 0) {
+        return false;
+    }
+    const int64_t rows = tSL * std::max<int64_t>(1, qHeads / worstCaseKvHeads);
+    const int64_t e = alignValUp(dimFromEnd(op.getInputQ(), 1), int64_t{16});
+    const int64_t eV = alignValUp(dimFromEnd(op.getOutput(), 1), int64_t{16});
+    const int64_t perRow = (e + 2 * eV) * 2 + 32;                // Q, output, runningOut, softmax state, sink
+    const int64_t perKvRow = 4 * (e + eV) + 6 * rows + eV + 32;  // K/V and bias ping-pong, scores, V^T, tables
+    const auto pastV = op.getPastV();
+    const bool i8RowMajorV = pastV != nullptr && op.getVTransposedAttr() == nullptr &&
+                             mlir::cast<NDTypeInterface>(pastV.getType()).getElementType().isSignedInteger(8);
+    // The runtime (attentionDmaComputeTslChunking) only allocates the DPU V-transpose identity when the
+    // attended length can exceed kSi8VDpuTransposeMinRows (128); below that it DMA-transposes instead.
+    // A sliding-window cache can transiently stage an evicted block on top of capacity (TSL8), so account
+    // for that worst case too; an unbounded capacity can't be ruled out below the threshold, so charge it.
+    int64_t identity = 0;
+    if (i8RowMajorV) {
+        const int64_t capacity = dimFromEnd(pastV, 2);
+        constexpr int64_t kSi8VDpuTransposeMinRows = 128;
+        bool mayExceedThreshold = mlir::ShapedType::isDynamic(capacity) || capacity > kSi8VDpuTransposeMinRows;
+        if (!mayExceedThreshold && op.getSlidingWindowCacheAttr() != nullptr &&
+            op.getLocalWindowSizeAttr() != nullptr && op.getLocalWindowSize().has_value() &&
+            op.getLocalWindowSize().value() >= 1) {
+            // A single append can evict more than one gap's worth of rows before eviction catches up:
+            // bound the transiently staged length by the full resident capacity plus the entire append.
+            mayExceedThreshold = (capacity + tSL) > kSi8VDpuTransposeMinRows;
+        }
+        identity = mayExceedThreshold ? eV * eV * 2 : 0;  // DPU V-transpose identity
+    }
+    // Smallest KV block attentionDmaComputeTslChunking accepts.
+    constexpr int64_t kMinKvBlockRows = 32;
+    // DMA descriptors, DPU params, DmaDrv chains and sync buffers (~14.5 KB, see attention_dma_flash_tsl8.cpp).
+    constexpr int64_t kRuntimeOverheadBytes = 16 * 1024;
+    const int64_t fixed = kRuntimeOverheadBytes + 48 * (e + eV);  // + new-row staging, scales, weight tables
+    const int64_t required = rows * perRow + kMinKvBlockRows * perKvRow + identity + fixed;
+    // Each worker's fixed allocations (and its own kRuntimeOverheadBytes copy, which also covers the shared
+    // driver/sync reservation) must fit its slice, otherwise the runtime faults in LinearAllocator::alloc.
+    const int64_t cmxBudget =
+            VPU::getTotalCMXFragmentationAwareSize(op.getOperation()).count() / std::max<int64_t>(1, numWorkers);
+    return required <= cmxBudget;
 }

@@ -15,6 +15,7 @@
 #include "vpux/compiler/dialect/IE/IR/ops/logical.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/normalization.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/reduce.hpp"
+#include "vpux/compiler/dialect/IE/IR/ops/shape_manipulation.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/specialized.hpp"
 #include "vpux/compiler/dialect/IE/transforms/passes.hpp"
 #include "vpux/compiler/dialect/IE/utils/convert_op_types.hpp"
@@ -30,6 +31,7 @@
 #include "vpux/compiler/utils/rewriter.hpp"
 
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/ADT/TypeSwitch.h>
 #include <mlir/Transforms/DialectConversion.h>
 
@@ -178,7 +180,7 @@ bool isAddBeforeRMSNorm(IE::AddOp addOp) {
     return false;
 }
 
-// Keeps the scales operand of a scales-as-parameter Interpolate at f32 through
+// Keeps precision-sensitive runtime scales and their consumers at f32 through
 // the precision conversion instead of round-tripping it via f16.
 //
 // Why f32 matters: InterpolateDMA mirrors OpenVINO's epsilon-tolerant shape
@@ -187,9 +189,11 @@ bool isAddBeforeRMSNorm(IE::AddOp addOp) {
 //
 // Preservation only applies when the scales root at an originally-f32 network
 // input whose forward uses are exclusively Interpolate scales operands, possibly
-// relayed through func.call chains (e.g. after outlining). Every func arg and
-// call operand on that chain stays f32; any non-forwarding, non-Interpolate use
-// disqualifies the whole chain.
+// relayed through func.call chains (e.g. after outlining), or shared with a
+// Multiply already protected against large-constant overflow. Protected shape
+// views may forward these scales too. Every func arg and call operand on that
+// chain stays f32; other consumers disqualify Interpolate preservation.
+// Large-constant Multiply preservation also applies independently of Interpolate.
 //
 // Collection records, per func, the preserved arg indices and, per Interpolate/
 // CallOp, the preserved operand indices. These feed:
@@ -200,10 +204,19 @@ bool isAddBeforeRMSNorm(IE::AddOp addOp) {
 // pointers), so it stays correct for the clones the dialect-conversion driver
 // produces, and the f32 scales is never materialized as f16.
 // Preserver functionality can be optimized further - TODO: E#221311
-class InterpolateScalesPreserver {
+class ScalePrecisionPreserver {
 public:
-    InterpolateScalesPreserver(mlir::ModuleOp module, Logger log): _log(log) {
+    ScalePrecisionPreserver(mlir::ModuleOp module, Logger log): _log(log) {
+        collectOverflowScaleMultiplies(module);
         collectPreservedScales(module);
+    }
+
+    bool isPreservedF32Op(mlir::Operation* op) const {
+        return _preservedF32Ops.contains(op);
+    }
+
+    bool isPreservedF32Constant(Const::DeclareOp op) const {
+        return _preservedF32Constants.contains(op.getOperation());
     }
 
     // Original (f32) type for a preserved scales argument; nullptr otherwise.
@@ -216,7 +229,7 @@ public:
         return nullptr;
     }
 
-    // Whether the operand is the preserved f32 scales of a SAP Interpolate.
+    // Whether an Interpolate or call operand forwards preserved f32 scales.
     // Consumed by the operand conversion (PreserveOperandCb).
     bool isPreservedScalesOperand(mlir::Operation* op, unsigned operandIdx) const {
         const auto it = _preservedScalesOperandIdx.find(op);
@@ -224,7 +237,7 @@ public:
     }
 
     // Legality of an Interpolate during conversion: nullopt when its scales is not a
-    // preserved f32 block argument (caller defers to the default type-legality check),
+    // preserved f32 value (caller defers to the default type-legality check),
     // otherwise legal once data and output are f16 with scales kept f32.
     std::optional<bool> getInterpolateLegality(IE::InterpolateOp interpOp) const {
         const auto scalesVal = interpOp.getScales();
@@ -234,8 +247,8 @@ public:
             return std::nullopt;
         }
         const auto scalesElem = mlir::cast<NDTypeInterface>(scalesVal.getType()).getElementType();
-        // A preserved scales is the only f32 block-argument scales that survives
-        if (!scalesElem.isF32() || !mlir::isa<mlir::BlockArgument>(scalesVal)) {
+        // Preserved arguments and shape views retain their f32 scales type.
+        if (!scalesElem.isF32() || !IE::isScalesAsParameter(scalesVal, interpOp.getScalesAttr())) {
             return std::nullopt;
         }
         const auto inElem = mlir::cast<NDTypeInterface>(interpOp.getInput().getType()).getElementType();
@@ -302,17 +315,113 @@ private:
     using ArgIndexMap = mlir::DenseMap<mlir::Operation*, llvm::SmallDenseSet<unsigned>>;
     using OperandIndexMap = mlir::DenseMap<mlir::Operation*, llvm::SmallDenseSet<unsigned>>;
     using VisitedSet = llvm::DenseSet<std::pair<mlir::Operation*, unsigned>>;
+    using CallSiteMap = llvm::StringMap<SmallVector<mlir::func::CallOp>>;
+
+    // A large constant times a runtime scale must be multiplied in f32. Lowering
+    // either operand first can overflow the constant or flush a subnormal scale
+    // to zero even when their product is an ordinary, representable f16 value.
+    // Constants converted from u16 (e.g. norm gamma=65535) reach this pass as f32.
+    void collectOverflowScaleMultiplies(mlir::ModuleOp module) {
+        // Index callers once and visit each preserved argument once, even when
+        // several multiplies share a scale or several functions forward it.
+        CallSiteMap callSites;
+        module.walk([&](mlir::func::CallOp call) {
+            callSites[call.getCallee()].push_back(call);
+        });
+        VisitedSet visited;
+        module.walk([&](IE::MultiplyOp mul) {
+            if (!mlir::cast<NDTypeInterface>(mul.getOutput().getType()).getElementType().isF32()) {
+                return;
+            }
+            for (unsigned constIdx = 0; constIdx < 2; ++constIdx) {
+                auto constant = mul->getOperand(constIdx).getDefiningOp<Const::DeclareOp>();
+                if (constant == nullptr || !constant.getContentAttr().isSplat() ||
+                    !mlir::cast<NDTypeInterface>(constant.getType()).getElementType().isF32()) {
+                    continue;
+                }
+                const auto scale = mul->getOperand(1 - constIdx);
+                SmallVector<mlir::Operation*> views;
+                auto root = scale;
+                while (auto* producer = root.getDefiningOp()) {
+                    if (!mlir::isa<IE::AffineReshapeOp, IE::ReshapeOp, IE::SqueezeOp, IE::UnsqueezeOp>(producer)) {
+                        break;
+                    }
+                    views.push_back(producer);
+                    root = producer->getOperand(0);
+                }
+                if (!mlir::isa<mlir::BlockArgument>(root) ||
+                    !mlir::cast<NDTypeInterface>(root.getType()).getElementType().isF32()) {
+                    continue;
+                }
+                const auto value = constant.getContentAttr().fold().getSplatValue<float>();
+                if (!std::isfinite(value) ||
+                    std::abs(value) <= static_cast<float>(std::numeric_limits<vpux::type::float16>::max())) {
+                    continue;
+                }
+
+                // Only shared constants need a private copy: other consumers
+                // may still need the original clamped for f16 computation.
+                if (!constant.getOutput().hasOneUse()) {
+                    mlir::OpBuilder builder(mul);
+                    constant = mlir::cast<Const::DeclareOp>(builder.clone(*constant.getOperation()));
+                    mul->setOperand(constIdx, constant.getOutput());
+                }
+                _preservedF32Constants.insert(constant.getOperation());
+                _preservedF32Ops.insert(mul.getOperation());
+                _preservedF32Ops.insert(views.begin(), views.end());
+                preserveF32Argument(mlir::cast<mlir::BlockArgument>(root), callSites, visited);
+                break;
+            }
+        });
+    }
+
+    void preserveF32Argument(mlir::BlockArgument arg, const CallSiteMap& callSites, VisitedSet& visited) {
+        // Region arguments (e.g. IE.If branches) end the trace, like any other
+        // producer: the scale is widened back to f32 at the region boundary.
+        auto func = mlir::dyn_cast<mlir::func::FuncOp>(arg.getOwner()->getParentOp());
+        if (func == nullptr) {
+            return;
+        }
+        const auto index = arg.getArgNumber();
+        if (!visited.insert({func.getOperation(), index}).second) {
+            return;
+        }
+        _preservedArgIndices[func.getOperation()].insert(index);
+        const auto callers = callSites.find(func.getSymName());
+        if (callers == callSites.end()) {
+            return;
+        }
+        for (auto call : callers->second) {
+            _preservedScalesOperandIdx[call.getOperation()].insert(index);
+            auto source = call.getOperand(index);
+            while (auto* producer = source.getDefiningOp()) {
+                if (!mlir::isa<IE::AffineReshapeOp, IE::ReshapeOp, IE::SqueezeOp, IE::UnsqueezeOp>(producer)) {
+                    break;
+                }
+                _preservedF32Ops.insert(producer);
+                source = producer->getOperand(0);
+            }
+            if (auto callerArg = mlir::dyn_cast<mlir::BlockArgument>(source)) {
+                preserveF32Argument(callerArg, callSites, visited);
+            }
+        }
+    }
 
     // For each originally-f32 entry input, trace its forward uses and commit
     // the marks all-or-nothing.
     void collectPreservedScales(mlir::ModuleOp module) {
         // Cheap guard: inspect the network signature only when at least one SAP
-        // Interpolate reads its scales from a block argument
+        // Interpolate reads its scales from a block argument or protected view.
         bool hasInterpolateSAP = false;
         module.walk([&](IE::InterpolateOp interpOp) {
             const auto scales = interpOp.getScales();
+            auto* producer = scales != nullptr ? scales.getDefiningOp() : nullptr;
+            const auto protectedView =
+                    producer != nullptr &&
+                    mlir::isa<IE::AffineReshapeOp, IE::ReshapeOp, IE::SqueezeOp, IE::UnsqueezeOp>(producer) &&
+                    _preservedF32Ops.contains(producer);
             if (IE::isScalesAsParameter(scales, interpOp.getScalesAttr()) &&
-                mlir::isa_and_nonnull<mlir::BlockArgument>(scales)) {
+                (mlir::isa_and_nonnull<mlir::BlockArgument>(scales) || protectedView)) {
                 hasInterpolateSAP = true;
                 return mlir::WalkResult::interrupt();
             }
@@ -343,55 +452,70 @@ private:
                     _preservedScalesOperandIdx[op].insert(indices.begin(), indices.end());
                 }
             } else {
-                _log.trace("Network input #{0} feeds a non-Interpolate consumer; leaving as f16", inputIdx);
+                _log.trace("Network input #{0} feeds an unprotected consumer; skipping Interpolate preservation",
+                           inputIdx);
             }
         }
     }
 
-    // Forward DFS over uses: every use must be a SAP Interpolate scales operand
-    // or a func.call forwarding into another preservable callee argument; any
-    // other consumer fails the trace.
+    // Stage all marks while tracing calls and already-protected shape views.
+    // Overflow Multiply collection runs first, so the result is independent of
+    // whether a shared Interpolate or Multiply call is visited first.
     bool tryTraceScalesCone(mlir::func::FuncOp funcOp, unsigned argIdx, mlir::ModuleOp module, VisitedSet& visited,
                             ArgIndexMap& argMarks, OperandIndexMap& operandMarks) const {
         if (!visited.insert({funcOp.getOperation(), argIdx}).second) {
             return true;
         }
-        const auto arg = funcOp.getArgument(argIdx);
-        // An argument with no uses should not be preserved,
-        // it is not target for preserver.
-        if (arg.use_empty()) {
-            return false;
-        }
-        for (mlir::OpOperand& use : arg.getUses()) {
-            auto* owner = use.getOwner();
-            const auto operandIdx = use.getOperandNumber();
-            if (auto interpOp = mlir::dyn_cast<IE::InterpolateOp>(owner)) {
-                if (interpOp.getScales() == arg &&
-                    IE::isScalesAsParameter(interpOp.getScales(), interpOp.getScalesAttr())) {
-                    operandMarks[interpOp.getOperation()].insert(operandIdx);
-                    continue;
-                }
-                return false;
-            }
-            if (auto callOp = mlir::dyn_cast<mlir::func::CallOp>(owner)) {
-                auto callee = module.lookupSymbol<mlir::func::FuncOp>(callOp.getCallee());
-                if (callee == nullptr || callee.isExternal() || operandIdx >= callee.getNumArguments()) {
-                    return false;
-                }
-                if (!tryTraceScalesCone(callee, operandIdx, module, visited, argMarks, operandMarks)) {
-                    return false;
-                }
-                // Staged in local maps; caller discards the whole batch if any use fails.
-                operandMarks[callOp.getOperation()].insert(operandIdx);
-                continue;
-            }
+        if (!tryTraceScalesUses(funcOp.getArgument(argIdx), module, visited, argMarks, operandMarks)) {
             return false;
         }
         argMarks[funcOp.getOperation()].insert(argIdx);
         return true;
     }
 
+    bool tryTraceScalesUses(mlir::Value value, mlir::ModuleOp module, VisitedSet& visited, ArgIndexMap& argMarks,
+                            OperandIndexMap& operandMarks) const {
+        if (value.use_empty()) {
+            return false;
+        }
+        for (mlir::OpOperand& use : value.getUses()) {
+            auto* owner = use.getOwner();
+            const auto operandIdx = use.getOperandNumber();
+            if (auto interpOp = mlir::dyn_cast<IE::InterpolateOp>(owner)) {
+                if (interpOp.getScales() == value &&
+                    IE::isScalesAsParameter(interpOp.getScales(), interpOp.getScalesAttr())) {
+                    operandMarks[owner].insert(operandIdx);
+                    continue;
+                }
+                return false;
+            }
+            if (_preservedF32Ops.contains(owner)) {
+                if (mlir::isa<IE::MultiplyOp>(owner)) {
+                    continue;
+                }
+                if (mlir::isa<IE::AffineReshapeOp, IE::ReshapeOp, IE::SqueezeOp, IE::UnsqueezeOp>(owner) &&
+                    tryTraceScalesUses(owner->getResult(0), module, visited, argMarks, operandMarks)) {
+                    continue;
+                }
+                return false;
+            }
+            if (auto callOp = mlir::dyn_cast<mlir::func::CallOp>(owner)) {
+                auto callee = module.lookupSymbol<mlir::func::FuncOp>(callOp.getCallee());
+                if (callee == nullptr || callee.isExternal() || operandIdx >= callee.getNumArguments() ||
+                    !tryTraceScalesCone(callee, operandIdx, module, visited, argMarks, operandMarks)) {
+                    return false;
+                }
+                operandMarks[owner].insert(operandIdx);
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
     Logger _log;
+    llvm::DenseSet<mlir::Operation*> _preservedF32Ops;
+    llvm::DenseSet<mlir::Operation*> _preservedF32Constants;
     ArgIndexMap _preservedArgIndices;
     OperandIndexMap _preservedScalesOperandIdx;
 };
@@ -449,9 +573,12 @@ void ConvertPrecisionToFPPass::safeRunOnModule() {
     // Keeps scales-as-parameter Interpolate inputs at f32 across the conversion.
     // Owns the function arguments and operands to preserve, plus the legality
     // predicates that protect them.
-    const InterpolateScalesPreserver scalesPreserver{module, _log};
+    const ScalePrecisionPreserver scalesPreserver{module, _log};
 
     const auto isLegalOp = [&](mlir::Operation* op) {
+        if (scalesPreserver.isPreservedF32Op(op)) {
+            return true;
+        }
         if (rtPrecision.isPrecisionSensitiveOp(op)) {
             return true;
         }
@@ -475,6 +602,13 @@ void ConvertPrecisionToFPPass::safeRunOnModule() {
     mlir::ConversionTarget target(ctx);
     target.addLegalDialect<Const::ConstDialect>();
     target.addDynamicallyLegalDialect<IE::IEDialect>(isLegalOp);
+    target.addDynamicallyLegalOp<IE::GroupQuantCorrectionOp>([&](IE::GroupQuantCorrectionOp op) {
+        return llvm::all_of(op->getOperandTypes(),
+                            [&](mlir::Type type) {
+                                return fp16TypeConverter.isLegal(type);
+                            }) &&
+               mlir::cast<NDTypeInterface>(op.getOutput().getType()).getElementType().isF32();
+    });
     target.addDynamicallyLegalOp<mlir::func::ReturnOp>(isLegalOp);
     target.addDynamicallyLegalOp<IE::OneHotOp>(isLegalOp);
     target.addDynamicallyLegalOp<mlir::func::CallOp>(isLegalOp);
@@ -589,6 +723,9 @@ void ConvertPrecisionToFPPass::safeRunOnModule() {
     // - Non-splat constants: clamped when fed as a data input to SelectOp, or
     //   (E#236826) as the data operand of a GatherElementsOp.
     module.walk([&](Const::DeclareOp op) {
+        if (scalesPreserver.isPreservedF32Constant(op)) {
+            return;
+        }
         const auto inElemType = op.getContentAttr().getType().getElementType();
         const auto precisionLoweringToF16 =
                 mlir::isa<mlir::FloatType>(inElemType) && (inElemType.getIntOrFloatBitWidth() >= (sizeof(float) * 8));
@@ -638,9 +775,16 @@ void ConvertPrecisionToFPPass::safeRunOnModule() {
     const auto shouldPreserveOperand = [&](mlir::Operation* op, unsigned operandIdx) {
         return scalesPreserver.isPreservedScalesOperand(op, operandIdx);
     };
+    const auto getPreservedResultType = [&](mlir::Operation* op, unsigned resultIdx) -> mlir::Type {
+        if (mlir::isa<IE::GroupQuantCorrectionOp>(op)) {
+            return mlir::cast<NDTypeInterface>(op->getResult(resultIdx).getType())
+                    .changeElemType(mlir::Float32Type::get(&ctx));
+        }
+        return nullptr;
+    };
 
     if (mlir::failed(runConvertPrecision(module, fp16TypeConverter, target, _log, getPreservedArgType,
-                                         shouldPreserveOperand))) {
+                                         shouldPreserveOperand, getPreservedResultType))) {
         signalPassFailure();
     }
 

@@ -825,3 +825,119 @@ TEST_F(MLIR_LinearScanTests, AllocDefinedRange_MixedWithNormalAlloc) {
     ASSERT_FALSE(s.allocDefinedRange(&r3));
     ASSERT_EQ(s.liveRanges().size(), 2);
 }
+
+// allocInRange: place buffers into a given address window, e.g. one bank of a
+// double-buffered pool
+TEST_F(MLIR_LinearScanTests, AllocInRange) {
+    LinearScan<LiveRange*, Handler> s(1024);
+
+    const Partitioner::Range bank0{0, 512};
+    const Partitioner::Range bank1{512, 1024};
+
+    LiveRange r1;
+    r1.size = 128;
+
+    LiveRange r2;
+    r2.size = 128;
+
+    LiveRange r3;
+    r3.size = 256;
+
+    ASSERT_TRUE(s.allocInRange({&r1}, bank1));
+    ASSERT_EQ(r1.addr, 512);
+
+    ASSERT_TRUE(s.allocInRange({&r2, &r3}, bank0));
+    ASSERT_EQ(r2.addr, 0);
+    ASSERT_EQ(r3.addr, 128);
+
+    // Does not fit into the requested bank, although the memory as a whole has enough free space
+    LiveRange r4;
+    r4.size = 256;
+    ASSERT_FALSE(s.allocInRange({&r4}, bank0, /*allowSpills=*/false));
+    ASSERT_EQ(r4.addr, InvalidAddress);
+    ASSERT_EQ(s.liveRanges().size(), 3);
+
+    // The very same buffer fits into the other bank
+    ASSERT_TRUE(s.allocInRange({&r4}, bank1, /*allowSpills=*/false));
+    ASSERT_EQ(r4.addr, 640);
+}
+
+// Only the ranges living inside the window are spill candidates - spilling outside
+// of it would not free any usable space
+TEST_F(MLIR_LinearScanTests, AllocInRange_SpillsOnlyInsideWindow) {
+    LinearScan<LiveRange*, Handler> s(16);
+
+    const Partitioner::Range bank0{0, 8};
+    const Partitioner::Range bank1{8, 16};
+
+    LiveRange r1;
+    r1.size = 8;
+
+    // Cheapest one to spill, but it occupies the other bank
+    LiveRange r2;
+    r2.size = 8;
+    r2.spillWeight = -1;
+
+    ASSERT_TRUE(s.allocInRange({&r1}, bank0));
+    ASSERT_TRUE(s.allocInRange({&r2}, bank1));
+    ASSERT_EQ(r1.addr, 0);
+    ASSERT_EQ(r2.addr, 8);
+
+    LiveRange r3;
+    r3.size = 8;
+    ASSERT_TRUE(s.allocInRange({&r3}, bank0));
+
+    ASSERT_TRUE(r1.spilled);
+    ASSERT_FALSE(r2.spilled);
+    ASSERT_EQ(r3.addr, 0);
+    ASSERT_EQ(s.liveRanges(), (SmallVector<LiveRange*>{&r2, &r3}));
+}
+
+// A fixed-address range is accepted only if its address lies inside the window
+TEST_F(MLIR_LinearScanTests, AllocInRange_FixedAlloc) {
+    LinearScan<LiveRange*, Handler> s(16);
+
+    const Partitioner::Range bank1{8, 16};
+
+    LiveRange r1;
+    r1.size = 4;
+    r1.fixed = true;
+    r1.addr = 0;
+
+    ASSERT_FALSE(s.allocInRange({&r1}, bank1));
+    ASSERT_TRUE(s.liveRanges().empty());
+
+    LiveRange r2;
+    r2.size = 4;
+    r2.fixed = true;
+    r2.addr = 8;
+
+    ASSERT_TRUE(s.allocInRange({&r2}, bank1));
+    ASSERT_EQ(s.liveRanges(), (SmallVector<LiveRange*>{&r2}));
+}
+
+// allocInRangeWithExcludedRegion: window and temporarily excluded regions combined
+TEST_F(MLIR_LinearScanTests, AllocInRangeWithExcludedRegion) {
+    LinearScan<LiveRange*, Handler> s(1024);
+
+    const Partitioner::Range bank1{512, 1024};
+
+    LiveRange r1;
+    r1.size = 128;
+
+    SmallVector<std::pair<AddressType, AddressType>> excluded = {{512, 128}};
+    ASSERT_TRUE(s.allocInRangeWithExcludedRegion(excluded, {&r1}, bank1));
+    ASSERT_EQ(r1.addr, 640);
+
+    // Nothing is left inside the bank once the remaining free space is excluded
+    LiveRange r2;
+    r2.size = 128;
+
+    SmallVector<std::pair<AddressType, AddressType>> excludedRest = {{512, 128}, {768, 256}};
+    ASSERT_FALSE(s.allocInRangeWithExcludedRegion(excludedRest, {&r2}, bank1, /*allowSpills=*/false));
+    ASSERT_EQ(r2.addr, InvalidAddress);
+
+    // The exclusions are temporary - the same buffer fits once they are gone
+    ASSERT_TRUE(s.allocInRange({&r2}, bank1, /*allowSpills=*/false));
+    ASSERT_EQ(r2.addr, 512);
+}

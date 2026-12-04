@@ -746,13 +746,81 @@ std::optional<SmallVector<DimRange>> getOverlappedInputTileDimRanges(
     }
     return inputTileDimRanges;
 }
+// Computes the per-cluster memory shapes without consulting the op tiling cache.
+std::optional<SmallVector<Shape>> computePerClusterMemoryShapes(ShapeRef shapeRef,
+                                                                const VPU::DistributionInfo& distribution) {
+    auto shape = to_small_vector(shapeRef.raw());
+    const auto distributionMode = distribution.getDistributionMode();
+
+    const auto numClusters = distribution.getNumClusters();
+    auto tiledMemoryShapes = SmallVector<Shape>(numClusters);
+
+    std::optional<ArrayRef<int64_t>> optionalAlignment = std::nullopt;
+    const ArrayRef<int64_t> alignment = distribution.getAlignment();
+    if (!alignment.empty()) {
+        optionalAlignment = std::optional<ArrayRef<int64_t>>(alignment);
+    }
+
+    if (VPU::bitEnumContainsAny(distributionMode, VPU::DistributionMode::DUPLICATED) ||
+        VPU::bitEnumContainsAny(distributionMode, VPU::DistributionMode::MULTICASTED)) {
+        std::fill_n(tiledMemoryShapes.begin(), tiledMemoryShapes.size(),
+                    Shape(alignShape(shape, optionalAlignment, alignValUp<int64_t>)));
+        return tiledMemoryShapes;
+    }
+
+    if (distributionMode == VPU::DistributionMode::SEGMENTED) {
+        const auto tilingScheme = distribution.getNumTiles();
+        const auto axis = vpux::VPU::getDistributedTilingAxis(tilingScheme);
+        VPUX_THROW_UNLESS(axis < int64_t(tilingScheme.size()), "Segmented tiling scheme requires at least 1 dimension "
+                                                               "to be segmented but the tiling schema is [1, 1, 1, 1]");
+        auto tiledShapes = vpux::VPU::splitSegmentedShape(shape, tilingScheme, numClusters, axis, optionalAlignment,
+                                                          distribution.hasUniformDistributedSegments());
+
+        return tiledShapes;
+    }
+
+    if (VPU::bitEnumContainsAny(distributionMode, VPU::DistributionMode::OVERLAPPED)) {
+        auto tilingScheme = distribution.getNumTiles();
+
+        if (distributionMode == (VPU::DistributionMode::SEGMENTED | VPU::DistributionMode::OVERLAPPED)) {
+            VPUX_THROW_UNLESS(distribution.getMemoryNumTiles().has_value(),
+                              "Memory num tiles is required for overlapped | segmented distribution");
+            tilingScheme = distribution.getMemoryNumTiles().value();
+        }
+        const auto axis = vpux::VPU::getDistributedTilingAxis(tilingScheme);
+
+        const auto optionalInputTileDimRanges = getOverlappedInputTileDimRanges(
+                shape, tilingScheme, distribution.getKernel(), distribution.getStrides(), distribution.getPadding(),
+                axis, numClusters, distribution.hasUniformDistributedSegments());
+
+        if (!optionalInputTileDimRanges.has_value()) {
+            return std::nullopt;
+        }
+
+        const auto& inputTileDimRanges = optionalInputTileDimRanges.value();
+
+        for (auto p : inputTileDimRanges | indexed) {
+            const auto inputTile = p.value();
+            const auto cluster = p.index();
+            shape[axis] = inputTile.end - inputTile.begin;
+            tiledMemoryShapes[cluster] = Shape(alignShape(shape, optionalAlignment, alignValUp<int64_t>));
+        }
+
+        return tiledMemoryShapes;
+    }
+
+    VPUX_THROW("Cannot get per cluster memory shapes. Unsupported distribution: {0}", distribution);
+}
+
 }  // namespace
 
 SmallVector<Shape> vpux::VPU::getPerClusterComputeShapes(ShapeRef shapeRef, DistributionInfoAttr distributionAttr) {
-    return getPerClusterComputeShapes(shapeRef, VPU::DistributionInfo::getClassFromAttr(distributionAttr));
+    return getPerClusterComputeShapes(distributionAttr.getContext(), shapeRef,
+                                      VPU::DistributionInfo::getClassFromAttr(distributionAttr));
 }
 
-SmallVector<Shape> vpux::VPU::getPerClusterComputeShapes(ShapeRef shapeRef, const VPU::DistributionInfo& distribution) {
+SmallVector<Shape> vpux::VPU::getPerClusterComputeShapes(mlir::MLIRContext* ctx, ShapeRef shapeRef,
+                                                         const VPU::DistributionInfo& distribution) {
     auto shape = to_small_vector(shapeRef.raw());
     const auto distributionMode = distribution.getDistributionMode();
 
@@ -783,7 +851,7 @@ SmallVector<Shape> vpux::VPU::getPerClusterComputeShapes(ShapeRef shapeRef, cons
 
     if (VPU::bitEnumContainsAny(distributionMode, VPU::DistributionMode::OVERLAPPED)) {
         if (distribution.hasEqualMemoryAndComputeView()) {
-            const auto optionalPerClusterMemoryShapes = getPerClusterMemoryShapes(shapeRef, distribution);
+            const auto optionalPerClusterMemoryShapes = getPerClusterMemoryShapes(ctx, shapeRef, distribution);
 
             VPUX_THROW_UNLESS(optionalPerClusterMemoryShapes.has_value(),
                               "Cannot get per cluster memory shapes. Unsupported distribution: {0}", distribution);
@@ -805,10 +873,11 @@ SmallVector<Shape> vpux::VPU::getPerClusterComputeShapes(ShapeRef shapeRef, cons
 
 SmallVector<Shape> vpux::VPU::getPerClusterComputeShapeOffsets(ShapeRef shapeRef,
                                                                DistributionInfoAttr distributionAttr) {
-    return getPerClusterComputeShapeOffsets(shapeRef, VPU::DistributionInfo::getClassFromAttr(distributionAttr));
+    return getPerClusterComputeShapeOffsets(distributionAttr.getContext(), shapeRef,
+                                            VPU::DistributionInfo::getClassFromAttr(distributionAttr));
 }
 
-SmallVector<Shape> vpux::VPU::getPerClusterComputeShapeOffsets(ShapeRef shapeRef,
+SmallVector<Shape> vpux::VPU::getPerClusterComputeShapeOffsets(mlir::MLIRContext* ctx, ShapeRef shapeRef,
                                                                const VPU::DistributionInfo& distribution) {
     const auto shape = to_small_vector(shapeRef.raw());
     const auto distributionMode = distribution.getDistributionMode();
@@ -817,7 +886,7 @@ SmallVector<Shape> vpux::VPU::getPerClusterComputeShapeOffsets(ShapeRef shapeRef
     auto tiledComputeShapeOffsets = SmallVector<Shape>(numClusters, Shape(shapeRef.size(), 0));
 
     auto getOffsetsForSegments = [&](SmallVector<Shape>& perClusterOffsets) -> SmallVector<Shape> {
-        const auto tiledComputeShapes = getPerClusterComputeShapes(shapeRef, distribution);
+        const auto tiledComputeShapes = getPerClusterComputeShapes(ctx, shapeRef, distribution);
         const auto tilingScheme = distribution.getNumTiles();
         const auto axis = vpux::VPU::getDistributedTilingAxis(tilingScheme);
 
@@ -836,7 +905,7 @@ SmallVector<Shape> vpux::VPU::getPerClusterComputeShapeOffsets(ShapeRef shapeRef
 
     if (VPU::bitEnumContainsAny(distributionMode, VPU::DistributionMode::OVERLAPPED)) {
         if (distribution.hasEqualMemoryAndComputeView()) {
-            return getPerClusterMemoryShapeOffsets(shapeRef, distribution);
+            return getPerClusterMemoryShapeOffsets(ctx, shapeRef, distribution);
         }
 
         return getOffsetsForSegments(tiledComputeShapeOffsets);
@@ -852,90 +921,30 @@ SmallVector<Shape> vpux::VPU::getPerClusterComputeShapeOffsets(ShapeRef shapeRef
 
 std::optional<SmallVector<Shape>> vpux::VPU::getPerClusterMemoryShapes(ShapeRef shapeRef,
                                                                        DistributionInfoAttr distributionAttr) {
-    return getPerClusterMemoryShapes(shapeRef, VPU::DistributionInfo::getClassFromAttr(distributionAttr));
+    return getPerClusterMemoryShapes(distributionAttr.getContext(), shapeRef,
+                                     VPU::DistributionInfo::getClassFromAttr(distributionAttr));
 }
 
-std::optional<SmallVector<Shape>> vpux::VPU::getPerClusterMemoryShapes(ShapeRef shapeRef,
+std::optional<SmallVector<Shape>> vpux::VPU::getPerClusterMemoryShapes(mlir::MLIRContext* ctx, ShapeRef shapeRef,
                                                                        const VPU::DistributionInfo& distribution) {
-    auto& cache = VPU::getGlobalOpTilingCache();
+    auto& cache = VPU::getOpTilingCache(ctx);
     auto hash = cache.calculateShapeAndDistributionHash(shapeRef, distribution);
     auto cacheResult = cache.getPerClusterMemoryShapes(hash);
     if (cacheResult.has_value()) {
         return cacheResult.value();
     }
-    auto shape = to_small_vector(shapeRef.raw());
-    const auto distributionMode = distribution.getDistributionMode();
-
-    const auto numClusters = distribution.getNumClusters();
-    auto tiledMemoryShapes = SmallVector<Shape>(numClusters);
-
-    std::optional<ArrayRef<int64_t>> optionalAlignment = std::nullopt;
-    const ArrayRef<int64_t> alignment = distribution.getAlignment();
-    if (!alignment.empty()) {
-        optionalAlignment = std::optional<ArrayRef<int64_t>>(alignment);
-    }
-
-    if (VPU::bitEnumContainsAny(distributionMode, VPU::DistributionMode::DUPLICATED) ||
-        VPU::bitEnumContainsAny(distributionMode, VPU::DistributionMode::MULTICASTED)) {
-        std::fill_n(tiledMemoryShapes.begin(), tiledMemoryShapes.size(),
-                    Shape(alignShape(shape, optionalAlignment, alignValUp<int64_t>)));
-        cache.updatePerClusterShape(hash, tiledMemoryShapes);
-        return tiledMemoryShapes;
-    }
-
-    if (distributionMode == VPU::DistributionMode::SEGMENTED) {
-        const auto tilingScheme = distribution.getNumTiles();
-        const auto axis = vpux::VPU::getDistributedTilingAxis(tilingScheme);
-        VPUX_THROW_UNLESS(axis < int64_t(tilingScheme.size()), "Segmented tiling scheme requires at least 1 dimension "
-                                                               "to be segmented but the tiling schema is [1, 1, 1, 1]");
-        auto tiledShapes = vpux::VPU::splitSegmentedShape(shape, tilingScheme, numClusters, axis, optionalAlignment,
-                                                          distribution.hasUniformDistributedSegments());
-
-        cache.updatePerClusterShape(hash, tiledShapes);
-        return tiledShapes;
-    }
-
-    if (VPU::bitEnumContainsAny(distributionMode, VPU::DistributionMode::OVERLAPPED)) {
-        auto tilingScheme = distribution.getNumTiles();
-
-        if (distributionMode == (VPU::DistributionMode::SEGMENTED | VPU::DistributionMode::OVERLAPPED)) {
-            VPUX_THROW_UNLESS(distribution.getMemoryNumTiles().has_value(),
-                              "Memory num tiles is required for overlapped | segmented distribution");
-            tilingScheme = distribution.getMemoryNumTiles().value();
-        }
-        const auto axis = vpux::VPU::getDistributedTilingAxis(tilingScheme);
-
-        const auto optionalInputTileDimRanges = getOverlappedInputTileDimRanges(
-                shape, tilingScheme, distribution.getKernel(), distribution.getStrides(), distribution.getPadding(),
-                axis, numClusters, distribution.hasUniformDistributedSegments());
-
-        if (!optionalInputTileDimRanges.has_value()) {
-            cache.updatePerClusterShape(hash, std::nullopt);
-            return std::nullopt;
-        }
-
-        const auto& inputTileDimRanges = optionalInputTileDimRanges.value();
-
-        for (auto p : inputTileDimRanges | indexed) {
-            const auto inputTile = p.value();
-            const auto cluster = p.index();
-            shape[axis] = inputTile.end - inputTile.begin;
-            tiledMemoryShapes[cluster] = Shape(alignShape(shape, optionalAlignment, alignValUp<int64_t>));
-        }
-
-        cache.updatePerClusterShape(hash, tiledMemoryShapes);
-        return tiledMemoryShapes;
-    }
-
-    VPUX_THROW("Cannot get per cluster memory shapes. Unsupported distribution: {0}", distribution);
+    auto perClusterMemoryShapes = computePerClusterMemoryShapes(shapeRef, distribution);
+    cache.updatePerClusterShape(hash, perClusterMemoryShapes);
+    return perClusterMemoryShapes;
 }
 
 SmallVector<Shape> vpux::VPU::getPerClusterMemoryShapeOffsets(ShapeRef shapeRef,
                                                               DistributionInfoAttr distributionAttr) {
-    return getPerClusterMemoryShapeOffsets(shapeRef, VPU::DistributionInfo::getClassFromAttr(distributionAttr));
+    return getPerClusterMemoryShapeOffsets(distributionAttr.getContext(), shapeRef,
+                                           VPU::DistributionInfo::getClassFromAttr(distributionAttr));
 }
 
-SmallVector<Shape> vpux::VPU::getPerClusterMemoryShapeOffsets(ShapeRef shapeRef,
+SmallVector<Shape> vpux::VPU::getPerClusterMemoryShapeOffsets(mlir::MLIRContext* ctx, ShapeRef shapeRef,
                                                               const VPU::DistributionInfo& distribution) {
     const auto shape = to_small_vector(shapeRef.raw());
     const auto distributionMode = distribution.getDistributionMode();
@@ -952,7 +961,7 @@ SmallVector<Shape> vpux::VPU::getPerClusterMemoryShapeOffsets(ShapeRef shapeRef,
     }
 
     if (distributionMode == VPU::DistributionMode::SEGMENTED) {
-        const auto optionalPerClusterMemoryShapes = getPerClusterMemoryShapes(shapeRef, distribution);
+        const auto optionalPerClusterMemoryShapes = getPerClusterMemoryShapes(ctx, shapeRef, distribution);
 
         VPUX_THROW_UNLESS(optionalPerClusterMemoryShapes.has_value(),
                           "Cannot get per cluster memory shape offsets. Unsupported distribution: {0}", distribution);

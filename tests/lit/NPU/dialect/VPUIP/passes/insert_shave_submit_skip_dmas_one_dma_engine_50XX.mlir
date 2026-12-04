@@ -119,21 +119,20 @@ module @Activation attributes {config.compilationMode = #config.compilation_mode
   // CHECK: [[IN_DDR:%.+]] = VPURT.DeclareBuffer <DDR> <0> -> memref<0x0x0x0xi32, @DDR>
   // CHECK: [[IN_CMX:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<0x0x0x0xi32, [@CMX_NN, 0]>
 
-  // SkipDMAs for tile 0 list 0 are inserted immediately after the SHV task (CMX first, then DDR)
+  // All SkipDMAs of logical task 0 are inserted after the last SHV task of the logical task, contiguous per DMA queue
+  // (Tile 0 List 0 -> Tile 0 List 1), so that no other DMA can be placed between SkipDMAs of the skip loop
   // CHECK: VPURT.Task waits([[BAR0]] : !VPURT.Barrier) updates([[BAR1]] : !VPURT.Barrier)
   // CHECK: VPUIP.SW.Kernel {{.*}} on tile 0 list 0
-  // CHECK: VPURT.Task
-  // CHECK: VPUIP.SkipDMA <{port = 0 : i64}> inputs([[IN_CMX]] : memref<0x0x0x0xi32, [@CMX_NN, 0]>) outputs([[OUT_BUF]] : memref<0x0x0x0xi32, @DDR>) skip_dma(<tile = 0 : i64, list = 0 : i64, logicalTask = 0 : i64, descId = 1 : i64>)
-  // CHECK: VPURT.Task
-  // CHECK: VPUIP.SkipDMA <{port = 0 : i64}> inputs([[IN_DDR]] : memref<0x0x0x0xi32, @DDR>) outputs([[OUT_BUF]] : memref<0x0x0x0xi32, @DDR>) skip_dma(<tile = 0 : i64, list = 0 : i64, logicalTask = 0 : i64, descId = 0 : i64>)
-
-  // SkipDMAs for tile 0 list 1 are inserted immediately after the SHV task (CMX first, then DDR)
   // CHECK: VPURT.Task waits([[BAR0]] : !VPURT.Barrier) updates([[BAR1]] : !VPURT.Barrier)
   // CHECK: VPUIP.SW.Kernel {{.*}} on tile 0 list 1
   // CHECK: VPURT.Task
-  // CHECK: VPUIP.SkipDMA <{port = 0 : i64}> inputs([[IN_CMX]] : memref<0x0x0x0xi32, [@CMX_NN, 0]>) outputs([[OUT_BUF]] : memref<0x0x0x0xi32, @DDR>) skip_dma(<tile = 0 : i64, list = 1 : i64, logicalTask = 0 : i64, descId = 3 : i64>)
+  // CHECK: VPUIP.SkipDMA <{port = 0 : i64}> inputs([[IN_DDR]] : memref<0x0x0x0xi32, @DDR>) outputs([[OUT_BUF]] : memref<0x0x0x0xi32, @DDR>) skip_dma(<tile = 0 : i64, list = 0 : i64, logicalTask = 0 : i64, descId = 0 : i64>)
   // CHECK: VPURT.Task
   // CHECK: VPUIP.SkipDMA <{port = 0 : i64}> inputs([[IN_DDR]] : memref<0x0x0x0xi32, @DDR>) outputs([[OUT_BUF]] : memref<0x0x0x0xi32, @DDR>) skip_dma(<tile = 0 : i64, list = 1 : i64, logicalTask = 0 : i64, descId = 2 : i64>)
+  // CHECK: VPURT.Task
+  // CHECK: VPUIP.SkipDMA <{port = 0 : i64}> inputs([[IN_CMX]] : memref<0x0x0x0xi32, [@CMX_NN, 0]>) outputs([[OUT_BUF]] : memref<0x0x0x0xi32, @DDR>) skip_dma(<tile = 0 : i64, list = 0 : i64, logicalTask = 0 : i64, descId = 1 : i64>)
+  // CHECK: VPURT.Task
+  // CHECK: VPUIP.SkipDMA <{port = 0 : i64}> inputs([[IN_CMX]] : memref<0x0x0x0xi32, [@CMX_NN, 0]>) outputs([[OUT_BUF]] : memref<0x0x0x0xi32, @DDR>) skip_dma(<tile = 0 : i64, list = 1 : i64, logicalTask = 0 : i64, descId = 3 : i64>)
 
   // Release syncs follow after all SkipDMAs
   // CHECK: VPURT.Task waits([[BAR1]] : !VPURT.Barrier)

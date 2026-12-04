@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// RUN: vpux-opt --init-compiler="platform=%platform% allow-custom-values=true" --split-input-file --dispatched-inliner --move-declarations-to-top %s | FileCheck %s
+// RUN: vpux-opt --init-compiler="platform=%platform% allow-custom-values=true" --split-input-file --dispatched-inliner --canonicalize --move-declarations-to-top %s | FileCheck %s
 // REQUIRES: platform-NPU3720 || platform-NPU4000 || platform-NPU5010 || platform-NPU6010
 
 // foo1 -> foo2
@@ -576,4 +576,97 @@ module @MultiShaveFunction {
         // CHECK-NEXT:  VPUIP.NNDMA <{port = 1 : i64}>
 
     }
+}
+
+// -----
+
+// CHECK-LABEL: @NestedCalls
+module @NestedCalls {
+    net.NetworkInfo entryPoint : @main
+    inputsInfo : {
+      DataInfo "input" : tensor<1x3x64x64xf16>
+    } outputsInfo : {
+      DataInfo "output" : tensor<1x3x64x64xf16>
+    }
+
+    // CHECK-NOT: func.func nested @foo1
+    func.func nested @foo1(%arg0: memref<1x3x64x64xf16, @DDR>, %arg1: memref<1x3x64x64xf16, @DDR>) -> memref<1x3x64x64xf16, @DDR> {
+        // original input
+        %0 = VPURT.DeclareBuffer <NetworkInput> [0] <0> -> memref<1x3x64x64xf16, @DDR>
+        // allocated by main
+        %1 = VPURT.DeclareBuffer <DDR> <0> -> memref<1x3x64x64xf16, @DDR>
+        // tmp buffer
+        %2 = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<1x3x64x64xf16, [@CMX_NN, 0]>
+
+        %3 = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+        VPURT.Task updates(%3 : !VPURT.Barrier) {
+            %4 = VPUIP.NNDMA <{port = 0 : i64}> inputs(%0 : memref<1x3x64x64xf16, @DDR>) outputs(%2 : memref<1x3x64x64xf16, [@CMX_NN, 0]>) -> memref<1x3x64x64xf16, [@CMX_NN, 0]>
+        }
+        VPURT.Task waits(%3 : !VPURT.Barrier) {
+            %4 = VPUIP.NNDMA <{port = 1 : i64}> inputs(%2 : memref<1x3x64x64xf16, [@CMX_NN, 0]>) outputs(%1 : memref<1x3x64x64xf16, @DDR>) -> memref<1x3x64x64xf16, @DDR>
+        }
+
+        return %arg1 : memref<1x3x64x64xf16, @DDR>
+    }
+
+    // CHECK-NOT: func.func nested @foo2
+    func.func nested @foo2(%arg0: memref<1x3x64x64xf16, @DDR>, %arg1: memref<1x3x64x64xf16, @DDR>) -> memref<1x3x64x64xf16, @DDR> {
+        // original input
+        %in = VPURT.DeclareBuffer <NetworkInput> [0] <0> -> memref<1x3x64x64xf16, @DDR>
+        // original output
+        %out = VPURT.DeclareBuffer <NetworkOutput> [0] <0> -> memref<1x3x64x64xf16, @DDR>
+        // input from foo1 allocated by main
+        %tmp_ddr = VPURT.DeclareBuffer <DDR> <0> -> memref<1x3x64x64xf16, @DDR>
+        // tmp buffer
+        %2 = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<1x3x64x64xf16, [@CMX_NN, 0]>
+
+        %b0 = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+        VPURT.Task updates(%b0 : !VPURT.Barrier) {
+            %nested_call = func.call @foo1(%in, %tmp_ddr) : (memref<1x3x64x64xf16, @DDR>, memref<1x3x64x64xf16, @DDR>) -> memref<1x3x64x64xf16, @DDR>
+        }
+
+        %b1 = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+        VPURT.Task waits(%b0 : !VPURT.Barrier) updates(%b1 : !VPURT.Barrier) {
+            %4 = VPUIP.NNDMA <{port = 0 : i64}> inputs(%tmp_ddr : memref<1x3x64x64xf16, @DDR>) outputs(%2 : memref<1x3x64x64xf16, [@CMX_NN, 0]>) -> memref<1x3x64x64xf16, [@CMX_NN, 0]>
+        }
+        VPURT.Task waits(%b1 : !VPURT.Barrier) {
+            %4 = VPUIP.NNDMA <{port = 1 : i64}> inputs(%2 : memref<1x3x64x64xf16, [@CMX_NN, 0]>) outputs(%out : memref<1x3x64x64xf16, @DDR>) -> memref<1x3x64x64xf16, @DDR>
+        }
+        return %arg1 : memref<1x3x64x64xf16, @DDR>
+    }
+
+    func.func @main(%arg0: memref<1x3x64x64xf16, @DDR>, %arg1: memref<1x3x64x64xf16, @DDR>) -> memref<1x3x64x64xf16, @DDR> {
+        %0 = VPURT.DeclareBuffer <NetworkInput> [0] <0> -> memref<1x3x64x64xf16, @DDR>
+        %1 = VPURT.DeclareBuffer <NetworkOutput> [0] <0> -> memref<1x3x64x64xf16, @DDR>
+        %2 = VPURT.DeclareBuffer <DDR> <0> -> memref<1x3x64x64xf16, @DDR>
+        %3 = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+        VPURT.Task updates(%3 : !VPURT.Barrier) {
+            %4 = func.call @foo2(%0, %2) : (memref<1x3x64x64xf16, @DDR>, memref<1x3x64x64xf16, @DDR>) -> memref<1x3x64x64xf16, @DDR>
+        }
+        return %arg1 : memref<1x3x64x64xf16, @DDR>
+    }
+
+    // CHECK: func @main
+        // CHECK-DAG: [[IN:%.+]] = VPURT.DeclareBuffer <NetworkInput> [0] <0> -> memref<1x3x64x64xf16, @DDR>
+        // CHECK-DAG: [[OUT:%.+]] = VPURT.DeclareBuffer <NetworkOutput> [0] <0> -> memref<1x3x64x64xf16, @DDR>
+
+        // CHECK-DAG: [[FOO2_TMP_DDR:%.+]] = VPURT.DeclareBuffer <DDR> <0> -> memref<1x3x64x64xf16, @DDR>
+        // CHECK-DAG: [[FOO2_TMP:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<1x3x64x64xf16, [@CMX_NN, 0]>
+
+        // CHECK-DAG: [[FOO1_OUT:%.+]] = VPURT.DeclareBuffer <DDR> <0> -> memref<1x3x64x64xf16, @DDR>
+        // CHECK-DAG: [[FOO1_TMP:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<1x3x64x64xf16, [@CMX_NN, 0]>
+
+        // CHECK: VPURT.Task updates([[FOO1_COPY_TO_CMX_BARR:%.+]] : !VPURT.Barrier)
+        // CHECK:     VPUIP.NNDMA <{port = 0 : i64}> inputs([[IN]] : memref<1x3x64x64xf16, @DDR>) outputs([[FOO1_TMP]] : memref<1x3x64x64xf16, [@CMX_NN, 0]>) -> memref<1x3x64x64xf16, [@CMX_NN, 0]>
+
+        // CHECK: VPURT.Task waits([[FOO1_COPY_TO_CMX_BARR]] : !VPURT.Barrier) updates([[FOO1_COPY_TO_DDR_BARR:%.+]] : !VPURT.Barrier)
+        // CHECK:     VPUIP.NNDMA <{port = 1 : i64}> inputs([[FOO1_TMP]] : memref<1x3x64x64xf16, [@CMX_NN, 0]>) outputs([[FOO1_OUT]] : memref<1x3x64x64xf16, @DDR>) -> memref<1x3x64x64xf16, @DDR>
+
+        // CHECK: VPURT.Task waits([[FOO1_COPY_TO_DDR_BARR]] : !VPURT.Barrier) updates([[FOO2_COPY_TO_CMX_BARR:%.+]] : !VPURT.Barrier)
+        // CHECK:     VPUIP.NNDMA <{port = 0 : i64}> inputs([[FOO2_TMP_DDR]] : memref<1x3x64x64xf16, @DDR>) outputs([[FOO2_TMP]] : memref<1x3x64x64xf16, [@CMX_NN, 0]>) -> memref<1x3x64x64xf16, [@CMX_NN, 0]>
+
+        // CHECK: VPURT.Task waits([[FOO2_COPY_TO_CMX_BARR]] : !VPURT.Barrier)
+        // CHECK:     VPUIP.NNDMA <{port = 1 : i64}> inputs([[FOO2_TMP]] : memref<1x3x64x64xf16, [@CMX_NN, 0]>) outputs([[OUT]] : memref<1x3x64x64xf16, @DDR>) -> memref<1x3x64x64xf16, @DDR>
+
+        // CHECK: return {{[^:]+}} : memref<1x3x64x64xf16, @DDR>
 }

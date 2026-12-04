@@ -836,7 +836,7 @@ mlir::LogicalResult AttentionDMARewrite::matchAndRewrite(IE::AttentionDMAOp orig
     auto newOp = VPU::AttentionDMAOp::create(
             rewriter, origOp->getLoc(), origOp.getInputQ(), origOp.getInputK(), origOp.getInputV(), origOp.getPastK(),
             origOp.getPastV(), origOp.getInputMask(), origOp.getInputScale(), origOp.getInputSink(),
-            origOp.getInputBias(), origOp.getSeqLenK(), origOp.getKScale(), origOp.getVScale(),
+            origOp.getInputBias(), origOp.getSeqLenK(), origOp.getKScale(), origOp.getVScale(), origOp.getQuerySeqLen(),
             origOp.getPadSizeSAttr(), origOp.getLocalWindowSizeAttr(), origOp.getSmoothSoftmaxAttr(),
             origOp.getSlidingWindowCacheAttr(), origOp.getVTransposedAttr());
 

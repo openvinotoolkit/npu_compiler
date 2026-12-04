@@ -562,6 +562,10 @@ struct DynamicShapeTransformOptions : mlir::PassPipelineOptions<DynamicShapeTran
 //
 
 struct OperationConversionOptions : mlir::PassPipelineOptions<OperationConversionOptions> {
+    BoolOption enableLoopAllocation{*this, "enable-loop-allocation",
+                                    llvm::cl::desc("Enable Select/Gather reordering with tiling-loop allocation"),
+                                    llvm::cl::init(false)};
+
     BoolOption enableConvertFCToConv{*this, "convert-fc-to-conv", llvm::cl::desc("Enable convert-fc-to-conv pass"),
                                      llvm::cl::init(true)};
 
@@ -705,7 +709,8 @@ std::unique_ptr<mlir::Pass> createConvertDQRawDataTypeToQuantizedPass(Logger log
 std::unique_ptr<mlir::Pass> createConvertDynamicDequantizeToDequantizePass(Logger log = Logger::global());
 std::unique_ptr<mlir::Pass> createConvertDynamicDequantizeToFakeQuantizePass(Logger log = Logger::global());
 std::unique_ptr<mlir::Pass> createConvertDequantizeToDynamicDequantizePass(Logger log = Logger::global());
-std::unique_ptr<mlir::Pass> createSwapOperationsWithGatherAndSlicePass(Logger log = Logger::global());
+std::unique_ptr<mlir::Pass> createSwapOperationsWithGatherAndSlicePass(bool enableLoopAllocation = false,
+                                                                       Logger log = Logger::global());
 std::unique_ptr<mlir::Pass> createConvertVariadicSplitToStridedSlicePass(Logger log = Logger::global());
 std::unique_ptr<mlir::Pass> createAdjustFakeQdqParamsPass(Logger log = Logger::global());
 std::unique_ptr<mlir::Pass> createInitialLowPrecisionTransformationsPipelineRewriterExecutorPass(

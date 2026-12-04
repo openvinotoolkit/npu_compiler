@@ -23,7 +23,7 @@ struct OpWithViewInputs {
     SmallVector<mlir::Operation*> viewOps;
 };
 
-enum class MergeTilingPolicyType { General, ConvPostEltwise };
+enum class MergeTilingPolicyType { General, ConvPostEltwise, Reduction };
 
 // Strategy interface used by the VF merge rewriter to choose a merge pattern, generate candidate tiling splits,
 // compute tile-count bounds, and optionally align multi-cluster strategies after two VF regions are merged.

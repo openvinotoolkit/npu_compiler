@@ -32,10 +32,6 @@ struct DefaultHWOptions :
             *this, "enable-multi-schedule-heuristic",
             ::llvm::cl::desc("Enables compiler to schedule with different heuristic logics and compare costs"),
             ::llvm::cl::init(false)};
-    BoolOption enableLoopAllocation{*this, "enable-loop-allocation",
-                                    ::llvm::cl::desc("Enables loop allocation for tiling and vertical fusion regions"),
-                                    ::llvm::cl::init(true)};
-
     // TODO: E#216928 - remove flag when VF region scheduler feature fully enabled.
     BoolOption enableVfUndefinedScheduler{
             *this, "enable-vf-undefined-scheduler",

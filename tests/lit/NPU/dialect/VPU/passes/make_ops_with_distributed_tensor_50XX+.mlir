@@ -1127,3 +1127,45 @@ func.func @ConvertSi4ToF16ByteAlignedTiling(%arg0: tensor<1x1x2048x1xsi4>) -> te
     // CHECK:           return [[OUT]] : tensor<1x1x2048x1xf16>
 }
 }
+
+// -----
+
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
+module @executors {
+config.Resources 3 of @NCE at 1.700000e+03 MHz
+
+// CHECK-LABEL: @SOKConvWithSOKEltwiseAddConsumer
+func.func @SOKConvWithSOKEltwiseAddConsumer(
+    %input: tensor<1x64x8x8xf16, {order = #NHWC}>,
+    %addend: tensor<1x96x8x8xf16, {order = #NHWC}>)
+    -> tensor<1x96x8x8xf16, {order = #NHWC}> {
+  %weights = const.Declare tensor<96x64x1x1xf16, {order = #NHWC}> = dense<1.0> : tensor<96x64x1x1xf16>, [#const.Reorder<#NHWC>]
+  %conv = VPU.NCE.Convolution(%input, %weights) rawFilterShape [96, 64, 1, 1] {
+    multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverKernel>,
+    pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
+    ppe = #VPU.PPEStub<>,
+    resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+    strides = [1, 1]
+  } : tensor<1x64x8x8xf16, {order = #NHWC}>, tensor<96x64x1x1xf16, {order = #NHWC}>
+    -> tensor<1x96x8x8xf16, {order = #NHWC}>
+  %add = VPU.NCE.Eltwise(%conv, %addend) {
+    multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverKernel>,
+    op_type = #VPU.eltwise_type<ADD>,
+    ppe = #VPU.PPEStub<>,
+    resultSegmentSizes = array<i32: 1, 0, 0, 0>
+  } : tensor<1x96x8x8xf16, {order = #NHWC}>, tensor<1x96x8x8xf16, {order = #NHWC}>
+    -> tensor<1x96x8x8xf16, {order = #NHWC}>
+  return %add : tensor<1x96x8x8xf16, {order = #NHWC}>
+
+  // CHECK: [[CONV:%.+]] = VPU.NCE.Convolution
+  // CHECK-SAME: -> !VPU.DistributedTensor<1x96x8x8xf16, #NHWC, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1]
+  // CHECK: [[CONV_TO_TENSOR:%.+]] = VPU.UnrolledType([[CONV]]
+  // CHECK: [[ADD_INPUT:%.+]] = VPU.UnrolledType([[CONV_TO_TENSOR]]
+  // CHECK-SAME: -> !VPU.DistributedTensor<1x96x8x8xf16, #NHWC, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1]
+  // CHECK: [[ADDEND:%.+]] = VPU.UnrolledType({{%arg[0-9]+}}
+  // CHECK-SAME: -> !VPU.DistributedTensor<1x96x8x8xf16, #NHWC, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1]
+  // CHECK: VPU.NCE.Eltwise([[ADD_INPUT]], [[ADDEND]])
+  // CHECK-SAME: -> !VPU.DistributedTensor<1x96x8x8xf16, #NHWC, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1]
+}
+}

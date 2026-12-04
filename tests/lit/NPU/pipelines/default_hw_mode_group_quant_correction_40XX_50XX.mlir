@@ -20,7 +20,7 @@ module @GroupQuantCorrection {
         DataInfo "output" : tensor<1x1x96xf16>
     }
 
-    // CHECK:       func.func nested @builtin_GroupQuantCorrection(memref<*xf16, @CMX_NN>, memref<*xf16, @CMX_NN>, memref<*xf16, @CMX_NN>, memref<*xui2, @CMX_NN>, memref<*xf16, @CMX_NN>)
+    // CHECK:       func.func nested @builtin_GroupQuantCorrection(memref<*xf16, @CMX_NN>, memref<*xf16, @CMX_NN>, memref<*xf16, @CMX_NN>, memref<*xui2, @CMX_NN>, memref<*xf32, @CMX_NN>, none)
     // CHECK:       func.func @main(
     func.func @main(%activation: tensor<1x1x512xf16>, %weights: tensor<8x96x64xui2>,
                     %scale: tensor<8x96x1xf16>, %zeroPoint: tensor<8x96x1xui2>)
@@ -48,12 +48,12 @@ module @GroupQuantCorrection {
         // Tile shapes depend on VPUNN SHAVE costs, so only element types and tile placement are checked.
         // CHECK:       VPUIP.SW.Kernel
         // CHECK-SAME:      @VPU.SW::@builtin_GroupQuantCorrection
-        // CHECK-SAME:      inputs({{.*}}: memref<{{[0-9x]+}}xf16, [@CMX_NN, 0]>, {{.*}}: memref<{{[0-9x]+}}xf16, [@CMX_NN, 0]>, {{.*}}: memref<{{[0-9x]+}}xf16, [@CMX_NN, 0]>, {{.*}}: memref<{{[0-9x]+}}xui2, [@CMX_NN, 0]>)
-        // CHECK-SAME:      outputs({{.*}}: memref<{{[0-9x]+}}xf16, [@CMX_NN, 0]>){{.*}}on tile 0
-        // CHECK:           VPUIP.SW.Kernel.run
+        // CHECK-SAME:      inputs({{%[^:]+}}: memref<{{[0-9x]+}}xf16{{(, \{order = #NCHW, strides = \[[0-9]+, 1, 1, 1\]\})?}}, [@CMX_NN, 0]>, {{%[^:]+}}: memref<{{[0-9x]+}}xf16, [@CMX_NN, 0]>, {{%[^:]+}}: memref<{{[0-9x]+}}xf16{{(, \{order = #NCHW, strides = \[[0-9]+, 1, 1, 1\]\})?}}, [@CMX_NN, 0]>, {{%[^:]+}}: memref<{{[0-9x]+}}xui2{{(, \{order = #NCHW, strides = \[[0-9]+, 1, 1, 1\]\})?}}, [@CMX_NN, 0]>)
+        // CHECK-SAME: outputs({{.*}}: memref<1x{{[0-9]+}}x1x1xf32{{(, \{order = #NCHW, strides = \[[0-9]+, 1, 1, 1\]\})?}}, [@CMX_NN, 0]>){{.*}}on tile 0
+        // CHECK:           VPUIP.SW.Kernel.run {attrs = {{\[\[}}-9223372036854775808, 47{{\]\]}}}
         // CHECK:       VPUIP.SW.Kernel
         // CHECK-SAME:      @VPU.SW::@builtin_GroupQuantCorrection
-        // CHECK-SAME:      outputs({{.*}}: memref<{{[0-9x]+}}xf16, [@CMX_NN, 1]>){{.*}}on tile 1
-        // CHECK:           VPUIP.SW.Kernel.run
+        // CHECK-SAME:      outputs({{.*}}: memref<1x{{[0-9]+}}x1x1xf32{{(, \{order = #NCHW, strides = \[[0-9]+, 1, 1, 1\]\})?}}, [@CMX_NN, 1]>){{.*}}on tile 1
+        // CHECK:           VPUIP.SW.Kernel.run {attrs = {{\[\[}}-9223372036854775808, 47{{\]\]}}}
     }
 }

@@ -122,12 +122,16 @@ bool isSCFSupported(mlir::Operation* operation) {
     return true;
 }
 
+bool vpux::VPU::usesSCFTiling(mlir::Operation* operation, bool enableSCFTiling) {
+    return enableSCFTiling && mlir::isa<mlir::TilingInterface>(operation) && isSCFSupported(operation);
+}
+
 TilingContext vpux::VPU::createTilingContext(mlir::Operation* operation, const TilingContextOptions& options) {
     TilingContext context(operation);
 
     std::unique_ptr<ITilingAlgorithm> algorithm;
 
-    if (options.enableSCFTiling && mlir::isa<mlir::TilingInterface>(operation) && isSCFSupported(operation)) {
+    if (usesSCFTiling(operation, options.enableSCFTiling)) {
         if (options.type == TilingContextOptions::ContextType::MULTICLUSTERING) {
             algorithm = std::make_unique<MulticlusterTilingSCFAlgorithm>();
         } else {

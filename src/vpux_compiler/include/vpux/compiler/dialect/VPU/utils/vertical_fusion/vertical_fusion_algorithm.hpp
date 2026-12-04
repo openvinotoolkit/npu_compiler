@@ -42,14 +42,17 @@ using SplitFilterFn = std::function<bool(Dim dim, const VFSplit& split)>;
 /// @param log          logger
 /// @param splitFilter  optional filter to skip certain splits (returns true to skip)
 /// @param ctx          MLIRContext for parallel execution
-/// @param bestSplitOut optional output for the winning split
+/// @param costMode     scheduling cost model
+/// @param candidateFilter optional filter of the initialized case, before second-dimension adjustment;
+///                        returns true to reject, reusing its tiling storage without another search
 std::optional<VFCase> findBestVFCaseFromSplits(VFConfig& config, ArrayRef<VFSplit> splits,
                                                const std::function<int64_t(Dim, const VFSplit&)>& minNumCalc,
                                                const std::function<int64_t(Dim, const VFSplit&)>& maxNumCalc,
                                                const std::unique_ptr<VPU::LayerVPUNNCost>& costFunction,
                                                bool enableOutputTileAdjustmentForSW, Logger log, mlir::MLIRContext* ctx,
                                                const SplitFilterFn& splitFilter = nullptr,
-                                               VFMergeCostMode costMode = VFMergeCostMode::PERFORMANCE);
+                                               VFMergeCostMode costMode = VFMergeCostMode::PERFORMANCE,
+                                               const std::function<bool(const VFCase&)>& candidateFilter = nullptr);
 
 /// Core cost comparison logic for VF merge decisions.
 /// Compares the merged VFCase cost against the sum of individual VF block costs.

@@ -148,6 +148,7 @@ void vpux::VPUIP::arch37xx::buildDefaultHWPipeline(mlir::OpPassManager& pm,
 
     // TODO: E#118869 For now put the pass before barrier scheduling
     pm.addPass(VPUIP::createDispatchedInlinerPass(log));
+    pm.addPass(mlir::createCanonicalizerPass(grc));
 
     pm.addPass(VPUIP::createSplitLargeInvariantsPass(log));
 

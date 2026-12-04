@@ -8,9 +8,9 @@
 
 #NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
 
-//CHECK-LABEL: @BuildSubgraphWithTwoDimTilingIncludingC
+//CHECK-LABEL: @BuildSubgraphWithDimTilingIncludingC
 //CHECK-SAME:  [[INPUT0:%.+]]: tensor<1x2304x4x144xf16, {order = #NHWC}>, [[INPUT1:%.+]]: tensor<1x2304x4x144xf16, {order = #NHWC}>)
-func.func @BuildSubgraphWithTwoDimTilingIncludingC(%arg0: tensor<1x2304x4x144xf16, {order = #NHWC}>, %arg1: tensor<1x2304x4x144xf16, {order = #NHWC}>) -> tensor<1x2304x4x144xf16, {order = #NHWC}> {
+func.func @BuildSubgraphWithDimTilingIncludingC(%arg0: tensor<1x2304x4x144xf16, {order = #NHWC}>, %arg1: tensor<1x2304x4x144xf16, {order = #NHWC}>) -> tensor<1x2304x4x144xf16, {order = #NHWC}> {
     %cst = const.Declare tensor<2304x16x1x1xf16, {order = #NHWC}> = dense<1.0> : tensor<2304x16x1x1xf16>, [#const.Reorder<#NHWC>]
     %cst_0 = const.Declare tensor<2304x1x1x4xsi32> = dense<1> : tensor<2304x1x1x4xsi32>
 
@@ -49,7 +49,7 @@ func.func @BuildSubgraphWithTwoDimTilingIncludingC(%arg0: tensor<1x2304x4x144xf1
 
 
     //CHECK: [[VERTICAL_FUSION:%.+]] = VPU.VerticalFusion
-    //CHECK-SAME:           attributes {scenario = #VPU.vf_scenario<FULL_PREFETCHING>, tilingStrategy = [1, 4, 1, 4]} -> tensor<1x2304x4x144xf16, {order = #NHWC}> {
+    //CHECK-SAME:           attributes {scenario = #VPU.vf_scenario<FULL_PREFETCHING>, tilingStrategy = [1, 5, 1, 1]} -> tensor<1x2304x4x144xf16, {order = #NHWC}> {
     //CHECK: [[ELTWISE:%.+]] = VPU.NCE.Eltwise
     //CHECK: [[CONV:%.+]] = VPU.NCE.DepthConvolution([[ELTWISE]]
     //CHECK: VPU.Yield [[CONV]]

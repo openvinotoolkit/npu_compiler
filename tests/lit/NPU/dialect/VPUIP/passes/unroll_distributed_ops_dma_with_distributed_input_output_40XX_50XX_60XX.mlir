@@ -189,3 +189,103 @@ func.func @UnrollDistributedOpsDMADistributedInputNCHW() -> !Output_DDR {
 
     // CHECK: return [[OUTPUT_DDR]] : memref<12x4x3x3xf16, @DDR>
 }
+
+// -----
+
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
+// SEGMENTED source cropped on H by 1 row: the SubView slices the full tensor, so the data starts at local row 1 in
+// cluster 0 and at local row 0 in clusters 1 and 2. ConvertViewOpsToDeclarations records this in perClusterBufferOffset
+// and each cluster must read from its own start (one H row = 256 * 2 = 512 bytes).
+
+!SliceDistributedType = !VPUIP.DistributedBuffer<
+    1x16x91x16xf16, {order = #NHWC, strides = [23552, 1, 256, 16]}, @CMX_NN, {
+    mode = "SEGMENTED",
+    num_tiles = [1, 1, 3, 1],
+    num_clusters = 3 : i64,
+    uniform_distributed_segments,
+    compute_shapes = [[1, 16, 31, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+    compute_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]],
+    memory_shapes = [[1, 16, 31, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+    memory_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]]
+}>
+
+!OverlappedDistributedType = !VPUIP.DistributedBuffer<
+    1x16x91x16xf16, #NHWC, @CMX_NN, {
+    mode = "OVERLAPPED",
+    num_tiles = [1, 1, 3, 1],
+    num_clusters = 3 : i64,
+    uniform_distributed_segments,
+    compute_shapes = [[1, 16, 31, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+    compute_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]],
+    memory_shapes = [[1, 16, 31, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+    memory_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]]
+}>
+
+// CHECK-LABEL: @UnrollDMAWithSegmentedPerClusterBufferOffset
+func.func @UnrollDMAWithSegmentedPerClusterBufferOffset() {
+    %input = VPURT.DeclareBuffer <CMX_NN> <2048> {perClusterBufferOffset = [[0, 0, 1, 0], [0, 0, 0, 0], [0, 0, 0, 0]]} -> !SliceDistributedType
+    %output = VPURT.DeclareBuffer <CMX_NN> <100000> -> !OverlappedDistributedType
+
+    VPURT.Task {
+      %0 = VPUIP.NNDMA <{port = 0 : i64}> inputs(%input : !SliceDistributedType) outputs(%output : !OverlappedDistributedType) -> !OverlappedDistributedType
+    }
+
+    return
+
+    // CHECK-DAG:  [[INPUT_BUF0:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <2560> -> memref<1x16x31x16xf16, {order = #NHWC, strides = [23552, 1, 256, 16]}, [@CMX_NN, 0]>
+    // CHECK-DAG:  [[INPUT_BUF1:%.+]] = VPURT.DeclareBuffer <CMX_NN> [1] <2048> -> memref<1x16x30x16xf16, {order = #NHWC, strides = [23552, 1, 256, 16]}, [@CMX_NN, 1]>
+    // CHECK-DAG:  [[INPUT_BUF2:%.+]] = VPURT.DeclareBuffer <CMX_NN> [2] <2048> -> memref<1x16x30x16xf16, {order = #NHWC, strides = [23552, 1, 256, 16]}, [@CMX_NN, 2]>
+    // CHECK-DAG:  [[OUTPUT_BUF0:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <100000>
+    // CHECK-DAG:  [[OUTPUT_BUF1:%.+]] = VPURT.DeclareBuffer <CMX_NN> [1] <100000>
+    // CHECK-DAG:  [[OUTPUT_BUF2:%.+]] = VPURT.DeclareBuffer <CMX_NN> [2] <100000>
+    // CHECK:      VPUIP.NNDMA {{.*}} inputs([[INPUT_BUF0]] : {{.*}}) outputs([[OUTPUT_BUF0]] : {{.*}})
+    // CHECK:      VPUIP.NNDMA {{.*}} inputs([[INPUT_BUF1]] : {{.*}}) outputs([[OUTPUT_BUF1]] : {{.*}})
+    // CHECK:      VPUIP.NNDMA {{.*}} inputs([[INPUT_BUF2]] : {{.*}}) outputs([[OUTPUT_BUF2]] : {{.*}})
+}
+
+// -----
+
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
+// Same crop on H plus one column on W (one W step = 16 * 2 = 32 bytes), which is added to every cluster.
+
+!SliceDistributedType = !VPUIP.DistributedBuffer<
+    1x16x91x15xf16, {order = #NHWC, strides = [23552, 1, 256, 16]}, @CMX_NN, {
+    mode = "SEGMENTED",
+    num_tiles = [1, 1, 3, 1],
+    num_clusters = 3 : i64,
+    uniform_distributed_segments,
+    compute_shapes = [[1, 16, 31, 15], [1, 16, 30, 15], [1, 16, 30, 15]],
+    compute_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]],
+    memory_shapes = [[1, 16, 31, 15], [1, 16, 30, 15], [1, 16, 30, 15]],
+    memory_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]]
+}>
+
+!OverlappedDistributedType = !VPUIP.DistributedBuffer<
+    1x16x91x15xf16, #NHWC, @CMX_NN, {
+    mode = "OVERLAPPED",
+    num_tiles = [1, 1, 3, 1],
+    num_clusters = 3 : i64,
+    uniform_distributed_segments,
+    compute_shapes = [[1, 16, 31, 15], [1, 16, 30, 15], [1, 16, 30, 15]],
+    compute_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]],
+    memory_shapes = [[1, 16, 31, 15], [1, 16, 30, 15], [1, 16, 30, 15]],
+    memory_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]]
+}>
+
+// CHECK-LABEL: @UnrollDMAWithSegmentedPerClusterBufferOffsetAndWidthOffset
+func.func @UnrollDMAWithSegmentedPerClusterBufferOffsetAndWidthOffset() {
+    %input = VPURT.DeclareBuffer <CMX_NN> <2048> {perClusterBufferOffset = [[0, 0, 1, 1], [0, 0, 0, 1], [0, 0, 0, 1]]} -> !SliceDistributedType
+    %output = VPURT.DeclareBuffer <CMX_NN> <100000> -> !OverlappedDistributedType
+
+    VPURT.Task {
+      %0 = VPUIP.NNDMA <{port = 0 : i64}> inputs(%input : !SliceDistributedType) outputs(%output : !OverlappedDistributedType) -> !OverlappedDistributedType
+    }
+
+    return
+
+    // CHECK-DAG:  VPURT.DeclareBuffer <CMX_NN> [0] <2592> -> memref<1x16x31x15xf16
+    // CHECK-DAG:  VPURT.DeclareBuffer <CMX_NN> [1] <2080> -> memref<1x16x30x15xf16
+    // CHECK-DAG:  VPURT.DeclareBuffer <CMX_NN> [2] <2080> -> memref<1x16x30x15xf16
+}

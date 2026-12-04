@@ -111,7 +111,7 @@ void MultiClusterStrategyAssignmentPass::safeRunOnFunc() {
 
     auto clusteredOps = func.getOps<ClusteredOpInterface>();
     auto clusteredOpCount = std::distance(clusteredOps.begin(), clusteredOps.end());
-    auto& cache = VPU::getGlobalOpTilingCache();
+    auto& cache = VPU::getOpTilingCache(&getContext());
     cache.enableIfNecessary(clusteredOpCount > _clusteredOpThreshold);
 
     auto& siblingAnalysis = getAnalysis<SiblingOpsAnalysis>();
@@ -129,7 +129,7 @@ void MultiClusterStrategyAssignmentPass::safeRunOnFunc() {
     _log.trace("Remove Temporary Strategy");
     strategyManager.removeTemporaryMulticlusterStrategy();
 
-    VPU::getGlobalOpTilingCache().printStats(_log);
+    VPU::getOpTilingCache(&getContext()).printStats(_log);
 }
 
 }  // namespace

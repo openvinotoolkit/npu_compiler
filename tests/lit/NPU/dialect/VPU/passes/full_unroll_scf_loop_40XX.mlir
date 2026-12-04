@@ -44,14 +44,10 @@ func.func @NCEEltwiseSOK(%arg0: tensor<1x112x12x12xf16, {order = #NHWC}>, %arg1:
   }
   return %1 : tensor<1x112x12x12xf16, {order = #NHCW}>
 
-    // TODO:  E#192457 - scf.forall loop shows SEGMENTED input; however, after unroll we have DUPLICATED distribution.
-    //        That happens due to scf MC currently borrowing the tiling logic. This should be fixed when proper
-    //        multiclustering is implemented.
-
     // CHECK:        [[IN0_COPY:%.+]] = VPU.Copy([[INPUT0]]) {out_mem_space = @CMX_NN}
     // CHECK-SAME:         : tensor<1x112x12x12xf16, {order = #NHWC}>
     // CHECK-SAME:         -> !VPU.DistributedTensor<1x112x12x12xf16, #NHWC, @CMX_NN, {
-    // CHECK-SAME:              mode = "DUPLICATED", num_tiles = [1, 4, 1, 1], num_clusters = 4 : i64
+    // CHECK-SAME:              mode = "SEGMENTED", num_tiles = [1, 4, 1, 1], num_clusters = 4 : i64, alignment = [1, 16, 1, 1],
     // CHECK-SAME{LITERAL}:     compute_shapes = [[1, 32, 12, 12], [1, 32, 12, 12], [1, 32, 12, 12], [1, 16, 12, 12]],
     // CHECK-SAME{LITERAL}:     compute_offsets = [[0, 0, 0, 0], [0, 32, 0, 0], [0, 64, 0, 0], [0, 96, 0, 0]],
     // CHECK-SAME{LITERAL}:     memory_shapes = [[1, 32, 12, 12], [1, 32, 12, 12], [1, 32, 12, 12], [1, 16, 12, 12]],
@@ -60,7 +56,7 @@ func.func @NCEEltwiseSOK(%arg0: tensor<1x112x12x12xf16, {order = #NHWC}>, %arg1:
     // CHECK:        [[IN1_COPY:%.+]] = VPU.Copy([[INPUT1]]) {out_mem_space = @CMX_NN}
     // CHECK-SAME:          : tensor<1x112x12x12xf16, {order = #NHWC}>
     // CHECK-SAME:          -> !VPU.DistributedTensor<1x112x12x12xf16, #NHWC, @CMX_NN, {
-    // CHECK-SAME:              mode = "DUPLICATED", num_tiles = [1, 4, 1, 1], num_clusters = 4 : i64
+    // CHECK-SAME:              mode = "SEGMENTED", num_tiles = [1, 4, 1, 1], num_clusters = 4 : i64, alignment = [1, 16, 1, 1],
     // CHECK-SAME{LITERAL}:     compute_shapes = [[1, 32, 12, 12], [1, 32, 12, 12], [1, 32, 12, 12], [1, 16, 12, 12]],
     // CHECK-SAME{LITERAL}:     compute_offsets = [[0, 0, 0, 0], [0, 32, 0, 0], [0, 64, 0, 0], [0, 96, 0, 0]],
     // CHECK-SAME{LITERAL}:     memory_shapes = [[1, 32, 12, 12], [1, 32, 12, 12], [1, 32, 12, 12], [1, 16, 12, 12]],

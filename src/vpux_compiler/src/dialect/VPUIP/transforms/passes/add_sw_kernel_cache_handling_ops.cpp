@@ -113,13 +113,13 @@ public:
     }
 
 private:
-    void safeRunOnFunc() final;
+    void safeRunOnModule() final;
 };
 
-void AddSwKernelCacheHandlingOpsPass::safeRunOnFunc() {
-    auto func = getOperation();
+void AddSwKernelCacheHandlingOpsPass::safeRunOnModule() {
+    auto module = getOperation();
 
-    func.walk([&](VPUIP::SwKernelOp origOp) {
+    module.walk([&](VPUIP::SwKernelOp origOp) {
         mlir::OpBuilder builder(origOp);
         OpBuilderLogger builderLog(_log);
 

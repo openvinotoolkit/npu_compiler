@@ -52,7 +52,8 @@ void vpux::VPU::arch50xx::buildIncrementalPipeline(mlir::OpPassManager& pm, cons
                                                            /*enableDequantWeightEnsuranceBeforeStrategy=*/false,
                                                            /*skipConvOC=*/SkipOCMode::SKIP_LARGE_SPATIAL,
                                                            /*skipEltwiseOC=*/SkipOCMode::SKIP_LARGE_SPATIAL,
-                                                           /*enableSplitChannelForDynamicDequantize=*/true, log));
+                                                           /*enableSplitChannelForDynamicDequantize=*/true,
+                                                           /*enableICStrategyTable=*/false, log));
     pm.addPass(VPU::createOptimizeConcatPass(/*optimizeOnlyOuterConcat*/ true, log));
 
     auto tilingOpts = VPU::TilingOptions(options);
@@ -157,11 +158,12 @@ void vpux::VPU::arch50xx::buildDefaultHWPipeline(mlir::OpPassManager& pm,
 
     pm.addPass(VPU::createFuseConvertPass(log));
 
-    pm.addPass(VPU::createEnsureNCEOpsSizeRequirementsPass(options.enableOutputEnsurance,
-                                                           options.enableDequantWeightEnsuranceBeforeStrategy,
-                                                           /*skipConvOC=*/SkipOCMode::SKIP_LARGE_SPATIAL,
-                                                           /*skipEltwiseOC=*/SkipOCMode::SKIP_ALL,
-                                                           /*enableSplitChannelForDynamicDequantize=*/true, log));
+    // The only instance that applies the IC strategy table: its keys are computed from the IR at this point.
+    pm.addPass(VPU::createEnsureNCEOpsSizeRequirementsPass(
+            options.enableOutputEnsurance, options.enableDequantWeightEnsuranceBeforeStrategy,
+            /*skipConvOC=*/SkipOCMode::SKIP_LARGE_SPATIAL,
+            /*skipEltwiseOC=*/SkipOCMode::SKIP_ALL,
+            /*enableSplitChannelForDynamicDequantize=*/true, options.enableICStrategyTable, log));
     pm.addPass(VPU::createOptimizeConcatPass(/*optimizeOnlyOuterConcat*/ true, log));
 
     if (options.enableWeightsSparsity) {

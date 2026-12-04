@@ -197,15 +197,16 @@ TEST_F(WeightsAsInputDequantizeSI8Matmul, NPU6010_TestKindSubgraph) {
 
 }  // namespace WeightsDequantizeDefinition
 
-// Sub-byte (u4/i4) weights dequantization via Convert -> Subtract(scalar ZP) -> Multiply(per-channel scale)
+// Sub-byte (u2/u4/i4) weights dequantization via Convert -> Subtract(scalar ZP) -> Multiply(per-channel scale)
 // followed by Reshape and MatMul. Tests correct handling of sub-byte zero-points by the compiler.
 namespace SubByteWeightsDequantizeDefinition {
 
 struct SubByteWtDqParams {
     size_t outputChannels;         // C — rows in the weight matrix (MatMul output features)
     size_t inputFeatures;          // K — shared inner dimension
-    ov::element::Type weightType;  // u4 or i4
+    ov::element::Type weightType;  // u2, u4 or i4
     bool perChannelZp;             // false: scalar ZP {1}, true: per-channel ZP {C,1,1}
+    int maxPerChannelZp;
 };
 
 class SubByteWeightsDequantize :
@@ -261,18 +262,21 @@ public:
         const ov::Shape zpShape = p.perChannelZp ? ov::Shape{p.outputChannels, 1, 1} : ov::Shape{1};
         const ov::Shape scaleShape{p.outputChannels, 1, 1};
 
-        const bool isUnsigned = (p.weightType == ov::element::u4);
-        const int quantMin = isUnsigned ? 0 : -8;
-        const int quantMax = isUnsigned ? 15 : 7;
+        const bool isUnsigned = !p.weightType.is_signed();
+        const auto bitWidth = p.weightType.bitwidth();
+        const int quantMin = isUnsigned ? 0 : -(1 << (bitWidth - 1));
+        const int quantMax = isUnsigned ? (1 << bitWidth) - 1 : (1 << (bitWidth - 1)) - 1;
+        ASSERT_GE(p.maxPerChannelZp, quantMin);
+        ASSERT_LE(p.maxPerChannelZp, quantMax);
         constexpr float minScale = 0.001f;
         constexpr float maxScale = 0.05f;
 
         std::mt19937 rng(42);
-        std::uniform_int_distribution<int> zpDist(quantMin, quantMax);
+        std::uniform_int_distribution<int> zpDist(quantMin, p.maxPerChannelZp);
         std::uniform_int_distribution<int> wtDist(quantMin, quantMax);
         std::uniform_real_distribution<float> scaleDist(minScale, maxScale);
 
-        // Scalar ZP: fixed non-zero value — u4: 8 (mid-range), i4: 7 (maximum).
+        // Scalar ZP: unsigned midpoint (u2: 2, u4: 8) or signed maximum (i4: 7).
         // Per-channel ZP: one independently drawn value per output channel.
         const size_t zpCount = ov::shape_size(zpShape);
         std::vector<int8_t> zpValues(zpCount);
@@ -281,7 +285,7 @@ public:
                 v = static_cast<int8_t>(zpDist(rng));
             }
         } else {
-            zpValues[0] = isUnsigned ? int8_t{8} : int8_t{7};
+            zpValues[0] = static_cast<int8_t>(isUnsigned ? (quantMax + 1) / 2 : quantMax);
         }
 
         std::vector<int8_t> wtValues(p.outputChannels * p.inputFeatures);
@@ -324,6 +328,9 @@ public:
         result << "K=" << p.inputFeatures << "_";
         result << "WeightType=" << p.weightType << "_";
         result << "ZP=" << (p.perChannelZp ? "perChannel" : "scalar");
+        if (p.perChannelZp) {
+            result << "_MaxZP=" << p.maxPerChannelZp;
+        }
         return result.str();
     }
 };
@@ -351,11 +358,13 @@ TEST_P(SubByteWeightsDequantize, NPU6010_HW) {
 INSTANTIATE_TEST_SUITE_P(precommit_SubByteWeightsDequantize, SubByteWeightsDequantize,
     ::testing::Values(
         // Scalar ZP
-        SubByteWtDqParams{/*outputChannels=*/64, /*inputFeatures=*/128, /*weightType=*/ov::element::u4, /*perChannelZp=*/false},
-        SubByteWtDqParams{/*outputChannels=*/64, /*inputFeatures=*/128, /*weightType=*/ov::element::i4, /*perChannelZp=*/false},
+        SubByteWtDqParams{/*outputChannels=*/64, /*inputFeatures=*/128, /*weightType=*/ov::element::u4, /*perChannelZp=*/false, /*maxPerChannelZp=*/15},
+        SubByteWtDqParams{/*outputChannels=*/64, /*inputFeatures=*/128, /*weightType=*/ov::element::i4, /*perChannelZp=*/false, /*maxPerChannelZp=*/7},
         // Per-channel ZP
-        SubByteWtDqParams{/*outputChannels=*/64, /*inputFeatures=*/128, /*weightType=*/ov::element::u4, /*perChannelZp=*/true},
-        SubByteWtDqParams{/*outputChannels=*/64, /*inputFeatures=*/128, /*weightType=*/ov::element::i4, /*perChannelZp=*/true}
+        SubByteWtDqParams{/*outputChannels=*/64, /*inputFeatures=*/128, /*weightType=*/ov::element::u2, /*perChannelZp=*/true, /*maxPerChannelZp=*/3},
+        SubByteWtDqParams{/*outputChannels=*/64, /*inputFeatures=*/128, /*weightType=*/ov::element::u4, /*perChannelZp=*/true, /*maxPerChannelZp=*/7},
+        SubByteWtDqParams{/*outputChannels=*/64, /*inputFeatures=*/128, /*weightType=*/ov::element::u4, /*perChannelZp=*/true, /*maxPerChannelZp=*/15},
+        SubByteWtDqParams{/*outputChannels=*/64, /*inputFeatures=*/128, /*weightType=*/ov::element::i4, /*perChannelZp=*/true, /*maxPerChannelZp=*/7}
     ),
     SubByteWeightsDequantize::getTestCaseName
 );

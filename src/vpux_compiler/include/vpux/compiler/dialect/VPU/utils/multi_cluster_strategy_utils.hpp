@@ -12,6 +12,8 @@
 #include "vpux/compiler/dialect/VPUIP/interfaces/dpu_tiler.hpp"
 #include "vpux/utils/core/dense_map.hpp"
 
+#include <llvm/ADT/DenseSet.h>
+
 namespace VPUNN {
 class VPULayerCostModel;
 struct VPULayerStrategy;
@@ -129,6 +131,7 @@ public:
     double static constexpr COST_MAX = std::numeric_limits<double>::infinity();
     void resetNNCacheCounter();
     void printNNCacheStatistics() const;
+    void printCostCacheStatistics(StringRef phase) const;
 
 private:
     /* Cost calculation - time based or efficiency based */
@@ -136,6 +139,7 @@ private:
     double getSWLayerCost(VPU::SWOpInterface swOp, VPU::MultiClusterStrategy strategy);
     double getDPUandDMATimeCost(VPU::NCEOpInterface nceOp, VPU::MultiClusterStrategy strategy);
     double getEfficiencyCost(VPU::NCEOpInterface nceOp, VPU::MultiClusterStrategy strategy) const;
+    std::optional<SmallVector<mlir::Attribute, 8>> getLocalStrategyContext(VPU::NCEOpInterface nceOp);
 
     SpillingCost getSpillingCost(vpux::NDTypeInterface srcTensorType, const TensorDistributionMap& srcDistribution,
                                  vpux::NDTypeInterface dstTensorType, const TensorDistributionMap& dstDistribution,
@@ -171,11 +175,37 @@ private:
     double computeSplitEfficiency(VPU::NCEOpInterface nceOp, VPU::MultiClusterStrategy strategy) const;
     double calculateMPEVolume(VPU::MPEMode mpeMode, Shape shape) const;
 
-    // CostCache has two-levels mappings:
-    // The first-level mapping is from NCE op to op costs, op costs are represent by SmallVector<double>.
-    // The second-level mapping is from op costs to op stratey cost value.
-    using CostCache = DenseMap<VPU::NCEOpInterface, SmallVector<double>>;
-    CostCache _costCache;
+    friend class LayerCostModelTestPeer;
+
+    // Keep contexts per operation instead of clearing all costs when the function's strategies change.
+    struct CostCacheStorage {
+        struct ContextCosts {
+            // Neighbour strategy attributes in cached dependency order; null means no strategy is assigned.
+            SmallVector<mlir::Attribute, 4> strategies;
+            // Each entry maps a packed requested-strategy/DMA-mode key to a cost for this neighbour context.
+            SmallVector<std::pair<unsigned, double>, 4> candidates;
+        };
+
+        // Reuse a cost only when the operation, neighbour snapshot, and candidate key all match.
+        std::optional<double> findCost(VPU::NCEOpInterface op, ArrayRef<mlir::Attribute> strategies,
+                                       unsigned candidate) const;
+
+        // Add candidates to a matching context without replacing previously cached costs.
+        void cacheCost(VPU::NCEOpInterface op, ArrayRef<mlir::Attribute> strategies, unsigned candidate, double cost);
+
+        DenseMap<VPU::NCEOpInterface, SmallVector<ContextCosts, 1>> costs;
+        // Discover neighbours once, then read current strategies from the same list on every query.
+        DenseMap<VPU::NCEOpInterface, SmallVector<VPU::ClusteredOpInterface>> dependencies;
+        llvm::DenseSet<VPU::NCEOpInterface> uncacheableOps;
+        static constexpr size_t maxLocalContextOperations = 64;
+        size_t hits = 0;
+        size_t misses = 0;
+        size_t bypassedQueries = 0;
+    };
+    // LayerCostModel copies share this cache but keep independent _underSubgraphOpt flags, included in the cache key.
+    // shared_ptr provides no locking: callers must serialize cost queries and strategy changes for the same function
+    // IR.
+    std::shared_ptr<CostCacheStorage> _costCache = std::make_shared<CostCacheStorage>();
 
     const double _DDRLatency = 100;  // DDR latency is ~100 cycles per dma
     double _DMABandwidth = 0.0;      // Transition Bytes per cycle

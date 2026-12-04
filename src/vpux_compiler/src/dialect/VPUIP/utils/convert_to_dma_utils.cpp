@@ -184,7 +184,12 @@ bool vpux::VPUIP::isBeneficialForFusingWeightsPermutation(config::ArchKind arch,
         }
 
         auto consumerSwKernel = mlir::dyn_cast_if_present<VPUIP::SwKernelOp>(firstUser);
-        return consumerSwKernel != nullptr && VPUIP::getSwKernelEntryName(consumerSwKernel) == "dynamic_dequantize";
+        if (consumerSwKernel == nullptr) {
+            return false;
+        }
+
+        const auto kernelEntryName = VPUIP::getSwKernelEntryName(consumerSwKernel);
+        return kernelEntryName == "dynamic_dequantize" || kernelEntryName == "dynamic_dequantize_p00";
     }();
     return arch > config::ArchKind::NPU40XX && hasDynamicDequantizeConsumer;
 }

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <type_traits>
 
 namespace ov {
 class Model;
@@ -26,6 +27,24 @@ namespace IE {
 // are padded with empty-constant placeholders (mirrors `has_input` in GroupQueryAttentionDecomposition).
 bool hasGroupQueryAttentionInput(const std::shared_ptr<const ov::op::internal::GroupQueryAttention>& origNode,
                                  ov::op::internal::GroupQueryAttentionInputs input);
+
+namespace detail {
+template <typename Inputs, typename = void>
+struct GQAQuerySeqLensIndex {
+    static constexpr std::optional<size_t> value = std::nullopt;
+};
+template <typename Inputs>
+struct GQAQuerySeqLensIndex<Inputs, std::void_t<decltype(Inputs::QUERY_SEQLENS)>> {
+    static constexpr std::optional<size_t> value = static_cast<size_t>(Inputs::QUERY_SEQLENS);
+};
+}  // namespace detail
+
+// Position of the query_seqlens input, or nullopt when the OpenVINO build predates it.
+inline constexpr std::optional<size_t> GQA_QUERY_SEQLENS_INPUT_IDX =
+        detail::GQAQuerySeqLensIndex<ov::op::internal::GroupQueryAttentionInputs>::value;
+
+// Whether query_seqlens is provided; always false on OpenVINO builds without the input.
+bool hasGroupQueryAttentionQuerySeqLens(const std::shared_ptr<const ov::op::internal::GroupQueryAttention>& origNode);
 
 // A GQA node with a seqlens_k input and a statically known total sequence length greater than this
 // threshold always becomes an IE::AttentionDMAOp running the attention_dma_flash kernel (seqlens_k

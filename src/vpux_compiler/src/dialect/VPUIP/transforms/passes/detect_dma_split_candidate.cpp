@@ -400,8 +400,8 @@ void DetectDMASplitCandidate::safeRunOnFunc() {
         struct TaskCycles taskCycles(cycleStart, cycleEnd);
 
         // Experimental value to avoid trivial DMA split
-        // It's not beneficial to split tasks with cost less than 6000 cycles due to overhead
-        const int64_t CYCLE_COST_THRESHOLD_TO_AVOID_TRIVIAL_SPLIT = 6000;
+        // It's not beneficial to split tasks with cost less than 5000 cycles due to overhead
+        const int64_t CYCLE_COST_THRESHOLD_TO_AVOID_TRIVIAL_SPLIT = 5000;
         if (taskConfig.cycleCost < CYCLE_COST_THRESHOLD_TO_AVOID_TRIVIAL_SPLIT) {
             return;
         }

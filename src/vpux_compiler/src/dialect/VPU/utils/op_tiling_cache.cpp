@@ -4,10 +4,13 @@
 //
 
 #include "vpux/compiler/dialect/VPU/utils/op_tiling_cache.hpp"
+#include "vpux/compiler/core/interfaces/dialect_cache.hpp"
+#include "vpux/compiler/dialect/VPU/IR/dialect.hpp"
 #include "vpux/compiler/dialect/VPU/utils/distributed_tensor_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/generate_tiling.hpp"
 #include "vpux/compiler/dialect/VPU/utils/hash_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/singleton_cache.hpp"
 #include "vpux/compiler/dialect/VPU/utils/sparsity_utils.hpp"
 #include "vpux/compiler/dialect/VPUIP/interfaces/nce_invariant.hpp"
 #include "vpux/compiler/utils/hash.hpp"
@@ -324,35 +327,6 @@ void OpTilingCache::updateTemporalTilingInfo(llvm::hash_code opHash, const std::
 
     _temporalTilingCache.insert(opHash, info);
 }
-void OpTilingCache::cleanUp() {
-    _tilingAccessCount = 0;
-    _tilingHitCount = 0;
-    _dpuCostAccessCount = 0;
-    _dpuCostHitCount = 0;
-    _vpunnLayerCostAccessCount = 0;
-    _vpunnLayerCostHitCount = 0;
-    _validPermutationsHitCount = 0;
-    _validPermutationsAccessCount = 0;
-    _perClusterShapeHitCount = 0;
-    _perClusterShapeAccessCount = 0;
-    _dimOrderHitCount = 0;
-    _dimOrderAccessCount = 0;
-    _dpuTaskOpCostHitCount = 0;
-    _dpuTaskOpCostAccessCount = 0;
-    _temporalTilingHitCount = 0;
-    _temporalTilingAccessCount = 0;
-
-    _tilingCache.clear();
-    _opHashToInputOutputModeHash.clear();
-    _opDpuCostCache.clear();
-    _vpunnLayerCostCache.clear();
-    _validPermutationsCache.clear();
-    _dimOrderCache.clear();
-    _perClusterShapeCache.clear();
-    _dpuTaskOpCostCache.clear();
-    _temporalTilingCache.clear();
-}
-
 bool OpTilingCache::isCacheSupported() {
     return _enableCache;
 }
@@ -423,6 +397,12 @@ llvm::hash_code OpTilingCache::calculateShapeAndDistributionHash(ShapeRef shape,
         hash = llvm::hash_combine(hash, padVal.getBottomPad(), padVal.getLeftPad(), padVal.getRightPad(),
                                   padVal.getTopPad());
     }
+    // Selects the tiling axis of the memory view for SEGMENTED | OVERLAPPED.
+    const auto memoryNumTiles = distribution.getMemoryNumTiles();
+    hash = llvm::hash_combine(hash, memoryNumTiles.has_value());
+    if (memoryNumTiles.has_value()) {
+        hash = llvm::hash_combine(hash, memoryNumTiles.value());
+    }
     return hash;
 }
 
@@ -434,12 +414,30 @@ llvm::hash_code OpTilingCache::calculateVPUNNLayerHash(const VPUNN::DPULayer& vp
     return llvm::hash_value(layerStream.str());
 }
 
-llvm::hash_code OpTilingCache::calculateVPUNNLayersHash(ArrayRef<VPUNN::DPULayer> vpunnLayers) {
+llvm::hash_code OpTilingCache::calculateVPUNNLayersHash(ArrayRef<VPUNN::DPULayer> vpunnLayers,
+                                                        VPUNN::VPUTilingStrategy vpunnTilingStrategy, int64_t numDPU) {
     std::ostringstream layerStream;
     for (const auto& vpunnLayer : vpunnLayers) {
         layerStream << vpunnLayer;
     }
-    return llvm::hash_value(layerStream.str());
+    return llvm::hash_combine(llvm::hash_value(layerStream.str()), vpunnTilingStrategy, numDPU);
+}
+
+llvm::hash_code OpTilingCache::calculateOpDPUCostHash(mlir::Operation* op, const OutputTiling& outputTiling,
+                                                      mlir::Attribute multiClusterStrategyAttr,
+                                                      const VPUNN::VPULayerStrategy& vpunnStrategy) {
+    return llvm::hash_combine(calculateOpHash(op, std::nullopt, outputTiling, multiClusterStrategyAttr),
+                              vpunnStrategy.nDPUs, vpunnStrategy.nSHVs, vpunnStrategy.nTiles,
+                              vpunnStrategy.tiling_strategy, vpunnStrategy.input_fetching,
+                              vpunnStrategy.output_spilling, vpunnStrategy.prefetching);
+}
+
+llvm::hash_code OpTilingCache::calculatePreSplitOpDPUCostHash(mlir::Operation* op, const OutputTiling& outputTiling,
+                                                              mlir::Attribute multiClusterStrategyAttr,
+                                                              VPUNN::VPUTilingStrategy vpunnTilingStrategy,
+                                                              int64_t numDPU) {
+    return llvm::hash_combine(calculateOpHash(op, std::nullopt, outputTiling, multiClusterStrategyAttr),
+                              vpunnTilingStrategy, numDPU);
 }
 
 std::optional<llvm::hash_code> OpTilingCache::calculateInputOutputModeHash(mlir::Operation* op,
@@ -482,9 +480,8 @@ std::optional<llvm::hash_code> OpTilingCache::calculateInputOutputModeHash(mlir:
 namespace vpux {
 namespace VPU {
 
-OpTilingCache& getGlobalOpTilingCache() {
-    static OpTilingCache globalCache;
-    return globalCache;
+OpTilingCache& getOpTilingCache(mlir::MLIRContext* ctx) {
+    return getCache<SingletonCache, VPUDialect>(ctx).getOpTilingCache();
 }
 
 }  // namespace VPU

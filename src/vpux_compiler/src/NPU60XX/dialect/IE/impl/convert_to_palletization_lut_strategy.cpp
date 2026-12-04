@@ -146,11 +146,22 @@ mlir::quant::QuantizedType changeWeightTypeToLUT(mlir::quant::QuantizedType orig
             return mlir::Float8E4M3FNType::get(ctx);
         }
         if (isPerAxis && isActFp16) {
-            // For 4-bit unsigned weights use ui8 (WMODE=U8 → ZP zero-padded) so that the IDU correctly
-            // zero-extends ZP values ≥ 8. For signed 4-bit and all 2-bit weights, si8 (WMODE=I8) is correct
-            // because ZP values fit without sign-extension issues.
-            const auto signedness = (!originWeightType.isSigned() && bitWidth == 4) ? mlir::IntegerType::Unsigned
-                                                                                    : mlir::IntegerType::Signed;
+            // Equal ZPs can use the 8-bit mpe_wtbias register, so values such as 8 or 9 remain valid with an si8 LUT.
+            // Differing ZPs on the 4-bit weight-table path are sign-extended for an si8 LUT: 0-7 remain unchanged,
+            // but 8-15 become -8 through -1 and require unsigned extension instead. Valid u2 ZPs (0-3) fit in the
+            // positive range of this 4-bit field; the ZP field width is independent of the weight index width.
+            const auto perAxisType = mlir::dyn_cast<mlir::quant::UniformQuantizedPerAxisType>(originWeightType);
+            const auto equalZP = llvm::all_of(perAxisType.getZeroPoints(), [&](int64_t zeroPoint) {
+                return zeroPoint == perAxisType.getZeroPoints().front();
+            });
+            const auto maxSignedLutZeroPoint = (int64_t{1} << (bitWidth == 4 ? bitWidth - 1 : bitWidth)) - 1;
+            const auto zeroPointsFitSigned4Bit = llvm::all_of(perAxisType.getZeroPoints(), [&](int64_t zeroPoint) {
+                return zeroPoint >= 0 && zeroPoint <= maxSignedLutZeroPoint;
+            });
+            const auto signedness =
+                    (!originWeightType.isSigned() && bitWidth <= 4 && !zeroPointsFitSigned4Bit && !equalZP)
+                            ? mlir::IntegerType::Unsigned
+                            : mlir::IntegerType::Signed;
             return mlir::IntegerType::get(ctx, 8, signedness);
         }
         // For fp8 activations with integer weights, use F8E4M3FN: it provides better precision around 0

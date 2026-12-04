@@ -37,19 +37,10 @@ private:
     void safeRunOnFunc() final;
 };
 
-mlir::Operation* moveOrCloneOp(mlir::Operation* op, mlir::OpBuilder& builder) {
-    const auto sameBlock = op->getBlock() == builder.getInsertionBlock();
-    const auto moveSafe = sameBlock && mlir::isMemoryEffectFree(op);
-
-    if (moveSafe) {
-        op->moveBefore(builder.getInsertionBlock(), builder.getInsertionPoint());
-        return op;
-    }
-
-    auto* clonedOp = builder.clone(*op);
-    op->replaceAllUsesWith(clonedOp);
-    op->erase();
-    return clonedOp;
+mlir::Operation* moveOp(mlir::Operation* op, mlir::OpBuilder& builder) {
+    VPUX_THROW_UNLESS(op->getBlock() == builder.getInsertionBlock(), "Expecting op to be reordered within its block");
+    op->moveBefore(builder.getInsertionBlock(), builder.getInsertionPoint());
+    return op;
 }
 
 template <typename OpT, typename Functor = vpux::FuncRef<bool(OpT)>>
@@ -70,7 +61,7 @@ mlir::Operation* linearizeOps(
 
     mlir::Operation* lastOp = nullptr;
     for (auto* op : opsToMove) {
-        lastOp = moveOrCloneOp(op, builder);
+        lastOp = moveOp(op, builder);
 
         builder.setInsertionPointAfter(lastOp);
     }
@@ -177,7 +168,7 @@ void linearizeDeclareTaskBufferOps(mlir::func::FuncOp func, mlir::OpBuilder& bui
             return;
         }
         for (auto* op : it->second) {
-            auto* lastOp = moveOrCloneOp(op, builder);
+            auto* lastOp = moveOp(op, builder);
             builder.setInsertionPointAfter(lastOp);
         }
     };
@@ -245,7 +236,7 @@ void linearizeDeclareBufferOpsBySection(mlir::func::FuncOp func, mlir::OpBuilder
     // Emit buckets in the explicit firmware-facing section sequence.
     for (size_t sectionIdx = 0; sectionIdx < kSectionOrder.size(); ++sectionIdx) {
         for (auto* op : sectionOps[sectionIdx]) {
-            auto* lastOp = moveOrCloneOp(op, builder);
+            auto* lastOp = moveOp(op, builder);
             builder.setInsertionPointAfter(lastOp);
         }
     }
@@ -272,7 +263,7 @@ void linearizeNNDMAOpsByEngine(mlir::func::FuncOp func, mlir::OpBuilder& builder
 
     for (size_t engineIdx = 0; engineIdx < engineCount; ++engineIdx) {
         for (auto* op : engineOps[engineIdx]) {
-            auto* lastOp = moveOrCloneOp(op, builder);
+            auto* lastOp = moveOp(op, builder);
             builder.setInsertionPointAfter(lastOp);
         }
     }

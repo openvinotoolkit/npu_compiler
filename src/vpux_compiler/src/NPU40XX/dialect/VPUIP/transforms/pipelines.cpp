@@ -51,6 +51,7 @@ void vpux::VPUIP::arch40xx::buildDefaultHWPipeline(mlir::OpPassManager& pm,
     // but it helps specifically for the WS where VPUIP pipeline can be run separately by dedicated PassManager
     pm.addPass(VPU::createCostModelAnalysisConstructPass(log));
 
+    pm.addPass(VPUIP::createSetZeroOffsetWeightsTablePass(log));
     pm.addPass(VPUIP::createTileActShaveKernelTaskPass(log));
 
     // This pass is a part of "copy optimization pipeline", but need to be done before because
@@ -206,6 +207,7 @@ void vpux::VPUIP::arch40xx::buildDefaultHWPipeline(mlir::OpPassManager& pm,
                 pm.addPass(IE::createRevertTileExecutorNumPass(*debatcherReorderingOptionsPtr, log));
             }
             pm.addPass(VPUIP::createDispatchedInlinerPass(log));
+            pm.addPass(mlir::createCanonicalizerPass(grc));
         }
     }
 
@@ -264,6 +266,7 @@ void vpux::VPUIP::arch40xx::buildDefaultHWPipeline(mlir::OpPassManager& pm,
             pm.addPass(IE::createRevertTileExecutorNumPass(*debatcherReorderingOptionsPtr, log));
         }
         pm.addPass(VPUIP::createDispatchedInlinerPass(log));
+        pm.addPass(mlir::createCanonicalizerPass(grc));
         pm.addPass(VPURT::createOptimizeSyncTasksPass(log));
         // In case of outlining, add final barrier after legalization in order to avoid duplication of the final barrier
         // attribute.

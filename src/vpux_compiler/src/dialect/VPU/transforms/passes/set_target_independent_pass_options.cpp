@@ -44,7 +44,8 @@ private:
 };
 
 mlir::LogicalResult SetTargetIndependentPassOptionsPass::initialize(mlir::MLIRContext* context) {
-    _optionSet = {{config::AUTO_PADDING_ODU, getAttributeFromOption(context, enableAutoPaddingODU)},
+    _optionSet = {{config::OPTIMIZATION_LEVEL, getAttributeFromOption(context, optimizationLevel)},
+                  {config::AUTO_PADDING_ODU, getAttributeFromOption(context, enableAutoPaddingODU)},
                   {config::AUTO_PADDING_IDU, getAttributeFromOption(context, enableAutoPaddingIDU)},
                   {config::ASYMMETRIC_PER_CHANNEL_ZP, getAttributeFromOption(context, enableAsymmetricPerChannelZP)},
                   {config::REDUCE_SUPPORTED, getAttributeFromOption(context, enableIsReduceSupported)},

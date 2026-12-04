@@ -50,11 +50,11 @@ func.func @DoNotMergeNotFitInCMXTiles(%arg0: tensor<1x160x48x48xf16>) -> tensor<
 !qElemType = !quant.uniform<i4:f16, 1.000000e+00>
 #NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
 
-// CHECK-LABEL: @NotMergeSegSokDpuEltwise
+// CHECK-LABEL: @MergeSegSokDpuEltwise
 // CHECK-SAME:  [[INPUT0:%.+]]: tensor<1x4096x1x1xf16, {order = #NHWC}>,
 // CHECK-SAME:  [[INPUT1:%.+]]: tensor<7168x4096x1x1x!qElemType, {order = #NHWC}>,
 // CHECK-SAME:  [[INPUT2:%.+]]: tensor<1x7168x1x1xf16, {order = #NHWC}>
-func.func @NotMergeSegSokDpuEltwise(%arg0: tensor<1x4096x1x1xf16, {order = #NHWC}>,
+func.func @MergeSegSokDpuEltwise(%arg0: tensor<1x4096x1x1xf16, {order = #NHWC}>,
           %arg1: tensor<7168x4096x1x1x!qElemType, {order = #NHWC}>,
           %arg2: tensor<1x7168x1x1xf16, {order = #NHWC}>) -> tensor<1x7168x1x1xf16, {order = #NHWC}> {
     %cst = const.Declare tensor<7168x1x1x4xsi32> = dense<1> : tensor<14336x1x1x4xsi32>, [#const.SubView<[0, 0, 0, 0], [7168, 1, 1, 4]>]
@@ -74,13 +74,10 @@ func.func @NotMergeSegSokDpuEltwise(%arg0: tensor<1x4096x1x1xf16, {order = #NHWC
     // CHECK: [[CST:%.+]] = const.Declare
     // CHECK: [[VF_0:%.+]] = VPU.VerticalFusion
     // CHECK:     VPU.NCE.Convolution
-    // CHECK:     VPU.Yield
-
-    // CHECK: [[VF_1:%.+]] = VPU.VerticalFusion
     // CHECK:     VPU.NCE.Eltwise
     // CHECK:     VPU.Yield
 
-    // CHECK: return [[VF_1]]
+    // CHECK: return [[VF_0]]
 }
 
 // -----

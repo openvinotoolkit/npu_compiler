@@ -678,7 +678,9 @@ void FeasibleAllocationPass::safeRunOnFunc() {
     vpux::SpillStats dynamicSpillingAfterSpillOptimizations;
 
     // Helper lambda to generate compute regions and perform loop-based allocation
-    auto generateComputeRegions = [&](AsyncDepsInfo& taskDepsInfo) -> ComputeRegionVec {
+    auto generateComputeRegions = [&](AsyncDepsInfo& taskDepsInfo,
+                                      const llvm::DenseMap<mlir::Operation*, size_t>* vfOpOrder =
+                                              nullptr) -> ComputeRegionVec {
         if (!_enableLoopAllocation) {
             return {};
         }
@@ -686,11 +688,23 @@ void FeasibleAllocationPass::safeRunOnFunc() {
         // Build aliases info for current function state
         auto taskAliasesInfo = AliasesInfoMemType<VPU::MemoryKind::CMX_NN>{func};
 
-        return getComputeRegionsFromAsyncExec(taskAliasesInfo, taskDepsInfo, _log);
+        return getComputeRegionsFromAsyncExec(taskAliasesInfo, taskDepsInfo, _log, vfOpOrder);
     };
 
     // Generate compute regions for initial schedule
     auto computeRegionVec = generateComputeRegions(depsInfo);
+    llvm::DenseMap<mlir::Operation*, size_t> vfOpOrder;
+    for (const auto& region : computeRegionVec) {
+        if (region.getLoopType() != LoopType::VF) {
+            continue;
+        }
+        for (const auto& body : region.schedulingLoop->loopBodies) {
+            size_t position = 0;
+            for (const auto& info : body) {
+                vfOpOrder[depsInfo.getExecuteOpAtIndex(info.opIdx).getOperation()] = position++;
+            }
+        }
+    }
 
     // Generate predefined loop schedules before constructing the scheduler
     auto predefinedRegionSchedules =
@@ -731,7 +745,7 @@ void FeasibleAllocationPass::safeRunOnFunc() {
                                         MemLiveRangeInfoMemType<VPU::MemoryKind::CMX_NN>& liveRange)
                     -> FeasibleMemoryScheduler::ScheduledOpInfoVec {
                 // Re-generate compute regions after IR modification
-                auto regions = generateComputeRegions(taskDepsInfo);
+                auto regions = generateComputeRegions(taskDepsInfo, &vfOpOrder);
                 auto taskPredefinedRegionSchedules = VPU::generateLoopSchedules(regions, taskScan.totalFreeSize(),
                                                                                 _enableVfUndefinedScheduler, _log);
 
@@ -755,7 +769,7 @@ void FeasibleAllocationPass::safeRunOnFunc() {
                                                   MemLiveRangeInfoMemType<VPU::MemoryKind::CMX_NN>& liveRange)
                         -> FeasibleMemoryScheduler::ScheduledOpInfoVec {
                     // Re-generate compute regions after IR modification
-                    auto regions = generateComputeRegions(taskDepsInfo);
+                    auto regions = generateComputeRegions(taskDepsInfo, &vfOpOrder);
                     auto taskPredefinedRegionSchedules = VPU::generateLoopSchedules(regions, taskScan.totalFreeSize(),
                                                                                     _enableVfUndefinedScheduler, _log);
 

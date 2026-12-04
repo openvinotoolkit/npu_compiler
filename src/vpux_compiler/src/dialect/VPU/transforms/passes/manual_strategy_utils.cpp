@@ -10,6 +10,7 @@
 #include "vpux/compiler/dialect/net/IR/ops.hpp"
 #include "vpux/compiler/utils/analysis.hpp"
 #include "vpux/compiler/utils/rewriter.hpp"
+#include "vpux/utils/core/thread_safe_accessors.hpp"
 #if defined(VPUX_DEVELOPER_BUILD) || !defined(NDEBUG)
 #include "vpux/utils/core/developer_build_utils.hpp"
 #include "vpux/utils/core/developer_path_utils.hpp"
@@ -19,6 +20,7 @@
 
 #include <cassert>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <shared_mutex>
 
@@ -32,6 +34,8 @@ using namespace vpux;
 using namespace VPU;
 
 namespace {
+
+SimpleThreadSafeAccessor<std::map<std::pair<mlir::Operation*, int64_t>, std::string>> vfSchedulingScenarios;
 
 // mutex to protect file r/w for multi-threading
 static std::shared_mutex writeStrategyFileMutex;
@@ -330,6 +334,31 @@ void ManualStrategyUtilsPass::safeRunOnFunc() {
 
 }  // namespace
 
+void vpux::clearVfSchedulingScenarios(mlir::func::FuncOp func) {
+    auto handle = vfSchedulingScenarios.lock();
+    for (auto it = handle->begin(); it != handle->end();) {
+        if (it->first.first == func.getOperation()) {
+            it = handle->erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void vpux::setVfSchedulingScenario(mlir::func::FuncOp func, int64_t vfLoopIndex, std::string scenario) {
+    auto handle = vfSchedulingScenarios.lock();
+    handle->insert_or_assign({func.getOperation(), vfLoopIndex}, std::move(scenario));
+}
+
+std::optional<std::string> vpux::getVfSchedulingScenario(mlir::func::FuncOp func, int64_t vfLoopIndex) {
+    auto handle = vfSchedulingScenarios.lock();
+    const auto scenario = handle->find({func.getOperation(), vfLoopIndex});
+    if (scenario == handle->end()) {
+        return std::nullopt;
+    }
+    return scenario->second;
+}
+
 void vpux::collectAllComputeOps(mlir::func::FuncOp func, llvm::MapVector<mlir::Location, mlir::Operation*>& operations,
                                 llvm::MapVector<mlir::Location, mlir::Operation*>& outputPipeliningOps,
                                 bool updateStrategyForOutputPipelining) {
@@ -437,8 +466,13 @@ LoopAttributes vpux::getLoopAttributes(mlir::Operation* op) {
 
 void vpux::copyLoopAttributes(mlir::Operation* srcOp, mlir::Operation* dstOp) {
     const auto [tilingLoopIndexAttr, loopTileCoord, vfLoopIndexAttr, vfLoopTileIndexAttr] = getLoopAttributes(srcOp);
+    // Read before clearing to support self-copy. Replace old metadata, preferring the VF group.
+    dstOp->removeAttr(TILING_LOOP_INDEX_ATTR_NAME);
+    dstOp->removeAttr(VF_LOOP_INDEX_ATTR_NAME);
+    dstOp->removeAttr(VF_LOOP_TILE_INDEX_ATTR_NAME);
+    dstOp->removeAttr(LOOP_TILE_COORD);
     const auto isLoopOperation = tilingLoopIndexAttr != nullptr || vfLoopIndexAttr != nullptr;
-    if (tilingLoopIndexAttr != nullptr) {
+    if (tilingLoopIndexAttr != nullptr && vfLoopIndexAttr == nullptr) {
         dstOp->setAttr(TILING_LOOP_INDEX_ATTR_NAME, tilingLoopIndexAttr);
     }
     if (isLoopOperation && loopTileCoord != nullptr) {
@@ -447,7 +481,7 @@ void vpux::copyLoopAttributes(mlir::Operation* srcOp, mlir::Operation* dstOp) {
     if (vfLoopIndexAttr != nullptr) {
         dstOp->setAttr(VF_LOOP_INDEX_ATTR_NAME, vfLoopIndexAttr);
     }
-    if (vfLoopTileIndexAttr != nullptr) {
+    if (vfLoopIndexAttr != nullptr && vfLoopTileIndexAttr != nullptr) {
         dstOp->setAttr(VF_LOOP_TILE_INDEX_ATTR_NAME, vfLoopTileIndexAttr);
     }
 }

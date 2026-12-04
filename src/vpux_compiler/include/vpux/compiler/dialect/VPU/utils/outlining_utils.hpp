@@ -18,6 +18,13 @@ bool isConstOperandOp(mlir::Operation* op);
 
 bool isConstantLikeOp(mlir::Operation* op);
 
+// Slice or metadata-only view whose producer chain ends at function arguments, that is not returned directly,
+// and that is safe to duplicate into each outlined function using it instead of being passed across the
+// function boundary (which would force a DDR2DDR copy of the whole view).
+// A view value read by two or more compute operations is excluded: after duplication every consumer instance
+// would reload the same data from DDR instead of sharing one copy, so such views must stay shared.
+bool isDuplicableFunctionArgumentViewOp(mlir::Operation* op);
+
 // Optimize outlined functions by removing unused constant outputs.
 // During outlining, constants (Const::DeclareOp) and constant-like operations (SE tables, DP tables, ZP tables)
 // are duplicated into each outlined function body. By default, the outlining process conservatively includes

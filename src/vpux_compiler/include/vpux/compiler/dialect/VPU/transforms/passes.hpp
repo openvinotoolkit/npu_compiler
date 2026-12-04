@@ -269,6 +269,8 @@ struct InitCompilerOptions : mlir::PassPipelineOptions<InitCompilerOptions> {
     IntOption availableCMXMemory{*this, "available-cmx-memory", ::llvm::cl::desc("[Optional] Available CMX memory")};
     BoolOption allowCustomValues{*this, "allow-custom-values",
                                  ::llvm::cl::desc("[Optional] Allows keep predefined values in IR")};
+    IntOption optimizationLevel{*this, "optimization-level", ::llvm::cl::desc("Compilation optimization level"),
+                                ::llvm::cl::init(1)};
 
     mlir::detail::PassOptions::Option<WorkloadManagementBarrierProgrammingMode>
             workloadManagementBarrierProgrammingMode{
@@ -656,7 +658,8 @@ std::unique_ptr<mlir::Pass> createUnrollUnusedVerticalFusionRegionPass(Logger lo
 std::unique_ptr<mlir::Pass> createEnsureNCEOpsSizeRequirementsPass(
         bool enableOutputEnsurance = true, bool enableDequantWeightEnsuranceBeforeStrategy = true,
         SkipOCMode skipConvOC = SkipOCMode::SKIP_NONE, SkipOCMode skipEltwiseOC = SkipOCMode::SKIP_NONE,
-        bool enableSplitChannelForDynamicDequantize = false, Logger log = Logger::global());
+        bool enableSplitChannelForDynamicDequantize = false, bool enableICStrategyTable = false,
+        Logger log = Logger::global());
 std::unique_ptr<mlir::Pass> createConvolutionSplitOverInputChannelPass(Logger log = Logger::global());
 std::unique_ptr<mlir::Pass> createFuseConvertPass(Logger log = Logger::global());
 std::unique_ptr<mlir::Pass> createConvertDepthToSpaceToNCEConvolutionPass(Logger log = Logger::global());

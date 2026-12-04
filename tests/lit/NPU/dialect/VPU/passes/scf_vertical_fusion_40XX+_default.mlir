@@ -315,9 +315,6 @@ func.func @MergeConvertSoftMax(%arg0: tensor<1x16x256x140xf32>) -> tensor<1x16x2
     // CHECK: [[EMPTY:%.+]] = tensor.empty() : tensor<1x16x256x140xf16>
     // CHECK: [[SCF:%.+]] = scf.for {{%.+}} = {{%.+}} to {{%.+}} step {{%.+}} iter_args([[OUT:%.+]] = [[EMPTY]])
     // CHECK-SAME:     -> (tensor<1x16x256x140xf16>)
-    // CHECK:     {{%.+}} = affine.min
-    // CHECK:     {{%.+}} = affine.min
-    // CHECK:     {{%.+}} = affine.min
     // CHECK:     [[SLICE:%.+]] = tensor.extract_slice [[INPUT]]
     // CHECK:     [[CONVERT:%.+]] = VPU.Convert([[SLICE]]) {dstElemType = f16}
     // CHECK:     [[SOFTMAX:%.+]] = VPU.SoftMax([[CONVERT]]) {axisInd = 3 : i64}
@@ -355,9 +352,6 @@ func.func @SoftMaxConvertDiffTilingAxes(%arg0: tensor<1x16x256x140xf16>) -> tens
     // CHECK: [[EMPTY:%.+]] = tensor.empty() : tensor<1x16x256x140xf32>
     // CHECK: [[SCF:%.+]] = scf.for {{%.+}} = {{%.+}} to {{%.+}} step {{%.+}} iter_args([[OUT:%.+]] = [[EMPTY]])
     // CHECK-SAME:     -> (tensor<1x16x256x140xf32>)
-    // CHECK:     {{%.+}} = affine.min
-    // CHECK:     {{%.+}} = affine.min
-    // CHECK:     {{%.+}} = affine.min
     // CHECK:     [[SLICE:%.+]] = tensor.extract_slice [[INPUT]]
     // CHECK:     [[SOFTMAX:%.+]] = VPU.SoftMax([[SLICE]]) {axisInd = 3 : i64}
     // CHECK:     [[CONVERT:%.+]] = VPU.Convert([[SOFTMAX]]) {dstElemType = f32}

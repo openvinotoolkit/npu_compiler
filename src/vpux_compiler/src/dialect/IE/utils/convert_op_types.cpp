@@ -26,10 +26,12 @@ namespace {
 class ConvertOpTypes final : public mlir::ConversionPattern {
 public:
     ConvertOpTypes(mlir::TypeConverter& typeConverter, mlir::MLIRContext* ctx, vpux::Logger log,
-                   vpux::IE::PreserveOperandCb shouldPreserveOperand)
+                   vpux::IE::PreserveOperandCb shouldPreserveOperand,
+                   vpux::IE::PreserveResultTypeCb getPreserveResultType)
             : mlir::ConversionPattern(typeConverter, MatchAnyOpTypeTag{}, vpux::benefitHigh, ctx),
               _log(log),
-              _preserveOperand(std::move(shouldPreserveOperand)) {
+              _preserveOperand(std::move(shouldPreserveOperand)),
+              _preserveResultType(std::move(getPreserveResultType)) {
     }
 
 public:
@@ -39,6 +41,7 @@ public:
 private:
     vpux::Logger _log;
     vpux::IE::PreserveOperandCb _preserveOperand;
+    vpux::IE::PreserveResultTypeCb _preserveResultType;
 };
 
 mlir::LogicalResult ConvertOpTypes::matchAndRewrite(mlir::Operation* origOp, vpux::ArrayRef<mlir::Value> operands,
@@ -66,6 +69,12 @@ mlir::LogicalResult ConvertOpTypes::matchAndRewrite(mlir::Operation* origOp, vpu
 
     auto* newOp = rewriter.clone(*origOp, mapper);
     for (auto result : newOp->getResults()) {
+        if (_preserveResultType != nullptr) {
+            if (auto forcedType = _preserveResultType(origOp, result.getResultNumber())) {
+                result.setType(forcedType);
+                continue;
+            }
+        }
         result.setType(converter->convertType(result.getType()));
     }
 
@@ -192,16 +201,18 @@ void vpux::IE::setupConvertPrecision(mlir::TypeConverter& typeConverter,
 mlir::LogicalResult vpux::IE::runConvertPrecision(mlir::ModuleOp module, mlir::TypeConverter& typeConverter,
                                                   mlir::ConversionTarget& target, Logger& log,
                                                   PreserveArgTypeCb getPreserveArgType,
-                                                  PreserveOperandCb shouldPreserveOperand) {
+                                                  PreserveOperandCb shouldPreserveOperand,
+                                                  PreserveResultTypeCb getPreserveResultType) {
     target.addLegalOp<IE::ConvertOp>();
     return runConvertOpTypes(module, typeConverter, target, log, std::move(getPreserveArgType),
-                             std::move(shouldPreserveOperand));
+                             std::move(shouldPreserveOperand), std::move(getPreserveResultType));
 }
 
 mlir::LogicalResult vpux::IE::runConvertOpTypes(mlir::ModuleOp module, mlir::TypeConverter& typeConverter,
                                                 mlir::ConversionTarget& target, Logger& log,
                                                 PreserveArgTypeCb getPreserveArgType,
-                                                PreserveOperandCb shouldPreserveOperand) {
+                                                PreserveOperandCb shouldPreserveOperand,
+                                                PreserveResultTypeCb getPreserveResultType) {
     mlir::RewritePatternSet patterns(module.getContext());
     if (getPreserveArgType != nullptr) {
         // Custom signature conversion that keeps selected arguments at their forced precision.
@@ -209,7 +220,8 @@ mlir::LogicalResult vpux::IE::runConvertOpTypes(mlir::ModuleOp module, mlir::Typ
     } else {
         mlir::populateFunctionOpInterfaceTypeConversionPattern<mlir::func::FuncOp>(patterns, typeConverter);
     }
-    patterns.add<ConvertOpTypes>(typeConverter, module.getContext(), log, std::move(shouldPreserveOperand));
+    patterns.add<ConvertOpTypes>(typeConverter, module.getContext(), log, std::move(shouldPreserveOperand),
+                                 std::move(getPreserveResultType));
 
     if (mlir::failed(mlir::applyPartialConversion(module, target, std::move(patterns)))) {
         return mlir::failure();

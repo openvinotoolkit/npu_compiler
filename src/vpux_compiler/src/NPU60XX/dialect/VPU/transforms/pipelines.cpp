@@ -86,7 +86,8 @@ void vpux::VPU::arch60xx::buildDefaultHWPipeline(mlir::OpPassManager& pm,
                                                            options.enableDequantWeightEnsuranceBeforeStrategy,
                                                            /*skipConvOC=*/SkipOCMode::SKIP_LARGE_SPATIAL,
                                                            /*skipEltwiseOC=*/SkipOCMode::SKIP_ALL,
-                                                           /*enableSplitChannelForDynamicDequantize=*/true, log));
+                                                           /*enableSplitChannelForDynamicDequantize=*/true,
+                                                           /*enableICStrategyTable=*/false, log));
     pm.addPass(VPU::createOptimizeConcatPass(/*optimizeOnlyOuterConcat*/ false, log));
 
     if (options.enableWeightsSparsity) {

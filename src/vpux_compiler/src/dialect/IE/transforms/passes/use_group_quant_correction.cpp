@@ -181,19 +181,18 @@ public:
                 rewriter, appendLoc(origOp->getLoc(), "group_quant_correction"), actOutReshape.getOutput(),
                 actInGqcReshape.getOutput(), scalesReshape.getOutput(), zeroPointsReshape.getOutput());
 
-        auto reduceSumInReshape = IE::ReshapeOp::create(
-                rewriter, appendLoc(origOp->getLoc(), "reduce_sum_in_reshape"), groupQuantCorrection.getOutput(),
-                getIntArrayAttr(rewriter.getContext(),
-                                SmallVector<int64_t>{1, patternOps.numGroups, 1, patternOps.outChannels}));
-        auto reduceSumOp = IE::ReduceSumOp::create(rewriter, appendLoc(origOp->getLoc(), "reduce_sum"),
-                                                   reduceSumInReshape.getOutput(),
-                                                   getIntArrayAttr(rewriter.getContext(), SmallVector<int64_t>{1}),
-                                                   mlir::UnitAttr::get(rewriter.getContext()));
         auto outReshape = IE::ReshapeOp::create(
-                rewriter, appendLoc(origOp->getLoc(), "out_reshape"), reduceSumOp.getOutput(),
+                rewriter, appendLoc(origOp->getLoc(), "out_reshape"), groupQuantCorrection.getOutput(),
                 getIntArrayAttr(rewriter.getContext(), getShape(patternOps.matMulOp.getOutput())));
 
-        rewriter.replaceAllUsesWith(patternOps.matMulOp, outReshape.getOutput());
+        mlir::Value replacement = outReshape.getOutput();
+        const auto originalElemType =
+                mlir::cast<NDTypeInterface>(patternOps.matMulOp.getOutput().getType()).getElementType();
+        if (mlir::cast<NDTypeInterface>(replacement.getType()).getElementType() != originalElemType) {
+            replacement = IE::ConvertOp::create(rewriter, appendLoc(origOp->getLoc(), "output_precision"), replacement,
+                                                mlir::TypeAttr::get(originalElemType));
+        }
+        rewriter.replaceAllUsesWith(patternOps.matMulOp, replacement);
 
         return mlir::success();
     }

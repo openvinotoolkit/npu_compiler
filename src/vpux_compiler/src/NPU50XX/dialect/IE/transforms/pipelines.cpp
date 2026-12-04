@@ -159,7 +159,7 @@ void vpux::IE::arch50xx::buildOperationConversionPipeline(mlir::OpPassManager& p
         pm.addPass(IE::createConvertDynamicDequantizeToDequantizePass(log));
     }
     pm.addPass(IE::createMoveMultiplyDividePostOpPass(log));
-    pm.addPass(IE::createSwapOperationsWithGatherAndSlicePass(log));
+    pm.addPass(IE::createSwapOperationsWithGatherAndSlicePass(options.enableLoopAllocation, log));
     pm.addPass(IE::createMergeFullyConnectedPass(isOptionEnabled(options.mergeUnrolledMatmulForLargeOC), log));
 
     pm.addPass(IE::createConvertMatMulToConvPass(log));
