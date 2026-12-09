@@ -3,7 +3,7 @@
 setuptools>=84.2.1
 
 # Core
-transformers>=5.23.0
+transformers>=5.26.0
 torch==2.14.1+cpu
 torchvision==0.29.1+cpu
 protobuf==7.36.2
@@ -13,7 +13,7 @@ onnxruntime-tools>=1.7.0
 onnxscript==0.7.2
 
 # Hugging Face Hub
-huggingface_hub>=2.5.0
+huggingface_hub>=2.6.0
 hf-xet>=1.8.0
 typing-extensions>=4.16.0
 
@@ -24,7 +24,7 @@ tqdm>=4.70.1
 accelerate>=1.16.0
 urllib3>=2.8.0
 filelock>=4.3.1
-idna>=3.20
+idna>=3.21
 ml-dtypes>=0.7.0
 anyio>=4.16.0
 fsspec>=2026.9.0
