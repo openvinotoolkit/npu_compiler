@@ -27,8 +27,8 @@ jobs:
       attestations: write
     with:
       os: ubuntu_24_04
-      build-runner: ubuntu-latest-32-cores
-      test-runner: ubuntu-latest-8-cores
+      build-runner: ubuntu-24.04-32-cores
+      test-runner: ubuntu-24.04-8-cores
       build-cache: true
       build-cache-key-suffix: ${{ github.sha }}
       build-plugin: true

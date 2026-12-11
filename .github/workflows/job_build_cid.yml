@@ -10,6 +10,7 @@ on:
         options:
           - ubuntu_22_04
           - ubuntu_24_04
+          - ubuntu_26_04
           - windows_2025
       build-runner:
         description: 'Runner tag. "auto" picks the runner matching the selected OS.'
@@ -19,6 +20,7 @@ on:
         options:
           - auto
           - ubuntu-22.04-16-cores
+          - ubuntu-24.04-32-cores
           - ubuntu-latest-32-cores
           - windows-2025-16-core
       openvino-cmake-options:
@@ -43,7 +45,7 @@ on:
   workflow_call:
     inputs:
       os:
-        description: 'OS in the form of "ubuntu_22_04", "ubuntu_24_04" or "windows_2025".'
+        description: 'OS in the form of "ubuntu_22_04", "ubuntu_24_04", "ubuntu_26_04" or "windows_2025".'
         type: string
         required: true
       build-runner:
@@ -97,6 +99,7 @@ jobs:
     runs-on: ${{ (inputs.build-runner != 'auto' && inputs.build-runner)
       || (inputs.os == 'windows_2025' && 'windows-2025-16-core')
       || (inputs.os == 'ubuntu_22_04' && 'ubuntu-22.04-16-cores')
+      || (inputs.os == 'ubuntu_24_04' && 'ubuntu-24.04-32-cores')
       || 'ubuntu-latest-32-cores' }}
     timeout-minutes: 240
     permissions:
@@ -214,7 +217,7 @@ jobs:
 
       - name: System info
         if: ${{ !steps.cache-restore.outputs.cache-hit }}
-        uses: openvinotoolkit/openvino/.github/actions/system_info@f36b4c17f38cabca6d928606a1a0c996698fa5eb # 2026.5.0
+        uses: openvinotoolkit/openvino/.github/actions/system_info@ab249a03430353404a8946c3dca889f7a469d78f # 2026.5.1
 
       - name: Setup python version
         if: ${{ !steps.cache-restore.outputs.cache-hit }}
