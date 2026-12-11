@@ -1,0 +1,40 @@
+name: Linux (Ubuntu 26.04)
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - develop
+      - releases/**
+
+concurrency:
+  group: linux-${{ github.event_name }}-${{ github.ref_name }}-ubuntu_26_04
+  cancel-in-progress: true
+
+permissions: read-all
+
+jobs:
+  Ubuntu2604:
+    name: Main Trigger
+    uses: ./.github/workflows/job_linux.yml
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      statuses: read
+      security-events: write
+      id-token: write
+      attestations: write
+    with:
+      os: ubuntu_26_04
+      # ubuntu-latest-* runners are Ubuntu 26.04
+      build-runner: ubuntu-latest-32-cores
+      test-runner: ubuntu-latest-8-cores
+      build-cache: true
+      build-cache-key-suffix: ${{ github.sha }}
+      build-plugin: true
+      build-driver: true
+      build-cid: true
+      run-unit-tests: false
+      run-lit-tests: true
+      run-compilation-tests: true
