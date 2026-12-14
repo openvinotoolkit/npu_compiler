@@ -1,6 +1,6 @@
 # Hugging Face Hub
 huggingface_hub>=2.5.0
-hf-xet>=1.8.0
+hf-xet>=1.8.2
 
 # Utils
 requests>=2.34.2
