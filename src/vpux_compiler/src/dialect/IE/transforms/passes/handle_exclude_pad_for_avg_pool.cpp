@@ -13,6 +13,8 @@
 
 #include <mlir/Transforms/DialectConversion.h>
 
+#include <algorithm>
+
 namespace vpux::IE {
 #define GEN_PASS_DECL_HANDLEEXCLUDEPADFORAVGPOOL
 #define GEN_PASS_DEF_HANDLEEXCLUDEPADFORAVGPOOL
@@ -108,6 +110,19 @@ mlir::LogicalResult AveragePoolRewriter::matchAndRewrite(IE::AvgPoolOp origOp, m
     }
     auto centerKernelAttr = getIntArrayAttr(ctx, ArrayRef({kernelHeight, kernelWidth}));
 
+    // Input window of the last output row / column. With FLOOR rounding the end padding is not always
+    // reached: e.g. H = 12, kernel = 3, stride = 2, pads = 1 gives 6 output rows and the last one reads
+    // input rows [9, 12), i.e. the bottom padding row is not used. So the window size must be computed
+    // from the actual position of the last window instead of `kernel - padsEnd`.
+    const auto lastWindowBeginH = std::max<int64_t>(
+            (outputHeight - 1) * origStrides[Dims4D::Strides::Y.ind()] - padsBegin[Dims4D::PadsBegin::Top.ind()], 0);
+    const auto lastWindowH = std::min(kernelHeight, inputHeight - lastWindowBeginH);
+    const auto lastWindowEndH = lastWindowBeginH + lastWindowH;
+    const auto lastWindowBeginW = std::max<int64_t>(
+            (outputWidth - 1) * origStrides[Dims4D::Strides::X.ind()] - padsBegin[Dims4D::PadsBegin::Left.ind()], 0);
+    const auto lastWindowW = std::min(kernelWidth, inputWidth - lastWindowBeginW);
+    const auto lastWindowEndW = lastWindowBeginW + lastWindowW;
+
     auto avgCenterOp =
             createSubAvgPool(origOp, rewriter, /*begins=*/
                              {0, 0, beginH, beginW},
@@ -145,36 +160,29 @@ mlir::LogicalResult AveragePoolRewriter::matchAndRewrite(IE::AvgPoolOp origOp, m
 
     nestLog.trace("Create SubAvgPool operation for top right corner");
     if (padsBegin[Dims4D::PadsBegin::Top.ind()] != 0 && padsEnd[Dims4D::PadsEnd::Right.ind()] != 0) {
-        auto beginLocalW =
-                (outputWidth - 1) * origStrides[Dims4D::Strides::X.ind()] - padsBegin[Dims4D::PadsBegin::Left.ind()];
-        cornerKernelW = inputWidth - beginLocalW;
-        cornerKernelAttr = getIntArrayAttr(ctx, ArrayRef({cornerKernelH, cornerKernelW}));
-        inputs.push_back(createSubAvgPool(origOp, rewriter, /*begins=*/{0, 0, 0, beginLocalW},
-                                          /*ends=*/{0, 0, cornerKernelH, inputWidth}, cornerKernelAttr,
+        cornerKernelAttr = getIntArrayAttr(ctx, ArrayRef({cornerKernelH, lastWindowW}));
+        inputs.push_back(createSubAvgPool(origOp, rewriter, /*begins=*/{0, 0, 0, lastWindowBeginW},
+                                          /*ends=*/{0, 0, cornerKernelH, lastWindowEndW}, cornerKernelAttr,
                                           cornerStridesAttr, "top_right"));
         staticOffsets.push_back({0, 0, 0, ((outputWidth - 1))});
     }
 
     nestLog.trace("Create SubAvgPool operation for bottom right corner");
-    cornerKernelH = kernelHeight - padsEnd[Dims4D::PadsEnd::Bottom.ind()];
     if (padsEnd[Dims4D::PadsEnd::Bottom.ind()] != 0 && padsEnd[Dims4D::PadsEnd::Right.ind()] != 0) {
-        auto beginLocalW =
-                (outputWidth - 1) * origStrides[Dims4D::Strides::X.ind()] - padsBegin[Dims4D::PadsBegin::Left.ind()];
-        cornerKernelW = inputWidth - beginLocalW;
-        cornerKernelAttr = getIntArrayAttr(ctx, ArrayRef({cornerKernelH, cornerKernelW}));
+        cornerKernelAttr = getIntArrayAttr(ctx, ArrayRef({lastWindowH, lastWindowW}));
         inputs.push_back(createSubAvgPool(origOp, rewriter,
-                                          /*begins=*/{0, 0, inputHeight - cornerKernelH, beginLocalW},
-                                          /*ends=*/{0, 0, inputHeight, inputWidth}, cornerKernelAttr, cornerStridesAttr,
-                                          "bottom_right"));
+                                          /*begins=*/{0, 0, lastWindowBeginH, lastWindowBeginW},
+                                          /*ends=*/{0, 0, lastWindowEndH, lastWindowEndW}, cornerKernelAttr,
+                                          cornerStridesAttr, "bottom_right"));
         staticOffsets.push_back({0, 0, (outputHeight - 1), (outputWidth - 1)});
     }
 
     nestLog.trace("Create SubAvgPool operation for bottom left corner");
     if (padsEnd[Dims4D::PadsEnd::Bottom.ind()] != 0 && padsBegin[Dims4D::PadsBegin::Left.ind()] != 0) {
         cornerKernelW = kernelWidth - padsBegin[Dims4D::PadsBegin::Left.ind()];
-        cornerKernelAttr = getIntArrayAttr(ctx, ArrayRef({cornerKernelH, cornerKernelW}));
-        inputs.push_back(createSubAvgPool(origOp, rewriter, /*begins=*/{0, 0, inputHeight - cornerKernelH, 0},
-                                          /*ends=*/{0, 0, inputHeight, cornerKernelW}, cornerKernelAttr,
+        cornerKernelAttr = getIntArrayAttr(ctx, ArrayRef({lastWindowH, cornerKernelW}));
+        inputs.push_back(createSubAvgPool(origOp, rewriter, /*begins=*/{0, 0, lastWindowBeginH, 0},
+                                          /*ends=*/{0, 0, lastWindowEndH, cornerKernelW}, cornerKernelAttr,
                                           cornerStridesAttr, "bottom_left"));
         staticOffsets.push_back({0, 0, (outputHeight - 1), 0});
     }
@@ -194,12 +202,9 @@ mlir::LogicalResult AveragePoolRewriter::matchAndRewrite(IE::AvgPoolOp origOp, m
 
     nestLog.trace("Create SubAvgPool operation for right side");
     if (padsEnd[Dims4D::PadsEnd::Right.ind()] != 0) {
-        auto beginLocalW =
-                (outputWidth - 1) * origStrides[Dims4D::Strides::X.ind()] - padsBegin[Dims4D::PadsBegin::Left.ind()];
-        verticalKernelW = inputWidth - beginLocalW;
-        verticalKernelAttr = getIntArrayAttr(ctx, ArrayRef({verticalKernelH, verticalKernelW}));
-        inputs.push_back(createSubAvgPool(origOp, rewriter, /*begins=*/{0, 0, beginH, beginLocalW},
-                                          /*ends=*/{0, 0, inputHeight, inputWidth}, verticalKernelAttr,
+        verticalKernelAttr = getIntArrayAttr(ctx, ArrayRef({verticalKernelH, lastWindowW}));
+        inputs.push_back(createSubAvgPool(origOp, rewriter, /*begins=*/{0, 0, beginH, lastWindowBeginW},
+                                          /*ends=*/{0, 0, inputHeight, lastWindowEndW}, verticalKernelAttr,
                                           verticalStridesAttr, "right"));
         staticOffsets.push_back({0, 0, padsBegin[Dims4D::PadsBegin::Top.ind()] == 0 ? 0 : 1, (outputWidth - 1)});
     }
@@ -220,11 +225,10 @@ mlir::LogicalResult AveragePoolRewriter::matchAndRewrite(IE::AvgPoolOp origOp, m
     }
 
     nestLog.trace("Create SubAvgPool operation for bottom side");
-    horizontalKernelH = kernelHeight - padsEnd[Dims4D::PadsEnd::Bottom.ind()];
-    horizontalKernelAttr = getIntArrayAttr(ctx, ArrayRef({horizontalKernelH, horizontalKernelW}));
+    horizontalKernelAttr = getIntArrayAttr(ctx, ArrayRef({lastWindowH, horizontalKernelW}));
     if (padsEnd[Dims4D::PadsEnd::Bottom.ind()] != 0) {
-        inputs.push_back(createSubAvgPool(origOp, rewriter, /*begins=*/{0, 0, inputHeight - horizontalKernelH, beginW},
-                                          /*ends=*/{0, 0, inputHeight, inputWidth}, horizontalKernelAttr,
+        inputs.push_back(createSubAvgPool(origOp, rewriter, /*begins=*/{0, 0, lastWindowBeginH, beginW},
+                                          /*ends=*/{0, 0, lastWindowEndH, inputWidth}, horizontalKernelAttr,
                                           horizontalStridesAttr, "bottom"));
         staticOffsets.push_back({0, 0, (outputHeight - 1), padsBegin[Dims4D::PadsBegin::Left.ind()] == 0 ? 0 : 1});
     }
