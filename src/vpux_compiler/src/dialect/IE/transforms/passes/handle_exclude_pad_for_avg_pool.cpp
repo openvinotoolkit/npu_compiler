@@ -197,7 +197,7 @@ mlir::LogicalResult AveragePoolRewriter::matchAndRewrite(IE::AvgPoolOp origOp, m
         inputs.push_back(createSubAvgPool(origOp, rewriter, /*begins=*/{0, 0, beginH, 0},
                                           /*ends=*/{0, 0, inputHeight, verticalKernelW}, verticalKernelAttr,
                                           verticalStridesAttr, "left"));
-        staticOffsets.push_back({0, 0, 1, 0});
+        staticOffsets.push_back({0, 0, padsBegin[Dims4D::PadsBegin::Top.ind()] == 0 ? 0 : 1, 0});
     }
 
     nestLog.trace("Create SubAvgPool operation for right side");
