@@ -482,8 +482,16 @@ void GroupConvLayerConverter::reshapeForGroupConv(IE::GroupConvolutionOp groupCo
     targetConstShape[Dims4D::Filter::OC] = group;
     auto newFilter = IE::createBroadcast(rewriter, takeOpLoc(groupConvOp, "filter"), filter, targetConstShape);
 
+    // The bias is per output channel, so it has to follow N into C as well.
+    mlir::Value newBias = groupConvOp.getBias();
+    if (newBias != nullptr) {
+        auto targetBiasShape = Shape(getShape(newBias));
+        targetBiasShape[Dims4D::Act::C] = group;
+        newBias = IE::createBroadcast(rewriter, takeOpLoc(groupConvOp, "bias"), newBias, targetBiasShape);
+    }
+
     auto newGroupConvOp = IE::GroupConvolutionOp::create(
-            rewriter, groupConvOp->getLoc(), inShapeCast.getResult(), newFilter, groupConvOp.getBias(),
+            rewriter, groupConvOp->getLoc(), inShapeCast.getResult(), newFilter, newBias,
             groupConvOp.getStridesAttr(), groupConvOp.getPadsBeginAttr(), groupConvOp.getPadsEndAttr(),
             groupConvOp.getDilationsAttr(), getIntAttr(ctx, group), groupConvOp.getPostOpAttr(),
             groupConvOp.getClampAttr(), groupConvOp.getOutputPaddingAttr(), groupConvOp.getInputPaddingAttr());
