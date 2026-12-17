@@ -363,3 +363,132 @@ func.func @HandleExcludePadForAvgPoolPadWithZeroAndLargeKernelCase(%arg0 : tenso
 
     // CHECK:       return [[AVGPOOL]]
 }
+
+// -----
+
+// Even input height/width with stride 2: the last output row/column does not reach the end padding,
+// so the bottom/right windows must cover the full kernel (3 rows/columns), not kernel - pads_end.
+// CHECK-LABEL: @HandleExcludePadForAvgPoolEndPadNotReached
+func.func @HandleExcludePadForAvgPoolEndPadNotReached(%arg0 : tensor<1x16x12x12xf16>) -> (tensor<1x16x6x6xf16>) {
+    %0 = IE.AvgPool(%arg0) {
+        exclude_pads,
+        kernel_size = [3, 3],
+        pads_begin = [1, 1],
+        pads_end = [1, 1],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [2, 2]
+    } : tensor<1x16x12x12xf16> -> tensor<1x16x6x6xf16>
+    return %0 : tensor<1x16x6x6xf16>
+
+    //CHECK:        [[SLICE_CENTER:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 1, 1]
+    //CHECK-SAME:   ends_attr = [0, 0, 12, 12]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x11x11xf16>
+    //CHECK:        [[POOL_CENTER:%.+]] = IE.AvgPool([[SLICE_CENTER]])
+    //CHECK-SAME:   {kernel_size = [3, 3], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [2, 2]} : tensor<1x16x11x11xf16> -> tensor<1x16x5x5xf16>
+
+    //CHECK:        [[SLICE_TOP_LEFT:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 0, 0]
+    //CHECK-SAME:   ends_attr = [0, 0, 2, 2]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x2x2xf16>
+    //CHECK:        [[POOL_TOP_LEFT:%.+]] = IE.AvgPool([[SLICE_TOP_LEFT]])
+    //CHECK-SAME:   {kernel_size = [2, 2], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [1, 1]} : tensor<1x16x2x2xf16> -> tensor<1x16x1x1xf16>
+
+    //CHECK:        [[SLICE_TOP_RIGHT:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 0, 9]
+    //CHECK-SAME:   ends_attr = [0, 0, 2, 12]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x2x3xf16>
+    //CHECK:        [[POOL_TOP_RIGHT:%.+]] = IE.AvgPool([[SLICE_TOP_RIGHT]])
+    //CHECK-SAME:   {kernel_size = [2, 3], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [1, 1]} : tensor<1x16x2x3xf16> -> tensor<1x16x1x1xf16>
+
+    //CHECK:        [[SLICE_BOTTOM_RIGHT:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 9, 9]
+    //CHECK-SAME:   ends_attr = [0, 0, 12, 12]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x3x3xf16>
+    //CHECK:        [[POOL_BOTTOM_RIGHT:%.+]] = IE.AvgPool([[SLICE_BOTTOM_RIGHT]])
+    //CHECK-SAME:   {kernel_size = [3, 3], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [1, 1]} : tensor<1x16x3x3xf16> -> tensor<1x16x1x1xf16>
+
+    //CHECK:        [[SLICE_BOTTOM_LEFT:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 9, 0]
+    //CHECK-SAME:   ends_attr = [0, 0, 12, 2]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x3x2xf16>
+    //CHECK:        [[POOL_BOTTOM_LEFT:%.+]] = IE.AvgPool([[SLICE_BOTTOM_LEFT]])
+    //CHECK-SAME:   {kernel_size = [3, 2], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [1, 1]} : tensor<1x16x3x2xf16> -> tensor<1x16x1x1xf16>
+
+    //CHECK:        [[SLICE_LEFT:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 1, 0]
+    //CHECK-SAME:   ends_attr = [0, 0, 12, 2]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x11x2xf16>
+    //CHECK:        [[POOL_LEFT:%.+]] = IE.AvgPool([[SLICE_LEFT]])
+    //CHECK-SAME:   {kernel_size = [3, 2], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [2, 1]} : tensor<1x16x11x2xf16> -> tensor<1x16x5x1xf16>
+
+    //CHECK:        [[SLICE_RIGHT:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 1, 9]
+    //CHECK-SAME:   ends_attr = [0, 0, 12, 12]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x11x3xf16>
+    //CHECK:        [[POOL_RIGHT:%.+]] = IE.AvgPool([[SLICE_RIGHT]])
+    //CHECK-SAME:   {kernel_size = [3, 3], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [2, 1]} : tensor<1x16x11x3xf16> -> tensor<1x16x5x1xf16>
+
+    //CHECK:        [[SLICE_TOP:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 0, 1]
+    //CHECK-SAME:   ends_attr = [0, 0, 2, 12]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x2x11xf16>
+    //CHECK:        [[POOL_TOP:%.+]] = IE.AvgPool([[SLICE_TOP]])
+    //CHECK-SAME:   {kernel_size = [2, 3], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [1, 2]} : tensor<1x16x2x11xf16> -> tensor<1x16x1x5xf16>
+
+    //CHECK:        [[SLICE_BOTTOM:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 9, 1]
+    //CHECK-SAME:   ends_attr = [0, 0, 12, 12]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x3x11xf16>
+    //CHECK:        [[POOL_BOTTOM:%.+]] = IE.AvgPool([[SLICE_BOTTOM]])
+    //CHECK-SAME:   {kernel_size = [3, 3], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [1, 2]} : tensor<1x16x3x11xf16> -> tensor<1x16x1x5xf16>
+
+    //CHECK:        [[CONCAT:%.+]] = IE.Concat([[POOL_CENTER]], [[POOL_TOP_LEFT]], [[POOL_TOP_RIGHT]], [[POOL_BOTTOM_RIGHT]], [[POOL_BOTTOM_LEFT]], [[POOL_LEFT]], [[POOL_RIGHT]], [[POOL_TOP]], [[POOL_BOTTOM]])
+    //CHECK-SAME{LITERAL}:      {static_offsets = [[0, 0, 1, 1], [0, 0, 0, 0], [0, 0, 0, 5], [0, 0, 5, 5], [0, 0, 5, 0], [0, 0, 1, 0], [0, 0, 1, 5], [0, 0, 0, 1], [0, 0, 5, 1]]}
+    //CHECK-SAME:   : tensor<1x16x5x5xf16>, tensor<1x16x1x1xf16>, tensor<1x16x1x1xf16>, tensor<1x16x1x1xf16>, tensor<1x16x1x1xf16>, tensor<1x16x5x1xf16>, tensor<1x16x5x1xf16>, tensor<1x16x1x5xf16>, tensor<1x16x1x5xf16> -> tensor<1x16x6x6xf16>
+
+    // CHECK:       return [[CONCAT]]
+}
+
+// -----
+
+// Padding on W only: the left side must start at output row 0, not row 1.
+// CHECK-LABEL: @HandleExcludePadForAvgPoolPadOnWidthOnly
+func.func @HandleExcludePadForAvgPoolPadOnWidthOnly(%arg0 : tensor<1x16x12x12xf16>) -> (tensor<1x16x5x6xf16>) {
+    %0 = IE.AvgPool(%arg0) {
+        exclude_pads,
+        kernel_size = [3, 3],
+        pads_begin = [0, 1],
+        pads_end = [0, 1],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [2, 2]
+    } : tensor<1x16x12x12xf16> -> tensor<1x16x5x6xf16>
+    return %0 : tensor<1x16x5x6xf16>
+
+    //CHECK:        [[SLICE_CENTER:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 0, 1]
+    //CHECK-SAME:   ends_attr = [0, 0, 12, 12]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x12x11xf16>
+    //CHECK:        [[POOL_CENTER:%.+]] = IE.AvgPool([[SLICE_CENTER]])
+    //CHECK-SAME:   {kernel_size = [3, 3], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [2, 2]} : tensor<1x16x12x11xf16> -> tensor<1x16x5x5xf16>
+
+    //CHECK:        [[SLICE_LEFT:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 0, 0]
+    //CHECK-SAME:   ends_attr = [0, 0, 12, 2]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x12x2xf16>
+    //CHECK:        [[POOL_LEFT:%.+]] = IE.AvgPool([[SLICE_LEFT]])
+    //CHECK-SAME:   {kernel_size = [3, 2], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [2, 1]} : tensor<1x16x12x2xf16> -> tensor<1x16x5x1xf16>
+
+    //CHECK:        [[SLICE_RIGHT:%.+]] = IE.StridedSlice({{[^:]+}})
+    //CHECK-SAME:   begins_attr = [0, 0, 0, 9]
+    //CHECK-SAME:   ends_attr = [0, 0, 12, 12]
+    //CHECK-SAME:   : tensor<1x16x12x12xf16> -> tensor<1x16x12x3xf16>
+    //CHECK:        [[POOL_RIGHT:%.+]] = IE.AvgPool([[SLICE_RIGHT]])
+    //CHECK-SAME:   {kernel_size = [3, 3], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [2, 1]} : tensor<1x16x12x3xf16> -> tensor<1x16x5x1xf16>
+
+    //CHECK:        [[CONCAT:%.+]] = IE.Concat([[POOL_CENTER]], [[POOL_LEFT]], [[POOL_RIGHT]])
+    //CHECK-SAME{LITERAL}:      {static_offsets = [[0, 0, 0, 1], [0, 0, 0, 0], [0, 0, 0, 5]]}
+    //CHECK-SAME:   : tensor<1x16x5x5xf16>, tensor<1x16x5x1xf16>, tensor<1x16x5x1xf16> -> tensor<1x16x5x6xf16>
+
+    // CHECK:       return [[CONCAT]]
+}
