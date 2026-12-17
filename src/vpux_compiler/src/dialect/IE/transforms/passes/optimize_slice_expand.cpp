@@ -1606,6 +1606,18 @@ mlir::LogicalResult IE::OptimizeSliceConcatExpandWithViewLikeOps::matchAndRewrit
         return mlir::failure();
     }
 
+    // The view-like chains between the slices and the concat may contain QuantizeCast ops, so the slice results
+    // can have different element types (e.g. 'ui8' and '!quant.uniform<u8:f16, ...>') even though the original
+    // concat inputs are aligned. A concat of such values is illegal, so skip this case.
+    const auto firstElemType = mlir::cast<vpux::NDTypeInterface>(newInputValues.front().getType()).getElementType();
+    const auto hasSameElemType = llvm::all_of(newInputValues, [&](mlir::Value value) {
+        return mlir::cast<vpux::NDTypeInterface>(value.getType()).getElementType() == firstElemType;
+    });
+    if (!hasSameElemType) {
+        _log.trace("Slice outputs before the view-like ops at '{0}' have different element types", concatOp->getLoc());
+        return mlir::failure();
+    }
+
     // Check the compatibility between the concat output and the expand input.
     // ExpandAxis should be the highest dim and that the corresponding size remains unchanged through view-like ops.
     auto expandInShape = getShape(expandOp.getInput());

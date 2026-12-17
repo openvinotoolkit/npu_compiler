@@ -1868,6 +1868,81 @@ func.func @OptimizeSliceConcatExpandThroughViewLikeOpsInsertShapeCastQuantCast(%
 
 // -----
 
+!qElemType = !quant.uniform<u8:f16, 0.01>
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
+// The slices see different element types ('ui8' and '!qElemType') because one branch has a QuantizeCast
+// between the Slice and the Concat. Concatenating the slice sources directly would be illegal.
+
+// CHECK-LABEL: @NotOptimizeSliceConcatExpandThroughViewLikeOpsMisalignedElemTypes
+// CHECK-SAME:  ([[INPUT0:%.+]]: tensor<1x64x580x1xui8, {order = #NHWC}>, [[INPUT1:%.+]]: tensor<1x64x580x1x!qElemType, {order = #NHWC}>)
+func.func @NotOptimizeSliceConcatExpandThroughViewLikeOpsMisalignedElemTypes(%arg0: tensor<1x64x580x1xui8, {order = #NHWC}>, %arg1: tensor<1x64x580x1x!qElemType, {order = #NHWC}>) -> tensor<1x64x580x2x!qElemType, {order = #NHWC}> {
+   %0 = IE.Slice %arg0 [0, 0, 0, 0] [1, 64, 577, 1] : tensor<1x64x580x1xui8, {order = #NHWC}> to tensor<1x64x577x1xui8, {order = #NHWC}>
+   %1 = IE.QuantizeCast(%0) {dstElemType = !qElemType} : tensor<1x64x577x1xui8, {order = #NHWC}> -> tensor<1x64x577x1x!qElemType, {order = #NHWC}>
+   %2 = IE.PermuteCast(%1) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x64x577x1x!qElemType, {order = #NHWC}> -> tensor<1x577x1x64x!qElemType>
+
+   %3 = IE.Slice %arg1 [0, 0, 0, 0] [1, 64, 577, 1] : tensor<1x64x580x1x!qElemType, {order = #NHWC}> to tensor<1x64x577x1x!qElemType, {order = #NHWC}>
+   %4 = IE.PermuteCast(%3) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x64x577x1x!qElemType, {order = #NHWC}> -> tensor<1x577x1x64x!qElemType>
+
+   %5 = IE.Concat(%2, %4) {static_offsets = [[0, 0, 0, 0], [0, 0, 1, 0]]} : tensor<1x577x1x64x!qElemType>, tensor<1x577x1x64x!qElemType> -> tensor<1x577x2x64x!qElemType>
+   %6 = IE.PermuteCast(%5) {dst_order = #NHWC, mem_perm = #NCHW} : tensor<1x577x2x64x!qElemType> -> tensor<1x64x577x2x!qElemType, {order = #NHWC}>
+   %7 = IE.Expand(%6) {pads_begin = [0, 0, 0, 0], pads_end = [0, 0, 3, 0]} : tensor<1x64x577x2x!qElemType, {order = #NHWC}> -> tensor<1x64x580x2x!qElemType, {order = #NHWC}>
+
+   return %7 : tensor<1x64x580x2x!qElemType, {order = #NHWC}>
+
+   // CHECK:               [[SLICE0:%.+]] = IE.Slice [[INPUT0]] [0, 0, 0, 0] [1, 64, 577, 1] : tensor<1x64x580x1xui8, {order = #NHWC}> to tensor<1x64x577x1xui8, {order = #NHWC}>
+   // CHECK:               [[QUANTCAST0:%.+]] = IE.QuantizeCast([[SLICE0]]) {dstElemType = !qElemType} : tensor<1x64x577x1xui8, {order = #NHWC}> -> tensor<1x64x577x1x!qElemType, {order = #NHWC}>
+   // CHECK:               [[PERMUTECAST0:%.+]] = IE.PermuteCast([[QUANTCAST0]]) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x64x577x1x!qElemType, {order = #NHWC}> -> tensor<1x577x1x64x!qElemType>
+   // CHECK:               [[SLICE1:%.+]] = IE.Slice [[INPUT1]] [0, 0, 0, 0] [1, 64, 577, 1] : tensor<1x64x580x1x!qElemType, {order = #NHWC}> to tensor<1x64x577x1x!qElemType, {order = #NHWC}>
+   // CHECK:               [[PERMUTECAST1:%.+]] = IE.PermuteCast([[SLICE1]]) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x64x577x1x!qElemType, {order = #NHWC}> -> tensor<1x577x1x64x!qElemType>
+   // CHECK:               [[CONCAT:%.+]] = IE.Concat([[PERMUTECAST0]], [[PERMUTECAST1]])
+   // CHECK-SAME{LITERAL}:    {static_offsets = [[0, 0, 0, 0], [0, 0, 1, 0]]} : tensor<1x577x1x64x!qElemType>, tensor<1x577x1x64x!qElemType> -> tensor<1x577x2x64x!qElemType>
+   // CHECK:               [[PERMUTECAST2:%.+]] = IE.PermuteCast([[CONCAT]]) {dst_order = #NHWC, mem_perm = #NCHW} : tensor<1x577x2x64x!qElemType> -> tensor<1x64x577x2x!qElemType, {order = #NHWC}>
+   // CHECK:               [[EXPAND:%.+]] = IE.Expand([[PERMUTECAST2]]) {pads_begin = [0, 0, 0, 0], pads_end = [0, 0, 3, 0]} : tensor<1x64x577x2x!qElemType, {order = #NHWC}> -> tensor<1x64x580x2x!qElemType, {order = #NHWC}>
+   // CHECK:               return [[EXPAND]]
+}
+
+// -----
+
+!qElemType = !quant.uniform<u8:f16, 0.01>
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
+// Same as above, but the sliced axis is padded from 24 to the next multiple of 16 (32).
+
+// CHECK-LABEL: @NotOptimizeSliceConcatExpandThroughViewLikeOpsMisalignedElemTypesPadToNextMultipleOf16
+// CHECK-SAME:  ([[INPUT0:%.+]]: tensor<1x64x32x1xui8, {order = #NHWC}>, [[INPUT1:%.+]]: tensor<1x64x32x1x!qElemType, {order = #NHWC}>)
+func.func @NotOptimizeSliceConcatExpandThroughViewLikeOpsMisalignedElemTypesPadToNextMultipleOf16(%arg0: tensor<1x64x32x1xui8, {order = #NHWC}>, %arg1: tensor<1x64x32x1x!qElemType, {order = #NHWC}>) -> tensor<1x64x32x2x!qElemType, {order = #NHWC}> {
+   %0 = IE.Slice %arg0 [0, 0, 0, 0] [1, 64, 24, 1] : tensor<1x64x32x1xui8, {order = #NHWC}> to tensor<1x64x24x1xui8, {order = #NHWC}>
+   %1 = IE.QuantizeCast(%0) {dstElemType = !qElemType} : tensor<1x64x24x1xui8, {order = #NHWC}> -> tensor<1x64x24x1x!qElemType, {order = #NHWC}>
+   %2 = IE.PermuteCast(%1) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x64x24x1x!qElemType, {order = #NHWC}> -> tensor<1x24x1x64x!qElemType>
+
+   %3 = IE.Slice %arg1 [0, 0, 0, 0] [1, 64, 24, 1] : tensor<1x64x32x1x!qElemType, {order = #NHWC}> to tensor<1x64x24x1x!qElemType, {order = #NHWC}>
+   %4 = IE.PermuteCast(%3) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x64x24x1x!qElemType, {order = #NHWC}> -> tensor<1x24x1x64x!qElemType>
+
+   %5 = IE.Concat(%2, %4) {static_offsets = [[0, 0, 0, 0], [0, 0, 1, 0]]} : tensor<1x24x1x64x!qElemType>, tensor<1x24x1x64x!qElemType> -> tensor<1x24x2x64x!qElemType>
+   %6 = IE.PermuteCast(%5) {dst_order = #NHWC, mem_perm = #NCHW} : tensor<1x24x2x64x!qElemType> -> tensor<1x64x24x2x!qElemType, {order = #NHWC}>
+   %7 = IE.Expand(%6) {pads_begin = [0, 0, 0, 0], pads_end = [0, 0, 8, 0]} : tensor<1x64x24x2x!qElemType, {order = #NHWC}> -> tensor<1x64x32x2x!qElemType, {order = #NHWC}>
+
+   return %7 : tensor<1x64x32x2x!qElemType, {order = #NHWC}>
+
+   // CHECK:               [[SLICE0:%.+]] = IE.Slice [[INPUT0]] [0, 0, 0, 0] [1, 64, 24, 1] : tensor<1x64x32x1xui8, {order = #NHWC}> to tensor<1x64x24x1xui8, {order = #NHWC}>
+   // CHECK:               [[QUANTCAST0:%.+]] = IE.QuantizeCast([[SLICE0]]) {dstElemType = !qElemType} : tensor<1x64x24x1xui8, {order = #NHWC}> -> tensor<1x64x24x1x!qElemType, {order = #NHWC}>
+   // CHECK:               [[PERMUTECAST0:%.+]] = IE.PermuteCast([[QUANTCAST0]]) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x64x24x1x!qElemType, {order = #NHWC}> -> tensor<1x24x1x64x!qElemType>
+   // CHECK:               [[SLICE1:%.+]] = IE.Slice [[INPUT1]] [0, 0, 0, 0] [1, 64, 24, 1] : tensor<1x64x32x1x!qElemType, {order = #NHWC}> to tensor<1x64x24x1x!qElemType, {order = #NHWC}>
+   // CHECK:               [[PERMUTECAST1:%.+]] = IE.PermuteCast([[SLICE1]]) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x64x24x1x!qElemType, {order = #NHWC}> -> tensor<1x24x1x64x!qElemType>
+   // CHECK:               [[CONCAT:%.+]] = IE.Concat([[PERMUTECAST0]], [[PERMUTECAST1]])
+   // CHECK-SAME{LITERAL}:    {static_offsets = [[0, 0, 0, 0], [0, 0, 1, 0]]} : tensor<1x24x1x64x!qElemType>, tensor<1x24x1x64x!qElemType> -> tensor<1x24x2x64x!qElemType>
+   // CHECK:               [[PERMUTECAST2:%.+]] = IE.PermuteCast([[CONCAT]]) {dst_order = #NHWC, mem_perm = #NCHW} : tensor<1x24x2x64x!qElemType> -> tensor<1x64x24x2x!qElemType, {order = #NHWC}>
+   // CHECK:               [[EXPAND:%.+]] = IE.Expand([[PERMUTECAST2]]) {pads_begin = [0, 0, 0, 0], pads_end = [0, 0, 8, 0]} : tensor<1x64x24x2x!qElemType, {order = #NHWC}> -> tensor<1x64x32x2x!qElemType, {order = #NHWC}>
+   // CHECK:               return [[EXPAND]]
+}
+
+// -----
+
 // CHECK-LABEL: @NotOptimizeSliceConcatExpandThroughViewLikeOpsIncompatibleSliceConcat
 // CHECK-SAME:  ([[INPUT0:%.+]]: tensor<580x64x1x1xf16>, [[INPUT1:%.+]]: tensor<580x64x1x1xf16>, [[INPUT2:%.+]]: tensor<580x64x1x1xf16>)
 func.func @NotOptimizeSliceConcatExpandThroughViewLikeOpsIncompatibleSliceConcat(%arg0: tensor<580x64x1x1xf16>, %arg1: tensor<580x64x1x1xf16>, %arg2: tensor<580x64x1x1xf16>) -> tensor<580x32x2x3xf16> {
