@@ -309,7 +309,7 @@ std::optional<TemporalTilingInfo> TemporalTilingDriver::getBestTilingStrategy(
         return std::nullopt;
     }
 
-    auto& cache = VPU::getGlobalOpTilingCache();
+    auto& cache = VPU::getOpTilingCache(op->getContext());
     auto baseHash = cache.calculateOpHash(op);
     // Include output distribution mode in hash to avoid cache collisions between
     // ops with identical shapes/attrs but different consumer graphs that produce

@@ -5,6 +5,7 @@
 
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_utils.hpp"
 #include <mlir/Support/LLVM.h>
+#include <set>
 #include "vpux/compiler/dialect/VPU/utils/distributed_tensor_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/multi_cluster_strategy_utils.hpp"
@@ -15,9 +16,9 @@
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_config.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_scheduler_interface.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_scheduling_factory.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vf_axis_increment.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vf_scenario_cost_calculator.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vertical_fusion_algorithm.hpp"
-#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vertical_fusion_axis_increment.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vertical_fusion_utils.hpp"
 #include "vpux/compiler/dialect/config/IR/resources.hpp"
 #include "vpux/compiler/utils/attributes.hpp"
@@ -26,6 +27,8 @@
 #include "vpux/utils/core/error.hpp"
 #include "vpux/utils/core/numeric.hpp"
 #include "vpux/utils/profiling/reports/api.hpp"
+
+#include <llvm/ADT/STLExtras.h>
 
 namespace vpux::VPU::VF::v2 {
 
@@ -292,14 +295,18 @@ mlir::FailureOr<TilingStorage> calculateTilingRegions(VFConfig& config, ArrayRef
 
     // disable alignment for performance optimizations to let cost model decide
     // if VF with less strict alignment is better with isolated operation with additional alignment requirements
-    const auto tiles = fillDividedTiles(config.getOutputs().back(), config.getVFOperations().getArrayRef(), strategy,
-                                        outputShape, dynAlignmentFunction,
-                                        /*enableSWOptimizationAlignment=*/false);
+    auto* lastOp = config.getOutputs().back();
+    const auto tiles =
+            requiresTemporaryBuffer(lastOp, tilingStrategy)
+                    ? fillReductionTiles(lastOp, config.getVFOperations().getArrayRef(), strategy, dynAlignmentFunction)
+                    : fillDividedTiles(lastOp, config.getVFOperations().getArrayRef(), strategy, outputShape,
+                                       dynAlignmentFunction,
+                                       /*enableSWOptimizationAlignment=*/false);
     if (mlir::failed(tiles)) {
         return mlir::failure();
     }
 
-    return calculateTilingRegions(config.getOutputs().back(), tiles.value(), log, opStorage, config.getVFOperations(),
+    return calculateTilingRegions(lastOp, tiles.value(), log, opStorage, config.getVFOperations(),
                                   enableOutputTileAdjustmentForSW);
 }
 
@@ -319,7 +326,7 @@ mlir::FailureOr<SmallVector<int64_t>> getValidTilingStrategyFromRange(
         return closeToUpperLimit ? value >= lowerLimit : value <= upperLimit;
     };
 
-    auto axisIncrement = VPU::getVFAxisIncrement(tilingAxis);
+    auto axisIncrement = getVFAxisIncrement(tilingAxis);
     VPUX_THROW_WHEN(axisIncrement == nullptr, "Cannot get functions to get values for axis {0}", tilingAxis);
 
     SmallVector<int64_t> dimValues;
@@ -550,6 +557,391 @@ VFSplit getVFTilingSplit(ArrayRef<int64_t> tilingStrategy) {
     }
 
     return vfSplit;
+}
+
+std::optional<SmallVector<int64_t>> getVFTilingStrategy(VFConfig& config,
+                                                        const TilingOperationStorage::UPtr& tilingInfo) {
+    if (tilingInfo == nullptr || config.getOutputs().empty()) {
+        return std::nullopt;
+    }
+    const auto& opTiling = tilingInfo->getRef(config.getOutputs().back(), 0);
+    VPUX_THROW_UNLESS(opTiling.has_value(), "Can not find tiling info for op '{0}'",
+                      config.getOutputs().back()->getLoc());
+    const auto& opTilingValue = opTiling.value().get();
+    const auto& tilingAxis = opTilingValue.second.axis;
+    if (tilingAxis.empty()) {
+        return std::nullopt;
+    }
+    const auto allEqualOne = llvm::all_of(tilingAxis, [](auto tilesPerDim) {
+        return tilesPerDim == 1;
+    });
+    if (allEqualOne) {
+        return std::nullopt;
+    }
+
+    return SmallVector<int64_t>(tilingAxis.raw());
+}
+
+std::optional<TwoDimTilingWithOneFusionDimInfo> getTwoDimTilingWithOneFusionDimInfo(
+        VFConfig& config, const std::optional<SmallVector<int64_t>>& tilingStrategy) {
+    if (!tilingStrategy.has_value()) {
+        return std::nullopt;
+    }
+
+    const auto split = getVFTilingSplit(tilingStrategy.value());
+    if (split.size() != 2) {
+        return std::nullopt;
+    }
+
+    const auto numVFOps = config.getVFOperations().size();
+    std::optional<Dim> fusionDim;
+    std::optional<Dim> nonFusionDim;
+    for (const auto& tiledDim : split) {
+        if (buildOpDimMap(config, tiledDim.first).size() == numVFOps) {
+            if (fusionDim.has_value()) {
+                return std::nullopt;
+            }
+            fusionDim = tiledDim.first;
+        } else {
+            nonFusionDim = tiledDim.first;
+        }
+    }
+
+    if (!fusionDim.has_value() || !nonFusionDim.has_value()) {
+        return std::nullopt;
+    }
+
+    return TwoDimTilingWithOneFusionDimInfo{fusionDim.value(), nonFusionDim.value()};
+}
+
+namespace {
+
+mlir::Value getBufferRoot(mlir::Value value) {
+    // Pure views and in-place results do not allocate independent buffers. Use their source value as the key so
+    // producer results, consumer operands, and aliases contribute one allocation to the slab working set.
+    while (auto* definingOp = value.getDefiningOp()) {
+        const auto isInplace = definingOp->getAttrOfType<mlir::BoolAttr>(isInPlace);
+        if ((!VPU::isPureViewOp(definingOp) && (isInplace == nullptr || !isInplace.getValue())) ||
+            definingOp->getNumOperands() == 0) {
+            break;
+        }
+        value = definingOp->getOperand(0);
+    }
+    return value;
+}
+
+std::optional<bool> isOperandSharedInSlab(const TilingOperationStorage::UPtr& tilingInfo, mlir::Operation* operation,
+                                          size_t operandIndex, const VFTileSlab& slab) {
+    std::optional<TileInfo> referenceTile;
+    for (const auto tileIndex : slab) {
+        const auto& opTiling = tilingInfo->getRef(operation, tileIndex);
+        if (!opTiling.has_value() || operandIndex >= opTiling->get().first.tiles.size()) {
+            return std::nullopt;
+        }
+        const auto& operandTile = opTiling->get().first.tiles[operandIndex];
+        if (!referenceTile.has_value()) {
+            referenceTile = operandTile;
+        } else if (referenceTile.value() != operandTile) {
+            return false;
+        }
+    }
+    return referenceTile.has_value();
+}
+
+std::optional<bool> isResultSharedInSlab(const TilingOperationStorage::UPtr& tilingInfo, mlir::Operation* operation,
+                                         const VFTileSlab& slab) {
+    std::optional<TileInfo> referenceTile;
+    for (const auto tileIndex : slab) {
+        const auto& opTiling = tilingInfo->getRef(operation, tileIndex);
+        if (!opTiling.has_value()) {
+            return std::nullopt;
+        }
+        const auto& resultTile = opTiling->get().second;
+        if (!referenceTile.has_value()) {
+            referenceTile = resultTile;
+        } else if (referenceTile.value() != resultTile) {
+            return false;
+        }
+    }
+    return referenceTile.has_value();
+}
+
+struct BufferUsage {
+    Byte size = Byte(0);
+    bool shared = true;
+    bool externalInput = false;
+    bool externalOutput = false;
+    bool memoryStepOutput = false;
+};
+
+bool isMemoryStepOutput(mlir::Value value, ArrayRef<mlir::Operation*> memoryOperations) {
+    SmallVector<mlir::Value> valuesToCheck{value};
+    llvm::DenseSet<mlir::Value> visitedValues;
+    while (!valuesToCheck.empty()) {
+        const auto currentValue = valuesToCheck.pop_back_val();
+        if (!visitedValues.insert(currentValue).second) {
+            continue;
+        }
+        for (auto* user : currentValue.getUsers()) {
+            if (llvm::is_contained(memoryOperations, user)) {
+                continue;
+            }
+            if (!VPU::isPureViewOp(user)) {
+                return true;
+            }
+            valuesToCheck.append(user->getResults().begin(), user->getResults().end());
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+std::optional<SmallVector<VFTileSlab>> getVFTileSlabs(
+        VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
+        const TwoDimTilingWithOneFusionDimInfo& twoDimTilingWithOneFusionDim) {
+    if (tilingInfo == nullptr || config.getOutputs().empty()) {
+        return std::nullopt;
+    }
+
+    auto* outputOperation = config.getOutputs().back();
+    const auto outputTilings = tilingInfo->getAll().find(outputOperation);
+    if (outputTilings == tilingInfo->getAll().end()) {
+        return std::nullopt;
+    }
+
+    std::map<int64_t, SmallVector<std::pair<int64_t, size_t>>> groupedTiles;
+    for (const auto& [tileIndex, tiling] : outputTilings->second) {
+        const auto& offsets = tiling.second.offsets;
+        if (checked_cast<size_t>(twoDimTilingWithOneFusionDim.fusionDim.ind()) >= offsets.size() ||
+            checked_cast<size_t>(twoDimTilingWithOneFusionDim.nonFusionDim.ind()) >= offsets.size()) {
+            return std::nullopt;
+        }
+        groupedTiles[offsets[twoDimTilingWithOneFusionDim.fusionDim]].emplace_back(
+                offsets[twoDimTilingWithOneFusionDim.nonFusionDim], tileIndex);
+    }
+
+    SmallVector<VFTileSlab> slabs;
+    slabs.reserve(groupedTiles.size());
+    for (auto& [_, tiles] : groupedTiles) {
+        llvm::sort(tiles);
+        VFTileSlab slab;
+        slab.reserve(tiles.size());
+        llvm::transform(tiles, std::back_inserter(slab), [](const auto& tile) {
+            return tile.second;
+        });
+        slabs.push_back(std::move(slab));
+    }
+    return slabs;
+}
+
+std::optional<VFTileSlab> getVFTileMemorySlab(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
+                                              ArrayRef<int64_t> tilingStrategy) {
+    if (tilingInfo == nullptr || config.getOutputs().empty()) {
+        return std::nullopt;
+    }
+
+    constexpr size_t tileIndex = 0;
+    const auto optionalTilingStrategy = SmallVector<int64_t>(tilingStrategy.begin(), tilingStrategy.end());
+    const auto twoDimTilingWithOneFusionDim = getTwoDimTilingWithOneFusionDimInfo(config, optionalTilingStrategy);
+    if (!twoDimTilingWithOneFusionDim.has_value()) {
+        return std::nullopt;
+    }
+    auto* outputOperation = config.getOutputs().back();
+    const auto outputTilings = tilingInfo->getAll().find(outputOperation);
+    if (outputTilings == tilingInfo->getAll().end()) {
+        return std::nullopt;
+    }
+    const auto referenceTile = tilingInfo->getRef(outputOperation, tileIndex);
+    const auto fusionDim = twoDimTilingWithOneFusionDim->fusionDim;
+    const auto nonFusionDim = twoDimTilingWithOneFusionDim->nonFusionDim;
+    const auto hasValidOffsets = [&](const TileInfo& tile) {
+        return checked_cast<size_t>(fusionDim.ind()) < tile.offsets.size() &&
+               checked_cast<size_t>(nonFusionDim.ind()) < tile.offsets.size();
+    };
+    if (!referenceTile.has_value() || !hasValidOffsets(referenceTile->get().second)) {
+        return std::nullopt;
+    }
+    const auto fusionOffset = referenceTile->get().second.offsets[fusionDim];
+    SmallVector<std::pair<int64_t, size_t>> tiles;
+    for (const auto& [index, tiling] : outputTilings->second) {
+        if (!hasValidOffsets(tiling.second)) {
+            return std::nullopt;
+        }
+        if (tiling.second.offsets[fusionDim] == fusionOffset) {
+            tiles.emplace_back(tiling.second.offsets[nonFusionDim], index);
+        }
+    }
+    llvm::sort(tiles);
+    VFTileSlab slab;
+    slab.reserve(tiles.size());
+    llvm::transform(tiles, std::back_inserter(slab), [](const auto& tile) {
+        return tile.second;
+    });
+    return slab;
+}
+
+SmallVector<mlir::Operation*> getVFTileMemoryOperations(VFConfig& config) {
+    return config.getOperationsForMemoryCalculation();
+}
+
+std::optional<VFTileBufferUsage> getVFTileBufferUsage(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
+                                                      const VFTileSlab& slab, size_t tileIndex,
+                                                      ArrayRef<mlir::Operation*> operations) {
+    if (tilingInfo == nullptr || slab.empty()) {
+        return std::nullopt;
+    }
+
+    llvm::DenseMap<mlir::Value, BufferUsage> buffers;
+    const auto addBuffer = [&](mlir::Value value, Byte size, bool shared, bool externalInput, bool externalOutput,
+                               bool memoryStepOutput) {
+        const auto root = getBufferRoot(value);
+        auto [iterator, inserted] =
+                buffers.try_emplace(root, BufferUsage{size, shared, externalInput, externalOutput, memoryStepOutput});
+        if (inserted) {
+            return;
+        }
+        auto& usage = iterator->second;
+        usage.size = std::max(usage.size, size);
+        usage.shared = usage.shared && shared;
+        usage.externalInput = usage.externalInput || externalInput;
+        usage.externalOutput = usage.externalOutput || externalOutput;
+        usage.memoryStepOutput = usage.memoryStepOutput || memoryStepOutput;
+    };
+
+    for (auto* operation : operations) {
+        // Pure view operations alias their source and do not reserve an independent CMX allocation.
+        if (VPU::isPureViewOp(operation)) {
+            continue;
+        }
+        const auto opTiling = tilingInfo->getRef(operation, tileIndex);
+        if (!opTiling.has_value()) {
+            return std::nullopt;
+        }
+        const auto& opTilingValue = opTiling->get();
+        const auto& tiledTypes = config.getOperationTypes(operation, opTilingValue.second, opTilingValue.first.tiles);
+        const auto outputCount = operation->getNumResults();
+        VPUX_THROW_WHEN(tiledTypes.size() < outputCount, "Missing result types for operation {0}", *operation);
+        // NCE tile types omit auxiliary operands such as the weights table.
+        const auto inputCount = tiledTypes.size() - outputCount;
+        VPUX_THROW_WHEN(inputCount > operation->getNumOperands() || inputCount > opTilingValue.first.tiles.size(),
+                        "Incompatible tile types for operation {0}", *operation);
+
+        const auto isOutputOperation = llvm::is_contained(config.getOutputs(), operation);
+        for (const auto operandIndex : irange(inputCount)) {
+            const auto isShared = isOperandSharedInSlab(tilingInfo, operation, operandIndex, slab);
+            if (!isShared.has_value()) {
+                return std::nullopt;
+            }
+            const auto root = getBufferRoot(operation->getOperand(operandIndex));
+            const auto isExternalInput =
+                    root.getDefiningOp() == nullptr || !config.getVFOperations().contains(root.getDefiningOp());
+
+            addBuffer(operation->getOperand(operandIndex), tiledTypes[operandIndex].getTotalAllocSize(),
+                      isShared.value(), isExternalInput, false, false);
+        }
+
+        const auto resultShared = isResultSharedInSlab(tilingInfo, operation, slab);
+        if (!resultShared.has_value()) {
+            return std::nullopt;
+        }
+        for (const auto [resultIndex, result] : llvm::enumerate(operation->getResults())) {
+            const auto isStepOutput = isMemoryStepOutput(result, operations);
+            addBuffer(result, tiledTypes[inputCount + resultIndex].getTotalAllocSize(), resultShared.value(), false,
+                      isOutputOperation, isStepOutput);
+        }
+    }
+
+    VFTileBufferUsage result;
+    for (const auto& [_, usage] : buffers) {
+        if (usage.memoryStepOutput) {
+            result.memoryStepOutputSize += usage.size;
+        }
+        // A buffer is slab-shared only when every aliased occurrence has identical tiling across the slab.
+        // Otherwise it belongs to the per-iteration set used by the pipelining scenarios.
+        if (usage.shared) {
+            result.sharedSize += usage.size;
+            if (!usage.externalInput && !usage.externalOutput && !usage.memoryStepOutput) {
+                result.sharedIntermediateSize += usage.size;
+            }
+            continue;
+        }
+        result.nonSharedSize += usage.size;
+        if (usage.externalInput) {
+            result.externalInputSize += usage.size;
+        }
+        if (usage.externalOutput) {
+            result.externalOutputSize += usage.size;
+        }
+        if (usage.externalInput || usage.externalOutput) {
+            result.externalInputOutputSize += usage.size;
+        }
+    }
+    return result;
+}
+
+std::optional<VFTileBufferUsage> getVFSlabPrefetchIO(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
+                                                     ArrayRef<mlir::Operation*> operations) {
+    if (tilingInfo == nullptr) {
+        return std::nullopt;
+    }
+    llvm::DenseMap<mlir::Value, Byte> inputs;
+    llvm::DenseMap<mlir::Value, Byte> outputs;
+    const auto isShared = [](const TileInfo& tile) {
+        return llvm::count_if(tile.axis, [](int64_t tiles) {
+                   return tiles > 1;
+               }) <= 1;
+    };
+    for (auto* operation : operations) {
+        if (VPU::isPureViewOp(operation)) {
+            continue;
+        }
+        const auto tiling = tilingInfo->getRef(operation, 0);
+        if (!tiling.has_value()) {
+            return std::nullopt;
+        }
+        const auto& tile = tiling->get();
+        const auto& types = config.getOperationTypes(operation, tile.second, tile.first.tiles);
+        const auto outputCount = operation->getNumResults();
+        if (types.size() < outputCount) {
+            return std::nullopt;
+        }
+        const auto inputCount = types.size() - outputCount;
+        if (inputCount > operation->getNumOperands() || inputCount > tile.first.tiles.size()) {
+            return std::nullopt;
+        }
+        for (const auto index : irange(inputCount)) {
+            auto operand = operation->getOperand(index);
+            if (getVFBlockArgument(operand) != nullptr && !isShared(tile.first.tiles[index])) {
+                auto& size = inputs.try_emplace(getBufferRoot(operand), Byte(0)).first->second;
+                size = std::max(size, types[index].getTotalAllocSize());
+            }
+        }
+        if (llvm::is_contained(config.getOutputs(), operation) && !isShared(tile.second)) {
+            for (const auto index : irange(outputCount)) {
+                auto& size = outputs.try_emplace(getBufferRoot(operation->getResult(index)), Byte(0)).first->second;
+                size = std::max(size, types[inputCount + index].getTotalAllocSize());
+            }
+        }
+    }
+    VFTileBufferUsage usage;
+    for (const auto& [_, size] : inputs) {
+        usage.externalInputSize += size;
+    }
+    for (const auto& [_, size] : outputs) {
+        usage.externalOutputSize += size;
+    }
+    return usage;
+}
+
+std::optional<Byte> getVFOperationSharedSize(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
+                                             const VFTileSlab& slab, size_t tileIndex, mlir::Operation* operation) {
+    const SmallVector<mlir::Operation*> operationList{operation};
+    const auto usage = getVFTileBufferUsage(config, tilingInfo, slab, tileIndex, operationList);
+    if (!usage.has_value()) {
+        return std::nullopt;
+    }
+    return usage->sharedSize;
 }
 
 int64_t getVFTilesLen(const VFSplit& vfSplit) {
@@ -806,5 +1198,100 @@ std::optional<std::pair<mlir::Operation*, int64_t>> findFirstNonViewUser(mlir::O
         }
     }
     return std::nullopt;
+}
+
+namespace {
+// The output tile of the operation in VF keeps the number of tiles of the operation itself, e.g. axis [1, 4, 1, 1]
+// of DynamicDequantize tiled over C in VF with tiling [1, 4, 16, 1]. The tiling is the same for all VF tiles.
+bool isTiledOverSubsetOfVFDims(mlir::Operation* operation, const TilingOperationStorage::UPtr& tilingInfo,
+                               size_t tilesNumber) {
+    auto opTiling = tilingInfo->getRef(operation, 0);
+    if (!opTiling.has_value()) {
+        return false;
+    }
+    return checked_cast<size_t>(getIterationTile(operation, opTiling.value().get()).axis.totalSize()) < tilesNumber;
+}
+}  // namespace
+
+SmallVector<SmallVector<bool>> getRepeatedTilesMask(ArrayRef<mlir::Operation*> operations,
+                                                    const TilingOperationStorage::UPtr& tilingInfo,
+                                                    size_t tilesNumber) {
+    SmallVector<SmallVector<bool>> repeatedTiles(operations.size(), SmallVector<bool>(tilesNumber, false));
+    if (tilingInfo == nullptr) {
+        return repeatedTiles;
+    }
+    for (auto opIdx : irange(operations.size())) {
+        if (!isTiledOverSubsetOfVFDims(operations[opIdx], tilingInfo, tilesNumber)) {
+            continue;
+        }
+        std::set<std::pair<Shape, Shape>> producedTiles;
+        for (auto tileIdx : irange(tilesNumber)) {
+            auto opTiling = tilingInfo->getRef(operations[opIdx], tileIdx);
+            if (!opTiling.has_value()) {
+                continue;
+            }
+            const auto& iterationTile = getIterationTile(operations[opIdx], opTiling.value().get());
+            repeatedTiles[opIdx][tileIdx] = !producedTiles.emplace(iterationTile.offsets, iterationTile.shape).second;
+        }
+    }
+    return repeatedTiles;
+}
+
+bool hasRepeatedTiles(ArrayRef<mlir::Operation*> operations, const TilingOperationStorage::UPtr& tilingInfo,
+                      size_t tilesNumber) {
+    if (tilingInfo == nullptr) {
+        return false;
+    }
+    return llvm::any_of(operations, [&](mlir::Operation* operation) {
+        return isTiledOverSubsetOfVFDims(operation, tilingInfo, tilesNumber);
+    });
+}
+
+mlir::Operation* getVFComputeProducer(mlir::Value value, VFConfig& config) {
+    const auto& vfOperations = config.getVFOperations();
+    auto* producer = value.getDefiningOp();
+    while (producer != nullptr && vfOperations.contains(producer) &&
+           mlir::isa<VPU::TilingViewLikeOpInterface>(producer)) {
+        producer = producer->getOperand(0).getDefiningOp();
+    }
+    return producer != nullptr && vfOperations.contains(producer) ? producer : nullptr;
+}
+
+SmallVector<mlir::Operation*> getChainMajorOrder(ArrayRef<mlir::Operation*> operations,
+                                                 ArrayRef<mlir::Operation*> outputs) {
+    llvm::SmallPtrSet<mlir::Operation*, 32> vfOperations(operations.begin(), operations.end());
+    llvm::SmallPtrSet<mlir::Operation*, 32> visited;
+    SmallVector<mlir::Operation*> order;
+    order.reserve(operations.size());
+
+    const auto visit = [&](mlir::Operation* root) {
+        if (!visited.insert(root).second) {
+            return;
+        }
+        SmallVector<std::pair<mlir::Operation*, unsigned>> stack;
+        stack.push_back({root, 0});
+        while (!stack.empty()) {
+            auto* operation = stack.back().first;
+            const auto operandIdx = stack.back().second;
+            if (operandIdx < operation->getNumOperands()) {
+                ++stack.back().second;
+                auto* producer = operation->getOperand(operandIdx).getDefiningOp();
+                if (producer != nullptr && vfOperations.contains(producer) && visited.insert(producer).second) {
+                    stack.push_back({producer, 0});
+                }
+                continue;
+            }
+            order.push_back(operation);
+            stack.pop_back();
+        }
+    };
+
+    for (auto* output : outputs) {
+        visit(output);
+    }
+    for (auto* operation : operations) {
+        visit(operation);
+    }
+    return order;
 }
 }  // namespace vpux::VPU::VF::v2

@@ -18,6 +18,10 @@ namespace arch60xx {
 //
 
 struct DefaultHWOptionsDeviceBase : public virtual vpux::DefaultHWOptionsBase {
+    BoolOption enableLoopAllocation{*this, "enable-loop-allocation",
+                                    llvm::cl::desc("Enables loop allocation for tiling and vertical fusion regions"),
+                                    llvm::cl::init(true)};
+
     BoolOption enableExperimentalSEPtrsOperations{*this, "enable-experimental-se-ptrs-operations",
                                                   llvm::cl::desc("Enable the experimental operation of SEP"),
                                                   llvm::cl::init(false)};

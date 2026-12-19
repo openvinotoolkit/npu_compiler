@@ -63,7 +63,7 @@ template <class T>
 mlir::Attribute getAttributeFromOption(mlir::MLIRContext* ctx, mlir::Pass::Option<T>& optionValue) {
     if constexpr (std::is_same_v<T, bool>) {
         return mlir::BoolAttr::get(ctx, optionValue.getValue());
-    } else if constexpr (std::is_same_v<T, int64_t>) {
+    } else if constexpr (std::is_same_v<T, int> || std::is_same_v<T, int64_t>) {
         return mlir::IntegerAttr::get(mlir::IntegerType::get(ctx, 64), optionValue.getValue());
     } else if constexpr (std::is_same_v<T, std::string>) {
         return mlir::StringAttr::get(ctx, optionValue.getValue());

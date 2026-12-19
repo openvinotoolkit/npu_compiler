@@ -67,6 +67,9 @@ func.func @UseGroupQuantCorrectionWithF32Scale(%activation: tensor<1x1x512xf32>,
     // CHECK:       [[SCALES_RESHAPE:%.+]] = IE.Reshape([[SCALE_F32]]) {shape_value = [8, 96, 1, 1]}
     // CHECK:       [[GROUP_QUANT_CORRECTION:%.+]] = IE.GroupQuantCorrection
     // CHECK-SAME:      [[SCALES_RESHAPE]]
+    // CHECK-SAME:      -> tensor<1x96x1x1xf32>
+    // CHECK-NOT:       IE.ReduceSum
+    // CHECK:           IE.Reshape([[GROUP_QUANT_CORRECTION]])
 }
 
 // -----
@@ -306,4 +309,40 @@ func.func @DoNotUseGroupQuantCorrectionWithoutAffineReshape(%activation: tensor<
     // CHECK:       [[MATMUL:%.+]] = IE.MatMul([[ACTIVATION]], [[WEIGHTS_RESHAPE]])
     // CHECK-NOT:   IE.GroupQuantCorrection
     // CHECK:       return [[MATMUL]] : tensor<1x1x96xf16>
+}
+
+// -----
+
+#transposeWeights = affine_map<(d0, d1, d2) -> (d1, d0, d2)>
+
+// CHECK-LABEL: @UseGroupQuantCorrectionRestoresF16Output
+// CHECK-SAME: -> tensor<1x1x96xf16>
+func.func @UseGroupQuantCorrectionRestoresF16Output(%activation: tensor<1x1x512xf16>,
+                                                    %weights: tensor<8x96x64xui2>,
+                                                    %scale: tensor<8x96xf16>,
+                                                    %zeroPoint: tensor<8x96x1xui2>) -> tensor<1x1x96xf16> {
+    %weightsF16 = IE.Convert(%weights) {dstElemType = f16} : tensor<8x96x64xui2> -> tensor<8x96x64xf16>
+    %zeroPointF16 = IE.Convert(%zeroPoint) {dstElemType = f16} : tensor<8x96x1xui2> -> tensor<8x96x1xf16>
+    %weightsSub = IE.Subtract(%weightsF16, %zeroPointF16) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>}
+        : tensor<8x96x64xf16>, tensor<8x96x1xf16> -> tensor<8x96x64xf16>
+    %scaleReshape = IE.AffineReshape(%scale) {dim_mapping = [[0], [1, 2]], shape_value = [8, 96, 1]}
+        : tensor<8x96xf16> -> tensor<8x96x1xf16>
+    %weightsDequant = IE.Multiply(%weightsSub, %scaleReshape) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>}
+        : tensor<8x96x64xf16>, tensor<8x96x1xf16> -> tensor<8x96x64xf16>
+    %weightsTranspose = IE.Transpose(%weightsDequant) {order_value = #transposeWeights}
+        : tensor<8x96x64xf16> -> tensor<96x8x64xf16>
+    %weightsReshape = IE.AffineReshape(%weightsTranspose) {
+        dim_mapping = [[0], [1], [1]], shape_value = [96, 512]
+    } : tensor<96x8x64xf16> -> tensor<96x512xf16>
+    %matmul = IE.MatMul(%activation, %weightsReshape) {transpose_b}
+        : tensor<1x1x512xf16>, tensor<96x512xf16> -> tensor<1x1x96xf16>
+    return %matmul : tensor<1x1x96xf16>
+
+    // CHECK: [[CORRECTION:%.+]] = IE.GroupQuantCorrection
+    // CHECK-SAME: tensor<8x96x1x1xf16>, tensor<8x1x1x64xf16>, tensor<8x96x1x1xf16>, tensor<8x96x1x1xui2> -> tensor<1x96x1x1xf32>
+    // CHECK-NEXT: [[RESHAPED:%.+]] = IE.Reshape([[CORRECTION]]) {shape_value = [1, 1, 96]}
+    // CHECK-SAME: tensor<1x96x1x1xf32> -> tensor<1x1x96xf32>
+    // CHECK-NEXT: [[CONVERTED:%.+]] = IE.Convert([[RESHAPED]]) {dstElemType = f16}
+    // CHECK-SAME: tensor<1x1x96xf32> -> tensor<1x1x96xf16>
+    // CHECK: return [[CONVERTED]] : tensor<1x1x96xf16>
 }

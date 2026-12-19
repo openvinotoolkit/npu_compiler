@@ -33,6 +33,13 @@ npu_embed_bin_file(
     VARIABLE_NAME "PRECOMPUTED_STRATEGY_TABLE_5_1"
     MINIMUM_SIZE 16)
 
+npu_embed_bin_file(
+    TARGET precomputed_ic_strategy_table_builtin_5_1
+    SOURCE_FILE "${PROJECT_SOURCE_DIR}/artifacts/precomputed_strategy_cache/npu50xx_precomputed_ic_strategy.ptc"
+    HEADER_FILE "${PROJECT_BINARY_DIR}/${gen_base_dst_include_dir}/dialect/VPU/generated/precomputed_ic_strategy_table_builtin_5_1.hpp.inc"
+    VARIABLE_NAME "PRECOMPUTED_IC_STRATEGY_TABLE_5_1"
+    MINIMUM_SIZE 16)
+
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/include_src.cmake")
 collect_cpp_excluding_nested_cmakelists(SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}")
 
@@ -99,3 +106,5 @@ enable_lto_if_possible(npu_compiler_npu50xx)
 
 target_compile_definitions(npu_compiler_npu50xx PRIVATE VPUX_BUILTIN_PRECOMPUTED_STRATEGY_TABLE_5_1)
 add_dependencies(npu_compiler_npu50xx precomputed_strategy_table_builtin_5_1)
+target_compile_definitions(npu_compiler_npu50xx PRIVATE VPUX_BUILTIN_PRECOMPUTED_IC_STRATEGY_TABLE_5_1)
+add_dependencies(npu_compiler_npu50xx precomputed_ic_strategy_table_builtin_5_1)

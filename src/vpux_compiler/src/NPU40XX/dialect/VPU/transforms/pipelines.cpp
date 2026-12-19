@@ -37,7 +37,8 @@ void vpux::VPU::arch40xx::buildIncrementalPipeline(mlir::OpPassManager& pm, cons
                                                            /*enableDequantWeightEnsuranceBeforeStrategy=*/false,
                                                            /*skipConvOC=*/SkipOCMode::SKIP_NONE,
                                                            /*skipEltwiseOC=*/SkipOCMode::SKIP_NONE,
-                                                           /*enableSplitChannelForDynamicDequantize=*/false, log));
+                                                           /*enableSplitChannelForDynamicDequantize=*/false,
+                                                           /*enableICStrategyTable=*/false, log));
     pm.addPass(VPU::createOptimizeConcatPass(/*optimizeOnlyOuterConcat*/ false, log));
 
     VPU::buildTilingPipeline(pm, VPU::TilingOptions(options), log);
@@ -56,6 +57,7 @@ void vpux::VPU::arch40xx::buildIncrementalPipeline(mlir::OpPassManager& pm, cons
 
     nestedPm.addPass(VPU::createMakeOpsWithDistributedTensorPass(options.enableExplicitDistributionInfoAttr, log));
 
+    nestedPm.addPass(VPU::createRelocateWeightTableForReusePass(log));
     nestedPm.addPass(VPU::createComputeInterpolateCoordinatesPass(options.enableExplicitDistributionInfoAttr, log));
     // E#183249 - reintroduce RemoveOutputSparseToAvoidSuboptimalDPUWorkloads pass after perf regression
     // is investigated
@@ -131,7 +133,8 @@ void vpux::VPU::arch40xx::buildDefaultHWPipeline(mlir::OpPassManager& pm,
                                                            options.enableDequantWeightEnsuranceBeforeStrategy,
                                                            /*skipConvOC=*/SkipOCMode::SKIP_NONE,
                                                            /*skipEltwiseOC=*/SkipOCMode::SKIP_NONE,
-                                                           /*enableSplitChannelForDynamicDequantize=*/false, log));
+                                                           /*enableSplitChannelForDynamicDequantize=*/false,
+                                                           /*enableICStrategyTable=*/false, log));
     pm.addPass(VPU::createOptimizeConcatPass(/*optimizeOnlyOuterConcat*/ false, log));
     if (options.enableWeightsSparsity) {
         VPU::buildWeightsSparsityPipeline(pm, VPU::WeightsSparsityOptions(options), log);

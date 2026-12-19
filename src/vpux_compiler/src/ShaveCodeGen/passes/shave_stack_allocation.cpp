@@ -159,7 +159,7 @@ private:
         auto moduleOp = getOperation();
         auto swModule = VPUIP::getVPUSWModule(moduleOp, _log);
 
-        mlir::PassManager pm(&getContext());
+        mlir::OpPassManager pm(mlir::func::FuncOp::getOperationName());
         pm.addPass(mlir::bufferization::createBufferHoistingPass());
         pm.addPass(mlir::bufferization::createBufferLoopHoistingPass());
 
@@ -193,7 +193,7 @@ private:
         auto funcOps = vpux::to_small_vector(swModule.getOps<mlir::func::FuncOp>());
 
         for (auto func : funcOps) {
-            if (mlir::failed(pm.run(func))) {
+            if (mlir::failed(runPipeline(pm, func))) {
                 _log.trace("Failed to promote buffers to stack");
                 return signalPassFailure();
             }

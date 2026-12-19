@@ -116,8 +116,8 @@ bool isTilingDimChangedViewOp(VPU::TilingViewLikeOpInterface viewOp) {
 }
 
 SmallVector<MergeTilingPolicyType> getSupportedMergeTilingPolicyTypes() {
-    SmallVector<MergeTilingPolicyType> policyTypes{MergeTilingPolicyType::ConvPostEltwise,
-                                                   MergeTilingPolicyType::General};
+    SmallVector<MergeTilingPolicyType> policyTypes{
+            MergeTilingPolicyType::Reduction, MergeTilingPolicyType::ConvPostEltwise, MergeTilingPolicyType::General};
     return policyTypes;
 }
 
@@ -442,9 +442,13 @@ std::optional<VFCase> MergeVFRegionRewriter::findVFTiling(VPU::VerticalFusionOp 
                     continue;
                 }
             }
-            VPUX_THROW_WHEN(opDimMap.find(operation) == opDimMap.end(), "Operation {0} is not in the map",
-                            operation->getLoc());
-            auto dim = opDimMap.at(operation);
+
+            const auto dimIt = opDimMap.find(operation);
+            if (dimIt == opDimMap.end()) {
+                _log.trace("Operation {0} is absent from the back-inferred tiling-dim map", operation->getLoc());
+                continue;
+            }
+            auto dim = dimIt->second;
             if (llvm::find(restrictedAxes, dim) != restrictedAxes.end()) {
                 return true;
             }

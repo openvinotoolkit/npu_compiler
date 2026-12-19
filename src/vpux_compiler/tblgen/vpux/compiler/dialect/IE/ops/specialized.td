@@ -798,6 +798,7 @@ def IE_AttentionDMAOp :
         provided, the updated caches are returned as the extra `presentK`/`presentV` results, which
         keep the shape and element type of the corresponding `pastK`/`pastV` operand. Both cache
         operands and both cache results are always present or absent together.
+        `querySeqLen` marks the valid (non-padded) rows of a right-padded query chunk.
     }];
 
     let arguments = (ins
@@ -813,6 +814,7 @@ def IE_AttentionDMAOp :
         Optional<RankedTensorOf<[SI32]>>:$seqLenK,
         Optional<RankedTensorOf<[F16, F32]>>:$k_scale,
         Optional<RankedTensorOf<[F16, F32]>>:$v_scale,
+        Optional<RankedTensorOf<[SI32]>>:$querySeqLen,
 
         OptionalAttr<IntAttr>:$padSizeS,
         OptionalAttr<IntAttr>:$localWindowSize,
@@ -839,6 +841,7 @@ def IE_GroupQueryAttentionOp :
     let description = [{
         Mirrors ov::op::internal::GroupQueryAttention. Q/K/V and the KV cache are [batch, heads, seqLen, headSize].
         Produces the attention output [batch, seqLen, numHeads * headSize] and the updated presentKey/presentValue.
+        Optional querySeqLens marks the valid (non-padded) rows of a right-padded query chunk.
     }];
 
     let arguments = (ins
@@ -856,6 +859,7 @@ def IE_GroupQueryAttentionOp :
         Optional<RankedTensorOf<[F16, F32]>>:$headSink,
         Optional<RankedTensorOf<[F16, F32]>>:$kScale,
         Optional<RankedTensorOf<[F16, F32]>>:$vScale,
+        Optional<RankedTensorOf<[AnyInteger]>>:$querySeqLens,
 
         IntAttr:$numHeads,
         IntAttr:$kvNumHeads,
@@ -1113,7 +1117,7 @@ def IE_GroupQuantCorrectionOp :
         MatMul computes the product using fp16 activations and ui2 weights, and applies neither scale
         nor zero-point correction. This kernel applies the remaining correction:
 
-            output = scale[g] * (act_out[g] - reduce_sum(act_in[g]) * zp[g])
+            output = sum_g(scale[g] * (act_out[g] - reduce_sum(act_in[g]) * zp[g]))
 
         where reduce_sum(act_in[g]) is the sum of activation elements within group g.
 
@@ -1129,7 +1133,7 @@ def IE_GroupQuantCorrectionOp :
             where G = number of groups, GS = group size, OC = output channels
 
         Result:
-        - `output` : corrected result; [G, OC, 1, 1]
+        - `output` : corrected result reduced over groups; [1, OC, 1, 1]
     }];
 
     let arguments = (ins
@@ -1140,7 +1144,7 @@ def IE_GroupQuantCorrectionOp :
     );
 
     let results = (outs
-        4DTensorOf<[F16, F32, F64]>:$output
+        4DTensorOf<[F32]>:$output
     );
 
     let hasVerifier = 1;

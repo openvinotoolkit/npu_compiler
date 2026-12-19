@@ -92,7 +92,7 @@ TEST_F(MLIR_PreSplitCostTest, SamePreSplitCostForSOK) {
 
     auto layerCostModel = VPU::CostModelConfig::createLayerCostModel(&ctx);
 
-    auto& cache = vpux::VPU::getGlobalOpTilingCache();
+    auto& cache = vpux::VPU::getOpTilingCache(&ctx);
     cache.enableIfNecessary(false);
 
     auto dpuCostsOld = getDPUCostForNCEOp(nceOp, strategy, outputTiling, costParams, vpunnStrategy, layerCostModel,
@@ -141,7 +141,7 @@ TEST_F(MLIR_PreSplitCostTest, SamePreSplitCostForClustering) {
 
     auto layerCostModel = VPU::CostModelConfig::createLayerCostModel(&ctx);
 
-    auto& cache = vpux::VPU::getGlobalOpTilingCache();
+    auto& cache = vpux::VPU::getOpTilingCache(&ctx);
     cache.enableIfNecessary(false);
 
     auto dpuCostsOld = getDPUCostForNCEOp(nceOp, strategy, outputTiling, costParams, vpunnStrategy, layerCostModel,

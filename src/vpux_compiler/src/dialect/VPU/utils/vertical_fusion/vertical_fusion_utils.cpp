@@ -12,7 +12,9 @@
 #include "vpux/compiler/dialect/VPU/utils/explicit_distribution_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/sw_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/tile_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v1/vertical_fusion_config.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v1/vf_axis_increment.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_config.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vf_axis_increment.hpp"
 #include "vpux/compiler/dialect/config/utils/config_option_utils.hpp"
@@ -21,6 +23,7 @@
 #include "vpux/compiler/utils/dma.hpp"
 #include "vpux/utils/core/numeric.hpp"
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SetOperations.h>
 #include <llvm/ADT/TypeSwitch.h>
 
@@ -74,12 +77,139 @@ mlir::FailureOr<TilingStorage> vpux::VPU::calculateTilingRegions(VPU::VerticalFu
     const auto outputShape = getShape(vfOp->getResult(0));
     const auto strategy = Shape(tilingStrategy);
 
-    const auto tiles = fillDividedTiles(vfOp, strategy, outputShape);
+    auto* terminator = vfOp.getBody()->getTerminator();
+    auto* lastOp = terminator != nullptr && terminator->getNumOperands() != 0
+                           ? terminator->getOperands().back().getDefiningOp()
+                           : nullptr;
+    mlir::FailureOr<OutputTiling> tiles = mlir::failure();
+    if (lastOp != nullptr && requiresTemporaryBuffer(lastOp, tilingStrategy)) {
+        const auto operations =
+                to_small_vector(llvm::map_range(vfOp.getBody()->without_terminator(), [](mlir::Operation& op) {
+                    return &op;
+                }));
+        tiles = fillReductionTiles(lastOp, operations, strategy, [](mlir::Operation*) {
+            return false;
+        });
+    } else {
+        tiles = fillDividedTiles(vfOp, strategy, outputShape);
+    }
     if (mlir::failed(tiles)) {
         return mlir::failure();
     }
 
     return calculateTilingRegions(vfOp, tiles.value(), log, opStorage, enableOutputTileAdjustmentForSW);
+}
+
+DimArr vpux::VPU::getTiledReductionDims(mlir::Operation* op, ArrayRef<int64_t> tilingStrategy) {
+    auto vfOp = mlir::dyn_cast_if_present<VPU::VerticalFusionOpInterface>(op);
+    if (vfOp == nullptr) {
+        return {};
+    }
+    DimArr tiledDims;
+    for (auto dim : vfOp.getReductionDims()) {
+        if (dim.ind() < static_cast<int32_t>(tilingStrategy.size()) && tilingStrategy[dim.ind()] > 1) {
+            tiledDims.push_back(dim);
+        }
+    }
+    return tiledDims;
+}
+
+bool vpux::VPU::requiresTemporaryBuffer(mlir::Operation* op, ArrayRef<int64_t> tilingStrategy) {
+    return !getTiledReductionDims(op, tilingStrategy).empty();
+}
+
+bool vpux::VPU::isReductionTile(mlir::Operation* op, const TileInfo& tile) {
+    auto vfOp = mlir::dyn_cast_if_present<VPU::VerticalFusionOpInterface>(op);
+    if (vfOp == nullptr) {
+        return false;
+    }
+    return llvm::any_of(vfOp.getReductionDims(), [&](Dim dim) {
+        return tile.axis[dim] > 1;
+    });
+}
+
+Shape vpux::VPU::getReductionIterationShape(mlir::Operation* op) {
+    auto vfOp = mlir::cast<VPU::VerticalFusionOpInterface>(op);
+    auto shape = Shape(getBoundedShape(op->getResult(0)));
+    const auto reducedShape = getBoundedShape(op->getOperand(0));
+    for (auto dim : vfOp.getReductionDims()) {
+        shape[dim] = reducedShape[dim];
+    }
+    return shape;
+}
+
+TileInfo vpux::VPU::getReductionOutputTile(mlir::Operation* op, const TileInfo& reductionTile) {
+    auto vfOp = mlir::cast<VPU::VerticalFusionOpInterface>(op);
+    auto outputTile = reductionTile;
+    for (auto dim : vfOp.getReductionDims()) {
+        outputTile.shape[dim] = 1;
+        outputTile.offsets[dim] = 0;
+        outputTile.axis[dim] = 1;
+    }
+    return outputTile;
+}
+
+void vpux::VPU::sortReductionTiles(OutputTiling& tiles, DimArrRef reductionDims) {
+    const auto getKey = [&](const TileInfo& tile) {
+        SmallVector<int64_t> key;
+        key.reserve(tile.offsets.size());
+        for (auto dim : irange(tile.offsets.size())) {
+            if (!llvm::is_contained(reductionDims, Dim(dim))) {
+                key.push_back(tile.offsets[Dim(dim)]);
+            }
+        }
+        for (auto dim : reductionDims) {
+            key.push_back(tile.offsets[dim]);
+        }
+        return key;
+    };
+    llvm::stable_sort(tiles, [&](const TileInfo& lhs, const TileInfo& rhs) {
+        return getKey(lhs) < getKey(rhs);
+    });
+}
+
+mlir::FailureOr<OutputTiling> vpux::VPU::fillReductionTiles(
+        mlir::Operation* outputOp, ArrayRef<mlir::Operation*> operations, ShapeRef strategy,
+        const std::function<bool(mlir::Operation*)>& isOpNeedDynAlignment) {
+    const auto reductionShape = getReductionIterationShape(outputOp);
+    auto tiles = fillDividedTiles(outputOp, operations, strategy, reductionShape, isOpNeedDynAlignment,
+                                  /*enableSWOptimizationAlignment=*/false);
+    if (mlir::failed(tiles)) {
+        return mlir::failure();
+    }
+    sortReductionTiles(tiles.value(), mlir::cast<VPU::VerticalFusionOpInterface>(outputOp).getReductionDims());
+    return tiles;
+}
+
+bool vpux::VPU::isFinalOutputTile(mlir::Operation* op, const TilingOperationStorage::UPtr& storage, size_t tileIndex) {
+    auto vfOp = mlir::dyn_cast_if_present<VPU::VerticalFusionOpInterface>(op);
+    if (storage == nullptr || vfOp == nullptr || vfOp.getReductionDims().empty()) {
+        return true;
+    }
+    const auto& allTiles = storage->getAll();
+    const auto opTiles = allTiles.find(op);
+    if (opTiles == allTiles.end()) {
+        return true;
+    }
+    const auto currentTile = opTiles->second.find(tileIndex);
+    if (currentTile == opTiles->second.end()) {
+        return true;
+    }
+    // Reduction tiles of one output tile share the stored output tile
+    const auto& outputTile = currentTile->second.second;
+    return llvm::none_of(opTiles->second, [&](const auto& item) {
+        const auto& otherOutputTile = item.second.second;
+        return item.first > tileIndex && otherOutputTile.shape == outputTile.shape &&
+               otherOutputTile.offsets == outputTile.offsets;
+    });
+}
+
+const TileInfo& vpux::VPU::getIterationTile(mlir::Operation* op, const VFOperationTiling& operationTiling) {
+    const auto& inputTiles = operationTiling.first.tiles;
+    if (!inputTiles.empty() && isReductionTile(op, inputTiles.front())) {
+        return inputTiles.front();
+    }
+    return operationTiling.second;
 }
 
 mlir::FailureOr<TilingStorage> vpux::VPU::calculateTilingRegions(mlir::Operation* operation, const OutputTiling& tiles,
@@ -92,159 +222,208 @@ mlir::FailureOr<TilingStorage> vpux::VPU::calculateTilingRegions(mlir::Operation
     // Work queue of (output value, tile, tileNumber)
     using WorkItem = std::tuple<mlir::Value, TileInfo, size_t>;
     SmallVector<WorkItem> workQueue;
-    workQueue.reserve(tiles.size() * std::max<size_t>(fusedOps.size(), 1));
+    workQueue.reserve(std::max<size_t>(fusedOps.size(), 1));
+    llvm::DenseMap<mlir::Operation*, const std::pair<TilingInfo, TileInfo>*> previousTilings;
 
-    // Initialize the queue with the starting operation and its tiles
+    // Finish one output tile before starting the next so an unsupported upstream tile fails early.
     for (const auto& item : tiles | indexed) {
-        auto& tile = item.value();
+        workQueue.clear();
         const auto tileNumber = item.index();
-        workQueue.emplace_back(std::make_tuple(operation->getResult(0), tile, tileNumber));
-    }
+        workQueue.emplace_back(operation->getResult(0), item.value(), tileNumber);
 
-    // Process all operations in the queue
-    for (size_t workItemIndex = 0; workItemIndex < workQueue.size(); ++workItemIndex) {
-        auto workItem = std::move(workQueue[workItemIndex]);
-        auto& output = std::get<0>(workItem);
-        auto& tile = std::get<1>(workItem);
-        auto& tileNumber = std::get<2>(workItem);
+        // Process all operations in the queue
+        for (size_t workItemIndex = 0; workItemIndex < workQueue.size(); ++workItemIndex) {
+            auto workItem = std::move(workQueue[workItemIndex]);
+            auto& output = std::get<0>(workItem);
+            auto& tile = std::get<1>(workItem);
+            auto& tileNumber = std::get<2>(workItem);
 
-        auto currentOp = output.getDefiningOp();
-        if (currentOp == nullptr) {
-            continue;
-        }
+            auto currentOp = output.getDefiningOp();
+            if (currentOp == nullptr) {
+                continue;
+            }
 
-        auto mainOutputTile = tile;
-        auto inputTiling = TilingInfo(ArrayRef({mainOutputTile}));
-        try {
-            if (auto tilingBuilderOp = mlir::dyn_cast<VPU::TilingBuilderOpInterface>(currentOp)) {
-                if (currentOp->getNumResults() > 1 && output != currentOp->getResult(0)) {
-                    mainOutputTile =
-                            tilingBuilderOp.getMainOutputTile(mlir::dyn_cast<mlir::OpResult>(output), tile, log);
-                    if (mainOutputTile.shape.empty()) {
-                        log.trace("could not infer main output tile from secondary output tile for op @ {0}, secondary "
-                                  "tile={1}, tileNum={2}",
-                                  currentOp->getLoc(), tile, tileNumber);
-                        return mlir::failure();
+            auto mainOutputTile = std::move(tile);
+            auto inputTiling = TilingInfo(ArrayRef<TileInfo>{});
+            const TilingInfo* cachedInputTiling = nullptr;
+            if (opStorage != nullptr && currentOp->getNumResults() == 1) {
+                const auto previous = previousTilings.find(currentOp);
+                if (previous != previousTilings.end()) {
+                    const auto& [cachedInput, cachedOutput] = *previous->second;
+                    // Non-fusion dimensions can request the same upstream tile repeatedly.
+                    // TileInfo equality does not include isCompletedTile.
+                    if (cachedOutput == mainOutputTile &&
+                        cachedOutput.isCompletedTile == mainOutputTile.isCompletedTile) {
+                        cachedInputTiling = &cachedInput;
                     }
                 }
-
-                if (enableOutputTileAdjustmentForSW && mlir::isa<VPU::SWOpInterface>(currentOp)) {
-                    /*
-                    Some SW ops have alignment requirements when tiled. In certain scenarios, the compiler cannot find
-                    a valid tiling strategy that satisfies those requirements, so the SW op's output tile must be
-                    adjusted. For example, consider the following subgraph:
-
-                        D2S_0(blockSize = 2)
-                        [1, 32, 800, 1280]
-                             |
-                        NCE.Eltwise
-                        [1, 32, 800, 1280]
-                             |
-                        Conv(Kernel = [3, 3], Stride=[1, 1], Padding = [1, 1, 1, 1])
-                        [1, 16, 800, 1280]
-                             |
-                        D2S_1(blocksize = 2)
-                        [1, 4, 1600, 2560]
-
-                    The D2S ops require H/W alignment of 2, while the convolution has an input halo because of its
-                    kernel size. Consequently, D2S_1 requires the convolution's output tiles to be aligned to 2 on
-                    the spatial dimensions. This can prevent the convolution's input tiles from satisfying D2S_0's
-                    alignment requirement. If the subgraph uses the tiling strategy [1, 1, 4, 1], the adjusted tiles
-                    are as follows:
-
-                    +------+----------------------------+-----------------------------+--------------------------- +
-                    | Tile | Conv output                | Conv input                  | D2S_0 output               |
-                    +------+----------------------------+-----------------------------+----------------------------+
-                    | 0    | shape:  [1, 16, 200, 1280] | shape:  [1, 32, 201, 1280]  | shape:  [1, 32, 202, 1280] |
-                    |      | offset: [0, 0, 0, 0]       | offset: [0, 0, 0, 0]        | offset: [0, 0, 0, 0]       |
-                    | 1    | shape:  [1, 16, 200, 1280] | shape:  [1, 32, 201, 1280]  | shape:  [1, 32, 204, 1280] |
-                    |      | offset: [0, 0, 200, 0]     | offset: [0, 0, 199, 0]      | offset: [0, 0, 198, 0]     |
-                    | 2    | shape:  [1, 16, 200, 1280] | shape:  [1, 32, 201, 1280]  | shape:  [1, 32, 204, 1280] |
-                    |      | offset: [0, 0, 400, 0]     | offset: [0, 0, 399, 0]      | offset: [0, 0, 398, 0]     |
-                    | 3    | shape:  [1, 16, 200, 1280] | shape:  [1, 32, 201, 1280]  | shape:  [1, 32, 202, 1280] |
-                    |      | offset: [0, 0, 600, 0]     | offset: [0, 0, 599, 0]      | offset: [0, 0, 598, 0]     |
-                    +------+----------------------------+-----------------------------+----------------------------+
-
-                    After VF unrolling, slice ops are inserted in the sequence D2S_0 -> Slice -> Eltwise -> Conv ->
-                    D2S_1. The slices are then further optimized into CMX2CMX copies by the copy optimization pass.
-                    */
-                    correctTilingInfo(mainOutputTile, currentOp);
-                }
-                inputTiling = tilingBuilderOp.backInferTileInfo(mainOutputTile, log);
-                if (opStorage != nullptr && !inputTiling.tiles.empty()) {
-                    auto& allValues = opStorage->gatherValue(currentOp);
-                    const auto& mainOutTileShape = mainOutputTile.shape;
-                    const auto sameTile = [&](auto& item) {
-                        auto& tiling = item.second;
-                        return tiling.second.shape == mainOutTileShape &&
-                               tiling.first.tiles[0].shape == inputTiling.tiles[0].shape;
-                    };
-                    if (llvm::none_of(allValues, sameTile)) {
-                        if (auto tilingInfoOp = mlir::dyn_cast<VPU::TilingInfoOpInterface>(currentOp)) {
-                            if (auto channelAlignOp = mlir::dyn_cast<IE::AlignedChannelsOpInterface>(currentOp)) {
-                                const auto channelDim =
-                                        mainOutTileShape.size() == 5 ? DimsGroups5D::Act::C : Dims4D::Act::C;
-                                if (mainOutTileShape[channelDim] % channelAlignOp.getOutputChannelAlignment() != 0) {
-                                    log.trace("calculateTilingRegions: channel alignment check failed for op @ {0}, "
-                                              "tile={1}, tileNum={2}",
-                                              currentOp->getLoc(), mainOutputTile, tileNumber);
-                                    return mlir::failure();
-                                }
-                            }
-
-                            if (!isMultiClusterCompatibleForTiling(currentOp, {mainOutputTile}, log) ||
-                                !tilingInfoOp.isSupportedTiling({mainOutputTile}, TilingMode::ISOLATED, log)) {
-                                log.trace("calculateTilingRegions: tile not supported for op @ {0}, tile={1}, "
-                                          "tileNum={2}",
+            }
+            if (cachedInputTiling == nullptr) {
+                try {
+                    if (isReductionTile(currentOp, mainOutputTile)) {
+                        // The tile addresses a slice of the reduced operand. The real output tile collapses the
+                        // reduction dims, and SW support checks would back-infer the full reduced operand from it,
+                        // so CMX is checked with the sliced inputs instead.
+                        auto tilingBuilderOp = mlir::dyn_cast<VPU::TilingBuilderOpInterface>(currentOp);
+                        if (tilingBuilderOp == nullptr) {
+                            return mlir::failure();
+                        }
+                        inputTiling = tilingBuilderOp.backInferTileInfo(mainOutputTile, log);
+                        auto reducedOutputTile = getReductionOutputTile(currentOp, mainOutputTile);
+                        if (!isMultiClusterCompatibleForTiling(currentOp, {reducedOutputTile}, log) ||
+                            getRequiredCMX(currentOp, reducedOutputTile, log, inputTiling) >
+                                    getTotalCMXSize(currentOp)) {
+                            log.trace("calculateTilingRegions: reduction tile not supported for op @ {0}, tile={1}, "
+                                      "tileNum={2}",
+                                      currentOp->getLoc(), mainOutputTile, tileNumber);
+                            return mlir::failure();
+                        }
+                        mainOutputTile = std::move(reducedOutputTile);
+                    } else if (auto tilingBuilderOp = mlir::dyn_cast<VPU::TilingBuilderOpInterface>(currentOp)) {
+                        if (currentOp->getNumResults() > 1 && output != currentOp->getResult(0)) {
+                            auto inferredMainOutputTile = tilingBuilderOp.getMainOutputTile(
+                                    mlir::dyn_cast<mlir::OpResult>(output), mainOutputTile, log);
+                            if (inferredMainOutputTile.shape.empty()) {
+                                log.trace("could not infer main output tile from secondary output tile for op @ {0}, "
+                                          "secondary "
+                                          "tile={1}, tileNum={2}",
                                           currentOp->getLoc(), mainOutputTile, tileNumber);
                                 return mlir::failure();
                             }
+                            mainOutputTile = std::move(inferredMainOutputTile);
                         }
+
+                        /*
+                        Some SW ops have alignment requirements when tiled. In certain scenarios, the compiler
+                        cannot find a valid tiling strategy that satisfies those requirements, so the SW op's output
+                        tile must be adjusted. For example, consider the following subgraph:
+
+                            D2S_0(blockSize = 2)
+                            [1, 32, 800, 1280]
+                                 |
+                            NCE.Eltwise
+                            [1, 32, 800, 1280]
+                                 |
+                            Conv(Kernel = [3, 3], Stride=[1, 1], Padding = [1, 1, 1, 1])
+                            [1, 16, 800, 1280]
+                                 |
+                            D2S_1(blocksize = 2)
+                            [1, 4, 1600, 2560]
+
+                        The D2S ops require H/W alignment of 2, while the convolution has an input halo because of
+                        its kernel size. Consequently, D2S_1 requires the convolution's output tiles to be aligned
+                        to 2 on the spatial dimensions. This can prevent the convolution's input tiles from
+                        satisfying D2S_0's alignment requirement. If the subgraph uses the tiling strategy [1, 1, 4,
+                        1], the adjusted tiles are as follows:
+
+                        +------+----------------------------+----------------------------+----------------------------+
+                        | Tile | Conv output                | Conv input                 | D2S_0 output               |
+                        +------+----------------------------+----------------------------+----------------------------+
+                        | 0    | shape:  [1, 16, 200, 1280] | shape:  [1, 32, 201, 1280] | shape:  [1, 32, 202, 1280] |
+                        |      | offset: [0, 0, 0, 0]       | offset: [0, 0, 0, 0]       | offset: [0, 0, 0, 0]       |
+                        | 1    | shape:  [1, 16, 200, 1280] | shape:  [1, 32, 201, 1280] | shape:  [1, 32, 204, 1280] |
+                        |      | offset: [0, 0, 200, 0]     | offset: [0, 0, 199, 0]     | offset: [0, 0, 198, 0]     |
+                        | 2    | shape:  [1, 16, 200, 1280] | shape:  [1, 32, 201, 1280] | shape:  [1, 32, 204, 1280] |
+                        |      | offset: [0, 0, 400, 0]     | offset: [0, 0, 399, 0]     | offset: [0, 0, 398, 0]     |
+                        | 3    | shape:  [1, 16, 200, 1280] | shape:  [1, 32, 201, 1280] | shape:  [1, 32, 202, 1280] |
+                        |      | offset: [0, 0, 600, 0]     | offset: [0, 0, 599, 0]     | offset: [0, 0, 598, 0]     |
+                        +------+----------------------------+----------------------------+----------------------------+
+
+                        After VF unrolling, slice ops are inserted in the sequence D2S_0 -> Slice -> Eltwise -> Conv
+                        -> D2S_1. The slices are then further optimized into CMX2CMX copies by the copy optimization
+                        pass.
+                         */
+                        if (enableOutputTileAdjustmentForSW && mlir::isa<VPU::SWOpInterface>(currentOp)) {
+                            correctTilingInfo(mainOutputTile, currentOp);
+                        }
+                        inputTiling = tilingBuilderOp.backInferTileInfo(mainOutputTile, log);
+                        if (opStorage != nullptr && !inputTiling.tiles.empty()) {
+                            auto& allValues = opStorage->gatherValue(currentOp);
+                            const auto& mainOutTileShape = mainOutputTile.shape;
+                            const auto sameTile = [&](auto& item) {
+                                auto& tiling = item.second;
+                                return tiling.second.shape == mainOutTileShape &&
+                                       tiling.first.tiles[0].shape == inputTiling.tiles[0].shape;
+                            };
+                            if (llvm::none_of(allValues, sameTile)) {
+                                if (auto tilingInfoOp = mlir::dyn_cast<VPU::TilingInfoOpInterface>(currentOp)) {
+                                    if (auto channelAlignOp =
+                                                mlir::dyn_cast<IE::AlignedChannelsOpInterface>(currentOp)) {
+                                        const auto channelDim =
+                                                mainOutTileShape.size() == 5 ? DimsGroups5D::Act::C : Dims4D::Act::C;
+                                        if (mainOutTileShape[channelDim] % channelAlignOp.getOutputChannelAlignment() !=
+                                            0) {
+                                            log.trace("calculateTilingRegions: channel alignment check failed for op @ "
+                                                      "{0}, "
+                                                      "tile={1}, tileNum={2}",
+                                                      currentOp->getLoc(), mainOutputTile, tileNumber);
+                                            return mlir::failure();
+                                        }
+                                    }
+
+                                    if (!isMultiClusterCompatibleForTiling(currentOp, {mainOutputTile}, log) ||
+                                        !tilingInfoOp.isSupportedTiling({mainOutputTile}, TilingMode::ISOLATED, log)) {
+                                        log.trace("calculateTilingRegions: tile not supported for op @ {0}, tile={1}, "
+                                                  "tileNum={2}",
+                                                  currentOp->getLoc(), mainOutputTile, tileNumber);
+                                        return mlir::failure();
+                                    }
+                                }
+                            }
+                        }
+                    } else if (auto tilingViewLikeOp = mlir::dyn_cast<VPU::TilingViewLikeOpInterface>(currentOp)) {
+                        if (!tilingViewLikeOp.isSupportedOutTile(mainOutputTile)) {
+                            log.trace("calculateTilingRegions: out tile unsupported for viewOp @ {0}, tile={1}, "
+                                      "tileNum={2}",
+                                      currentOp->getLoc(), mainOutputTile, tileNumber);
+                            return mlir::failure();
+                        }
+                        inputTiling = tilingViewLikeOp.backInferTileInfo(mainOutputTile, log);
+                    } else {
+                        VPUX_THROW("Unsupported operation type {0} for VF", currentOp->getName());
                     }
-                }
-            } else if (auto tilingViewLikeOp = mlir::dyn_cast<VPU::TilingViewLikeOpInterface>(currentOp)) {
-                if (!tilingViewLikeOp.isSupportedOutTile(mainOutputTile)) {
-                    log.trace("calculateTilingRegions: out tile unsupported for viewOp @ {0}, tile={1}, "
-                              "tileNum={2}",
-                              currentOp->getLoc(), mainOutputTile, tileNumber);
+                } catch (Exception&) {
                     return mlir::failure();
                 }
-                inputTiling = tilingViewLikeOp.backInferTileInfo(mainOutputTile, log);
-            } else {
-                VPUX_THROW("Unsupported operation type {0} for VF", currentOp->getName());
-            }
-        } catch (Exception&) {
-            return mlir::failure();
-        }
-
-        // Store the tiling info for the current operation
-        if (opStorage != nullptr) {
-            opStorage->insert(currentOp, tileNumber, std::make_pair(inputTiling, mainOutputTile));
-            log.trace("TileInfo inserted for operation {0} @ {1} tile {2}, {3}", currentOp->getName(),
-                      currentOp->getLoc(), tileNumber, mainOutputTile);
-        }
-
-        // Process each operand of the current operation
-        for (const auto& op : currentOp->getOperands() | indexed) {
-            const auto operand = op.value();
-            const auto indexOp = op.index();
-
-            if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(operand)) {
-                // Store block argument info
-                storage.insert(std::make_pair(arg.getArgNumber(), currentOp), tileNumber, inputTiling.tiles[indexOp]);
-                log.trace("TileInfo inserted for argument {0} tile {1}, {2}", arg.getArgNumber(), tileNumber,
-                          inputTiling.tiles[indexOp]);
-                continue;
             }
 
-            if (!fusedOps.empty() && !fusedOps.contains(operand.getDefiningOp())) {
-                continue;
-            }
+            const auto& inputTiles = cachedInputTiling != nullptr ? cachedInputTiling->tiles : inputTiling.tiles;
+            // Process each operand of the current operation
+            for (const auto& op : currentOp->getOperands() | indexed) {
+                const auto operand = op.value();
+                const auto indexOp = op.index();
 
-            // Create the tile for the operand and add it to the work queue
-            auto& oneTile = inputTiling.tiles[indexOp];
-            auto inputTile = TileInfo(oneTile.shape, oneTile.offsets, oneTile.axis, mainOutputTile.isCompletedTile);
-            workQueue.emplace_back(operand, inputTile, tileNumber);
+                if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(operand)) {
+                    // Store block argument info
+                    storage.insert(std::make_pair(arg.getArgNumber(), currentOp), tileNumber, inputTiles[indexOp]);
+                    log.trace("TileInfo inserted for argument {0} tile {1}, {2}", arg.getArgNumber(), tileNumber,
+                              inputTiles[indexOp]);
+                    continue;
+                }
+
+                if (!fusedOps.empty() && !fusedOps.contains(operand.getDefiningOp())) {
+                    continue;
+                }
+
+                // Create the tile for the operand and add it to the work queue
+                const auto& oneTile = inputTiles[indexOp];
+                auto inputTile = TileInfo(oneTile.shape, oneTile.offsets, oneTile.axis, mainOutputTile.isCompletedTile);
+                workQueue.emplace_back(operand, std::move(inputTile), tileNumber);
+            }
+            if (opStorage != nullptr) {
+                log.trace("TileInfo inserted for operation {0} @ {1} tile {2}, {3}", currentOp->getName(),
+                          currentOp->getLoc(), tileNumber, mainOutputTile);
+                // Propagate the inferred inputs before moving them; a reconvergent path may retain a larger tile.
+                const std::pair<TilingInfo, TileInfo>* storedTiling = nullptr;
+                if (cachedInputTiling != nullptr) {
+                    storedTiling = &opStorage->insert(currentOp, tileNumber,
+                                                      std::make_pair(*cachedInputTiling, std::move(mainOutputTile)));
+                } else {
+                    storedTiling = &opStorage->insert(
+                            currentOp, tileNumber, std::make_pair(std::move(inputTiling), std::move(mainOutputTile)));
+                }
+                previousTilings[currentOp] = storedTiling;
+            }
         }
     }
 
@@ -292,11 +471,11 @@ int64_t vpux::VPU::getTilingLimit(Dim axis, ArrayRef<mlir::Operation*> operation
         }
     }
 
-    auto axisIncrement = getVFAxisIncrement(axis);
+    auto axisIncrement = VF::v1::getVFAxisIncrement(axis);
     if (hasChannelAxis && axis != Dims4D::Act::C) {
         // If there exists channel tiling, use the channel axis increment logic to get divisible factors
         // otherwise, use the default axis increment
-        axisIncrement = getVFAxisIncrement(Dims4D::Act::C);
+        axisIncrement = VF::v1::getVFAxisIncrement(Dims4D::Act::C);
     }
     VPUX_THROW_WHEN(axisIncrement == nullptr, "Cannot get functions to get values for axis {0}", axis);
 

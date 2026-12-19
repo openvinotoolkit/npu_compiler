@@ -581,6 +581,7 @@ def VPU_AttentionDMAOp :
         provided, the updated caches are returned as the extra `presentK`/`presentV` results, which
         keep the shape and element type of the corresponding `pastK`/`pastV` operand. Both cache
         operands and both cache results are always present or absent together.
+        `querySeqLen` marks the valid (non-padded) rows of a right-padded query chunk.
     }];
 
     let arguments = (ins
@@ -597,6 +598,7 @@ def VPU_AttentionDMAOp :
         Optional<AnyTypeOf<[RankedTensorOf<[SI32]>, VPU_DistributedTensor]>>:$seqLenK,
         Optional<RankedTensorOf<[F16, F32]>>:$k_scale,
         Optional<RankedTensorOf<[F16, F32]>>:$v_scale,
+        Optional<AnyTypeOf<[RankedTensorOf<[SI32]>, VPU_DistributedTensor]>>:$querySeqLen,
         OptionalAttr<IntAttr>:$padSizeS,
         OptionalAttr<IntAttr>:$localWindowSize,
         UnitAttr:$smoothSoftmax,
@@ -613,6 +615,7 @@ def VPU_AttentionDMAOp :
 
     let extraClassDeclaration = [{
         static bool fitsAndLegalForNonFlashKernel(vpux::VPU::AttentionDMAOp origOp);
+        static bool fitsFoldedTslKernel(vpux::VPU::AttentionDMAOp origOp);
         bool fitIntoCMX(::llvm::ArrayRef<vpux::NDTypeInterface> buffers, Byte reservedMem);
         bool fitIntoCMX(::llvm::ArrayRef<vpux::NDTypeInterface> buffers);
     }] # baseExtraClassDeclaration;
@@ -631,6 +634,7 @@ def VPU_AttentionDMAOp :
             "::mlir::Value":$seqLenK,
             "::mlir::Value":$k_scale,
             "::mlir::Value":$v_scale,
+            "::mlir::Value":$querySeqLen,
             "::mlir::IntegerAttr":$padSizeS,
             "::mlir::IntegerAttr":$localWindowSize,
             "::mlir::UnitAttr":$smoothSoftmax,
@@ -1426,9 +1430,9 @@ def VPU_GroupQuantCorrectionOp :
             [
                 DeclareOpInterfaceMethods<VPU_SWOpInterface>,
                 DeclareOpInterfaceMethods<VPU_TilingBuilderOpInterface>,
-                DeclareOpInterfaceMethods<VPU_ClusteredOpInterface, ["isOperationSplitOverBatchCompatible",
-                                                                     "isOperationSplitOverKernelCompatible"]>,
-                DeclareOpInterfaceMethods<VPU_VerticalFusionOpInterface>,
+                DeclareOpInterfaceMethods<VPU_ClusteredOpInterface, ["isOperationSplitOverKernelCompatible"]>,
+                DeclareOpInterfaceMethods<VPU_VerticalFusionOpInterface, ["getReductionDims",
+                                                                        "setReductionAccumulator"]>,
                 DeclareOpInterfaceMethods<ReifyRankedShapedTypeOpInterface, ["reifyResultShapes"]>
             ]
         > {
@@ -1438,7 +1442,7 @@ def VPU_GroupQuantCorrectionOp :
         MatMul computes the product using fp16 activations and ui2 weights, and applies neither scale
         nor zero-point correction. This kernel applies the remaining correction:
 
-            output = scale[g] * (act_out[g] - reduce_sum(act_in[g]) * zp[g])
+            output = accumulator + sum_g(scale[g] * (act_out[g] - reduce_sum(act_in[g]) * zp[g]))
 
         where reduce_sum(act_in[g]) is the sum of activation elements within group g.
 
@@ -1451,10 +1455,13 @@ def VPU_GroupQuantCorrectionOp :
         - `act_in`  : original fp16 activation (before MatMul); [G, 1, 1, GS]
         - `scales`  : per-group per-channel scale factors; [G, OC, 1, 1]
         - `zp`      : per-group per-channel zero points; [G, OC, 1, 1]
-            where G = number of groups, GS = group size, OC = output channels
+        - `accumulator` : optional running result; [1, OC, 1, 1].
+          Without an accumulator, the kernel initializes the output to zero.
+          With an accumulator, the kernel copies the running result into a separate
+          output buffer before continuing the reduction. The accumulator is read-only.
 
         Result:
-        - `output` : corrected result; [G, OC, 1, 1]
+        - `output` : corrected result reduced over groups; [1, OC, 1, 1]
     }];
 
     let arguments = (ins
@@ -1462,12 +1469,13 @@ def VPU_GroupQuantCorrectionOp :
         AnyTypeOf<[4DTensorOf<[F16]>, VPU_DistributedTensor]>:$act_in,
         AnyTypeOf<[4DTensorOf<[F16, F32]>, VPU_DistributedTensor]>:$scales,
         AnyTypeOf<[4DTensorOf<[UI2]>, VPU_DistributedTensor]>:$zp,
+        Optional<AnyTypeOf<[4DTensorOf<[F32]>, VPU_DistributedTensor]>>:$accumulator,
 
         OptionalAttr<VPU_MultiClusterStrategyAttr>:$multiClusterStrategy
     );
 
     let results = (outs
-        AnyTypeOf<[4DTensorOf<[F16]>, VPU_DistributedTensor]>:$output
+        AnyTypeOf<[4DTensorOf<[F32]>, VPU_DistributedTensor]>:$output
     );
 
     let elemComparisonModes = [IE_TypeComparisonMode_ALLOW_DISTRIBUTED_OUTPUT];

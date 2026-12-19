@@ -348,47 +348,53 @@ func.func @SplitNCEConvOverICandOC(%arg0: tensor<1x16640x4x1xf16, {order = #NHWC
 
   // CHECK:       [[INPUT_SLICE0:%.+]] = VPU.Slice [[INPUT]] [0, 0, 0, 0] [1, 5552, 4, 1] : tensor<1x16640x4x1xf16, {order = #NHWC}> to tensor<1x5552x4x1xf16, {order = #NHWC}>
   // CHECK:       [[CONV_OUT0:%.+]] = VPU.NCE.Convolution([[INPUT_SLICE0]], [[FILTER5]], [[WEIGHTS_TABLE5]]) rawFilterShape [4608, 5552, 1, 1] {
+  // CHECK-SAME:    loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 0>}
   // CHECK-SAME:    pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
   // CHECK-SAME:   ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64,
   // CHECK-SAME:                    prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64
-  // CHECK-SAME:                    strides = [1, 1]}
+  // CHECK-SAME:                    strides = [1, 1], tiling_loop_index = 0 : i64}
   // CHECK-SAME:    -> tensor<1x4608x4x1xf16, {order = #NHWC}>
   // CHECK:       [[CONV_OUT1:%.+]] = VPU.NCE.Convolution([[INPUT_SLICE0]], [[FILTER4]], [[WEIGHTS_TABLE4]]) rawFilterShape [4608, 5552, 1, 1] {
+  // CHECK-SAME:    loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 1>}
   // CHECK-SAME:    pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
   // CHECK-SAME:   ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64,
   // CHECK-SAME:                    prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64
-  // CHECK-SAME:                    strides = [1, 1]}
+  // CHECK-SAME:                    strides = [1, 1], tiling_loop_index = 0 : i64}
   // CHECK-SAME:    -> tensor<1x4608x4x1xf16, {order = #NHWC}>
 
 
   // CHECK:       [[CONCAT_OUT0:%.+]] = VPU.Concat([[CONV_OUT0]], [[CONV_OUT1]]) {static_offsets = {{\[\[}}0, 0, 0, 0], [0, 4608, 0, 0]]} : tensor<1x4608x4x1xf16, {order = #NHWC}>, tensor<1x4608x4x1xf16, {order = #NHWC}> -> tensor<1x9216x4x1xf16, {order = #NHWC}>
   // CHECK:       [[INPUT_SLICE1:%.+]] = VPU.Slice [[INPUT]] [0, 5552, 0, 0] [1, 5552, 4, 1] : tensor<1x16640x4x1xf16, {order = #NHWC}> to tensor<1x5552x4x1xf16, {order = #NHWC}>
   // CHECK:       [[CONV_OUT2:%.+]] = VPU.NCE.Convolution([[INPUT_SLICE1]], [[FILTER3]], [[WEIGHTS_TABLE3]]) rawFilterShape [4608, 5552, 1, 1] {
+  // CHECK-SAME:    loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 0>}
   // CHECK-SAME:    pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>
   // CHECK-SAME:   ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64,
   // CHECK-SAME:                    prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64
-  // CHECK-SAME:                    strides = [1, 1]}
+  // CHECK-SAME:                    strides = [1, 1], tiling_loop_index = 1 : i64}
   // CHECK-SAME:    -> tensor<1x4608x4x1xf16, {order = #NHWC}>
   // CHECK:       [[CONV_OUT3:%.+]] = VPU.NCE.Convolution([[INPUT_SLICE1]], [[FILTER2]], [[WEIGHTS_TABLE2]]) rawFilterShape [4608, 5552, 1, 1] {
+  // CHECK-SAME:    loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 1>}
   // CHECK-SAME:    pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
   // CHECK-SAME:   ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64,
   // CHECK-SAME:                    prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64
-  // CHECK-SAME:                    strides = [1, 1]}
+  // CHECK-SAME:                    strides = [1, 1], tiling_loop_index = 1 : i64}
   // CHECK-SAME:    -> tensor<1x4608x4x1xf16, {order = #NHWC}>
 
   // CHECK:       [[CONCAT_OUT1:%.+]] = VPU.Concat([[CONV_OUT2]], [[CONV_OUT3]]) {static_offsets = {{\[\[}}0, 0, 0, 0], [0, 4608, 0, 0]]} : tensor<1x4608x4x1xf16, {order = #NHWC}>, tensor<1x4608x4x1xf16, {order = #NHWC}> -> tensor<1x9216x4x1xf16, {order = #NHWC}>
   // CHECK:       [[INPUT_SLICE2:%.+]] = VPU.Slice [[INPUT]] [0, 11104, 0, 0] [1, 5536, 4, 1] : tensor<1x16640x4x1xf16, {order = #NHWC}> to tensor<1x5536x4x1xf16, {order = #NHWC}>
   // CHECK:       [[CONV_OUT4:%.+]] = VPU.NCE.Convolution([[INPUT_SLICE2]], [[FILTER1]], [[WEIGHTS_TABLE1]]) rawFilterShape [4608, 5536, 1, 1] {
+  // CHECK-SAME:    loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 0>}
   // CHECK-SAME:    pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
   // CHECK-SAME:   ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64,
   // CHECK-SAME:                    prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64
-  // CHECK-SAME:                    strides = [1, 1]}
+  // CHECK-SAME:                    strides = [1, 1], tiling_loop_index = 2 : i64}
   // CHECK-SAME:     -> tensor<1x4608x4x1xf16, {order = #NHWC}>
   // CHECK:       [[CONV_OUT5:%.+]] = VPU.NCE.Convolution([[INPUT_SLICE2]], [[FILTER0]], [[WEIGHTS_TABLE0]]) rawFilterShape [4608, 5536, 1, 1] {
+  // CHECK-SAME:    loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 1>}
   // CHECK-SAME:    pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
   // CHECK-SAME:   ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64,
   // CHECK-SAME:                    prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64
-  // CHECK-SAME:                    strides = [1, 1]}
+  // CHECK-SAME:                    strides = [1, 1], tiling_loop_index = 2 : i64}
   // CHECK-SAME:    -> tensor<1x4608x4x1xf16, {order = #NHWC}>
   // CHECK:       [[CONCAT_OUT2:%.+]] = VPU.Concat([[CONV_OUT4]], [[CONV_OUT5]]) {static_offsets = {{\[\[}}0, 0, 0, 0], [0, 4608, 0, 0]]} : tensor<1x4608x4x1xf16, {order = #NHWC}>, tensor<1x4608x4x1xf16, {order = #NHWC}> -> tensor<1x9216x4x1xf16, {order = #NHWC}>
 
@@ -396,17 +402,19 @@ func.func @SplitNCEConvOverICandOC(%arg0: tensor<1x16640x4x1xf16, {order = #NHWC
   // CHECK:       [[INPUT_SLICE4:%.+]] = VPU.Slice [[CONCAT_OUT1]] [0, 0, 0, 0] [1, 4608, 4, 1] : tensor<1x9216x4x1xf16, {order = #NHWC}> to tensor<1x4608x4x1xf16, {order = #NHWC}>
   // CHECK:       [[ADD_OUT0:%.+]] = VPU.NCE.Eltwise([[INPUT_SLICE3]], [[INPUT_SLICE4]]) {
   // CHECK-NOT:  mpe_engine
+  // CHECK-SAME:    loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 0>}
   // CHECK-SAME:    op_type = #VPU.eltwise_type<ADD>,
   // CHECK-SAME:    ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64, prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64>
-  // CHECK-SAME:  } -> tensor<1x4608x4x1xf16, {order = #NHWC}>
+  // CHECK-SAME:    tiling_loop_index = 3 : i64} -> tensor<1x4608x4x1xf16, {order = #NHWC}>
 
   // CHECK:       [[INPUT_SLICE5:%.+]] = VPU.Slice [[CONCAT_OUT0]] [0, 4608, 0, 0] [1, 4608, 4, 1] : tensor<1x9216x4x1xf16, {order = #NHWC}> to tensor<1x4608x4x1xf16, {order = #NHWC}>
   // CHECK:       [[INPUT_SLICE6:%.+]] = VPU.Slice [[CONCAT_OUT1]] [0, 4608, 0, 0] [1, 4608, 4, 1] : tensor<1x9216x4x1xf16, {order = #NHWC}> to tensor<1x4608x4x1xf16, {order = #NHWC}>
   // CHECK:       [[ADD_OUT1:%.+]] = VPU.NCE.Eltwise([[INPUT_SLICE5]], [[INPUT_SLICE6]]) {
   // CHECK-NOT:  mpe_engine
+  // CHECK-SAME:    loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 1>}
   // CHECK-SAME:    op_type = #VPU.eltwise_type<ADD>,
   // CHECK-SAME:    ppe = #VPU.PPEFp<mode = <NOOP>, clamp_low = -3.4028234663852886E+38 : f64, clamp_high = 3.4028234663852886E+38 : f64, prelu_alpha = [1.000000e+00], adder = 0.000000e+00 : f64>
-  // CHECK-SAME:  } -> tensor<1x4608x4x1xf16, {order = #NHWC}>
+  // CHECK-SAME:    tiling_loop_index = 3 : i64} -> tensor<1x4608x4x1xf16, {order = #NHWC}>
 
   // CHECK:       [[CONCAT_OUT3:%.+]] = VPU.Concat([[ADD_OUT0]], [[ADD_OUT1]]) {static_offsets = {{\[\[}}0, 0, 0, 0], [0, 4608, 0, 0]]} : tensor<1x4608x4x1xf16, {order = #NHWC}>, tensor<1x4608x4x1xf16, {order = #NHWC}> -> tensor<1x9216x4x1xf16, {order = #NHWC}>
 
@@ -414,17 +422,19 @@ func.func @SplitNCEConvOverICandOC(%arg0: tensor<1x16640x4x1xf16, {order = #NHWC
   // CHECK:       [[INPUT_SLICE8:%.+]] = VPU.Slice [[CONCAT_OUT2]] [0, 0, 0, 0] [1, 4608, 4, 1] : tensor<1x9216x4x1xf16, {order = #NHWC}> to tensor<1x4608x4x1xf16, {order = #NHWC}>
   // CHECK:       [[ADD_OUT2:%.+]] = VPU.NCE.Eltwise([[INPUT_SLICE7]], [[INPUT_SLICE8]]) {
   // CHECK-NOT:  mpe_engine
+  // CHECK-SAME:    loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 0>}
   // CHECK-SAME:    op_type = #VPU.eltwise_type<ADD>,
   // CHECK-SAME:    ppe = #VPU.PPEFp<mode = <LPRELU>, clamp_low = -1.250000e+20 : f64, clamp_high = 4.400000e+20 : f64, scale = 1.4012984643248171E-44 : f64, prelu_alpha = [1.000000e-01], adder = 0.000000e+00 : f64>
-  // CHECK-SAME:  } -> tensor<1x4608x4x1xf16, {order = #NHWC}>
+  // CHECK-SAME:    tiling_loop_index = 4 : i64} -> tensor<1x4608x4x1xf16, {order = #NHWC}>
 
   // CHECK:       [[INPUT_SLICE9:%.+]] = VPU.Slice [[CONCAT_OUT3]] [0, 4608, 0, 0] [1, 4608, 4, 1] : tensor<1x9216x4x1xf16, {order = #NHWC}> to tensor<1x4608x4x1xf16, {order = #NHWC}>
   // CHECK:       [[INPUT_SLICE10:%.+]] = VPU.Slice [[CONCAT_OUT2]] [0, 4608, 0, 0] [1, 4608, 4, 1] : tensor<1x9216x4x1xf16, {order = #NHWC}> to tensor<1x4608x4x1xf16, {order = #NHWC}>
   // CHECK:       [[ADD_OUT3:%.+]] = VPU.NCE.Eltwise([[INPUT_SLICE9]], [[INPUT_SLICE10]]) {
   // CHECK-NOT:  mpe_engine
+  // CHECK-SAME:    loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 1>}
   // CHECK-SAME:    op_type = #VPU.eltwise_type<ADD>,
   // CHECK-SAME:    ppe = #VPU.PPEFp<mode = <LPRELU>, clamp_low = -1.250000e+20 : f64, clamp_high = 4.400000e+20 : f64, scale = 1.4012984643248171E-44 : f64, prelu_alpha = [1.000000e-01], adder = 0.000000e+00 : f64>
-  // CHECK-SAME:  } -> tensor<1x4608x4x1xf16, {order = #NHWC}>
+  // CHECK-SAME:    tiling_loop_index = 4 : i64} -> tensor<1x4608x4x1xf16, {order = #NHWC}>
 
   // CHECK:       [[CONCAT_OUT4:%.+]] = VPU.Concat([[ADD_OUT2]], [[ADD_OUT3]]) {static_offsets = {{\[\[}}0, 0, 0, 0], [0, 4608, 0, 0]]} : tensor<1x4608x4x1xf16, {order = #NHWC}>, tensor<1x4608x4x1xf16, {order = #NHWC}> -> tensor<1x9216x4x1xf16, {order = #NHWC}>
 

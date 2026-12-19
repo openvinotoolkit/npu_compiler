@@ -75,8 +75,7 @@ void vpux::arch40xx::buildLowerVPUIP2ELFPipeline(mlir::OpPassManager& pm,
     pm.addPass(ELF::createSetCMXSymbolValuePass(log));
     pm.addPass(ELF::createAddRelocationsForDynamicStridesDMAsPass(log));
     pm.addPass(ELF::createAddELFRelocationsPass(log));
-    pm.addPass(ELF::createRemoveRedundantRegisterSectionsPass(log));
-    pm.addPass(ELF::createRemoveEmptyELFSectionsPass(log));
+    pm.addPass(ELF::createRemoveRedundantSectionsPass(log));
 }
 
 //

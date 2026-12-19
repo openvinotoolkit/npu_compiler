@@ -27,7 +27,7 @@ public:
 
     static void setupLitTestOptionsImpl(DefaultHWOptions40XX& options, VPU::InitCompilerOptions& initCompilerOptions) {
         Base::setupLitTestOptionsImpl(options, initCompilerOptions);
-        setupOptionsCommon(options);
+        setupOptionsCommon(options, initCompilerOptions);
     }
 
     static void setupOptionsImpl(DefaultHWOptions40XX& options, VPU::InitCompilerOptions& initCompilerOptions,
@@ -36,11 +36,13 @@ public:
         if (config.get<vpux::OV::TURBO>()) {
             overwriteIfUnset(options.optimizationLevel, 3);
         }
-        setupOptionsCommon(options, config.get<vpux::OV::LOG_LEVEL>());
+        setupOptionsCommon(options, initCompilerOptions, config.get<vpux::OV::LOG_LEVEL>());
     }
 
-    static void setupOptionsCommon(DefaultHWOptions40XX& options, LogLevel logLevel = LogLevel::None) {
-        setupParamsAccordingToOptimizationLevel(options.optimizationLevel, options);
+    static void setupOptionsCommon(DefaultHWOptions40XX& options, VPU::InitCompilerOptions& initCompilerOptions,
+                                   LogLevel logLevel = LogLevel::None) {
+        setupParamsAccordingToOptimizationLevel(options.optimizationLevel, options,
+                                                initCompilerOptions.enableWeightsDynamicDequantization);
         setupPWLMParams(options, logLevel);
         setupDefaultHWOptionsCommon<DefaultHWOptions40XX>(options);
         // NPU40XX has no native SDPA execution, so every Attention op is decomposed.

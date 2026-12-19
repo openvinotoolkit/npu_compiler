@@ -144,10 +144,55 @@ void rearrangeOperations(mlir::Operation* buffer, mlir::Operation* copy, const b
     }
 }
 
+// A SubView of a SEGMENTED buffer along its clustering axis, moved by CopyOpSequenceWithSubview from the DDR side
+// onto the CMX source, slices the full (global) tensor, so each cluster may start at a different local offset.
+// Such a SubView is marked with per_cluster_offsets and lowered with per-cluster buffer offsets, like an OVERLAPPED
+// one (see perClusterBufferOffset in ConvertViewOpsToDeclarations). The target buffer is the copy destination of the
+// SubView, so it has the SubView's result shape.
+//
+// The per-cluster offsets are turned into bytes with the strides of the whole buffer, which equal the strides of a
+// cluster's segment only when the clustering axis is the outermost non-trivial axis in memory order (e.g. H of NHWC).
+// For any other axis the SubView is not marked and the uniform local offset check applies.
+//
+// Sub-byte element types are not marked either: their strided copies may not be byte aligned, so
+// ConvertVPUIPCopyToSWCopy can turn the Copy into a SW.Kernel, which cannot consume per_cluster_offsets.
+//
+// The same holds for a SubView with non-unit static strides: its result strides already include the step, but the
+// per-cluster offsets are in source coordinates, so the byte offsets would be scaled by the step once too often.
+bool needsPerClusterOffsets(vpux::VPUIP::DistributedBufferType sourceType,
+                            vpux::VPUIP::DistributedBufferType targetType, VPUIP::SubViewOp subViewOp) {
+    if (subViewOp == nullptr || sourceType.getDistribution().getMode().getValue() != VPU::DistributionMode::SEGMENTED) {
+        return false;
+    }
+    if (const auto strides = subViewOp.getStaticStrides()) {
+        if (llvm::any_of(parseIntArrayAttr<int64_t>(strides.value()), [](int64_t stride) {
+                return stride != 1;
+            })) {
+            return false;
+        }
+    }
+    const auto tileIndex = VPUIP::getTilingDimIndex(sourceType);
+    if (!tileIndex.has_value()) {
+        return false;
+    }
+    const auto tilingDim = Dim(tileIndex.value());
+    if (sourceType.getShape()[tilingDim] == targetType.getShape()[tilingDim]) {
+        return false;
+    }
+    const auto memShape = sourceType.getDimsOrder().toMemoryOrder(sourceType.getShape());
+    const auto tilingMemDim = sourceType.getDimsOrder().toMemDim(tilingDim);
+    for (auto idx : irange(tilingMemDim.ind())) {
+        if (memShape[MemDim(idx)] != 1) {
+            return false;
+        }
+    }
+    return sourceType.getElemTypeSize() >= Byte(1).to<Bit>();
+}
+
 bool areDistributedBufferTypesCompatible(vpux::VPUIP::DistributedBufferType inDistributedType,
                                          vpux::VPUIP::DistributedBufferType outDistributedType,
-                                         bool allowDifferentPerClusterMemoryView,
-                                         ArrayRef<int64_t> subViewOffsets = {}) {
+                                         bool allowDifferentPerClusterMemoryView, ArrayRef<int64_t> subViewOffsets = {},
+                                         bool perClusterOffsets = false) {
     if (mlir::succeeded(VPU::isDistributedCastCompatible(inDistributedType, outDistributedType))) {
         return true;
     }
@@ -179,6 +224,16 @@ bool areDistributedBufferTypesCompatible(vpux::VPUIP::DistributedBufferType inDi
     // When a SubViewOp sits between source and target, the target's per-cluster offsets are relative
     // to the subview output. Adjust them by the subview's static offsets so the comparison is in the
     // source buffer's coordinate space.
+    // For a non-OVERLAPPED source the SubView is lowered to a single base offset (its static offset) shared
+    // by all clusters, so the target data must also start at that same local offset inside every cluster's
+    // source segment. E.g. source SEGMENTED H [32,30,30] @ [0,32,62], SubView H offset 1, target [31,30,30]
+    // @ [0,31,61]: every cluster contains its range, but the local starts are [1,0,0] and clusters 1 and 2
+    // would read one row past their start. An OVERLAPPED source, or a SubView that will be marked with
+    // per_cluster_offsets (perClusterOffsets), gets per-cluster offsets when lowered (see perClusterBufferOffset in
+    // ConvertViewOpsToDeclarations), so different local starts are fine there.
+    const auto needsUniformLocalOffset =
+            !subViewOffsets.empty() && !perClusterOffsets &&
+            inDistributedType.getDistribution().getMode().getValue() != VPU::DistributionMode::OVERLAPPED;
     for (size_t i = 0; i < sourceMemoryOffsets.size(); i++) {
         auto sourceMemoryOffset = sourceMemoryOffsets[i].raw();
         auto targetMemoryOffset = targetMemoryOffsets[i].raw();
@@ -191,6 +246,10 @@ bool areDistributedBufferTypesCompatible(vpux::VPUIP::DistributedBufferType inDi
             }
             if ((sourceMemoryOffset[j] > adjustedTargetOffset) ||
                 ((sourceMemoryOffset[j] + sourceMemoryShape[j]) < (adjustedTargetOffset + targetMemoryShape[j]))) {
+                return false;
+            }
+            if (needsUniformLocalOffset && j < subViewOffsets.size() &&
+                (adjustedTargetOffset - sourceMemoryOffset[j]) != subViewOffsets[j]) {
                 return false;
             }
         }
@@ -214,8 +273,9 @@ bool isLegalAndBenefitCreateCopyFromCMXToCMX(mlir::Operation* grandparentOp, VPU
     if (subViewOp != nullptr) {
         svOffsets = parseIntArrayAttr<int64_t>(subViewOp.getStaticOffsets());
     }
-    auto isDistributedTypeCompatibleWithCMXCopy =
-            areDistributedBufferTypesCompatible(srcDistributedType, dstDistributedType, true, svOffsets);
+    auto isDistributedTypeCompatibleWithCMXCopy = areDistributedBufferTypesCompatible(
+            srcDistributedType, dstDistributedType, true, svOffsets,
+            needsPerClusterOffsets(srcDistributedType, dstDistributedType, subViewOp));
     if (!isDistributedTypeCompatibleWithCMXCopy) {
         return false;
     }
@@ -316,8 +376,9 @@ bool isLegalAndBenefitCreateCopyFromCMXToCMX(mlir::Operation* grandparentOp, VPU
                     auto userSvOffsets = parseIntArrayAttr<int64_t>(userSubViewOp.getStaticOffsets());
 
                     return (dstDistributedType != nullptr) &&
-                           areDistributedBufferTypesCompatible(srcDistributedType, dstDistributedType, true,
-                                                               userSvOffsets);
+                           areDistributedBufferTypesCompatible(
+                                   srcDistributedType, dstDistributedType, true, userSvOffsets,
+                                   needsPerClusterOffsets(srcDistributedType, dstDistributedType, userSubViewOp));
                 }
 
                 return false;
@@ -3651,6 +3712,14 @@ mlir::LogicalResult CopyOpSequenceWithSubview::matchAndRewrite(VPUIP::CopyOp cop
         return mlir::failure();
     }
 
+    // A SubView with per_cluster_offsets may only be used by DMAs, so it cannot become the source of a new SubView
+    auto parentInputSubViewOp = parentCopyOp.getInput().getDefiningOp<VPUIP::SubViewOp>();
+    if (parentInputSubViewOp != nullptr && parentInputSubViewOp.getPerClusterOffsets()) {
+        nestedLogger.trace(
+                "CopyOpSequenceWithSubview: Parent copy input is a SubView with per-cluster offsets, skipping");
+        return mlir::failure();
+    }
+
     auto inputDistributedType = mlir::dyn_cast<vpux::VPUIP::DistributedBufferType>(parentCopyOp.getInput().getType());
     if (inputDistributedType == nullptr) {
         nestedLogger.trace("CopyOpSequenceWithSubview: Parent copy has no distributed input, skipping");
@@ -3681,6 +3750,9 @@ mlir::LogicalResult CopyOpSequenceWithSubview::matchAndRewrite(VPUIP::CopyOp cop
                 vpux::getIntArrayOfArray(rewriter.getContext(), outputDistributedType.getPerClusterMemoryShapes()),
                 vpux::getIntArrayOfArray(rewriter.getContext(),
                                          outputDistributedType.getPerClusterMemoryShapeOffsets()));
+        if (needsPerClusterOffsets(inputDistributedType, outputDistributedType, subViewOp)) {
+            newSubViewOp.setPerClusterOffsets(true);
+        }
         nestedLogger.trace("CopyOpSequenceWithSubview: created new subview at '{0}' with type {1}",
                            newSubViewOp->getLoc(), newSubViewOp->getResult(0).getType());
 

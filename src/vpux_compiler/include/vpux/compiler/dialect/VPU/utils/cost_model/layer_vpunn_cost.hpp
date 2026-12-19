@@ -63,19 +63,26 @@ struct VPUNNCostParameters {
     bool _withDMAs = true;
 };
 
+// RAII guard that temporarily changes the strategy attribute on the actual operation IR.
+// Destruction restores the previous attribute state, including absence, on normal exit, early return or exception.
 class MultiClusterStrategySetter {
 public:
     MultiClusterStrategySetter(mlir::Operation* operation, VPU::MultiClusterStrategy strategy);
     ~MultiClusterStrategySetter();
 
+    MultiClusterStrategySetter(const MultiClusterStrategySetter&) = delete;
+    MultiClusterStrategySetter& operator=(const MultiClusterStrategySetter&) = delete;
+    MultiClusterStrategySetter(MultiClusterStrategySetter&&) = delete;
+    MultiClusterStrategySetter& operator=(MultiClusterStrategySetter&&) = delete;
+
 private:
     /*
-     *  Set temporary strategy on operation, returns original one
+     *  Save the original strategy and install the temporary strategy if different.
      */
     void setTemporaryStrategy(VPU::MultiClusterStrategy tempStrategy);
 
     /*
-     *  Remove temporary strategy and set original one
+     *  Restore the original strategy, or remove the attribute if originally absent.
      */
     void removeTemporaryStrategy();
 
@@ -131,7 +138,8 @@ public:
      */
     SmallVector<StrategyCost> getSpillingWriteCostsForAllTiles(
             mlir::Operation* operation, const VPUNNCostParameters& parameters,
-            std::function<vpux::NDTypeInterface(const TileInfo&)> getOutputType = nullptr) const;
+            std::function<vpux::NDTypeInterface(const TileInfo&)> getOutputType = nullptr,
+            bool applyStridedRowsCost = true) const;
 
     /*
      *  Get the cost of DMA reads from DDR
@@ -153,7 +161,8 @@ public:
             std::function<vpux::NDTypeInterface(const TileInfo&)> getOperandType = nullptr) const;
 
     StrategyCost getSpillingTypeCost(vpux::NDTypeInterface type, vpux::DmaDirectionType dmaDirection,
-                                     const std::optional<ShapeRef>& tileAxis = std::nullopt) const;
+                                     const std::optional<ShapeRef>& tileAxis = std::nullopt,
+                                     bool applyStridedRowsCost = true) const;
     void resetNNCacheCounter();
     void printNNCacheStatistics() const;
 
@@ -181,6 +190,7 @@ private:
     size_t getNumClusterCorrectionSize(VPU::MultiClusterStrategy strategy) const;
 
     config::ArchKind _arch;
+    config::Platform _platform;
     int64_t _numTiles;
     int64_t _numDPUs;
     int64_t _numShaveActs;

@@ -86,7 +86,8 @@ bool VPU::isOperationSplitOverHeightCompatible(mlir::Operation* op, const vpux::
                             ? distributions.at(mlir::cast<vpux::VPU::SparseTensorType>(outputTileType).getData())
                             : distributions.at(outputTileType);
             if (distribution.getMemoryShapes().empty()) {
-                auto optionalPerClusterMemoryShapes = VPU::getPerClusterMemoryShapes(outputShape, distribution);
+                auto optionalPerClusterMemoryShapes =
+                        VPU::getPerClusterMemoryShapes(op->getContext(), outputShape, distribution);
                 if (!optionalPerClusterMemoryShapes.has_value()) {
                     return false;
                 }
@@ -115,7 +116,7 @@ bool VPU::isOperationSplitOverHeightCompatible(mlir::Operation* op, const vpux::
                             : distributions.at(inputTileType);
             if (distribution.getMemoryShapes().empty()) {
                 auto optionalPerClusterMemoryShapes =
-                        VPU::getPerClusterMemoryShapes(inputTileType.getShape(), distribution);
+                        VPU::getPerClusterMemoryShapes(op->getContext(), inputTileType.getShape(), distribution);
                 if (!optionalPerClusterMemoryShapes.has_value()) {
                     return false;
                 }
@@ -389,7 +390,8 @@ bool VPU::isOperationSplitOverKernelCompatible(mlir::Operation* op, ShapeRef out
                                 "Missing filter distribution for data type '{0}' in op '{1}'",
                                 mlir::Type(filterDataType), *nceOperation);
                 const auto& filterDistribution = filterDistributionIt->second;
-                computeOffsets = VPU::getPerClusterComputeShapeOffsets(filterDataType.getShape(), filterDistribution);
+                computeOffsets = VPU::getPerClusterComputeShapeOffsets(nceOp->getContext(), filterDataType.getShape(),
+                                                                       filterDistribution);
             }
             if (!computeOffsets.empty()) {
                 int64_t startOC = computeOffsets[0][Dims4D::Filter::OC];

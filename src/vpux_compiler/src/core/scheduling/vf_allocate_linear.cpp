@@ -13,15 +13,507 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallSet.h>
 #include <llvm/ADT/SmallVector.h>
 
 #include <algorithm>
+#include <array>
+#include <optional>
+#include <tuple>
 #include <utility>
 
 using namespace vpux;
 
 namespace {
 using ExcludedRangeOffsetAndSize = std::pair<vpux::AddressType, vpux::AddressType>;
+
+// A placeholder when the buffer is not yet assigned to any pool.
+constexpr auto noPool = std::numeric_limits<size_t>::max();
+// Reserve two pools for each executor for double-buffering.
+constexpr size_t poolsPerExecutor = 2;
+constexpr size_t executorCount = 2;
+constexpr size_t computePoolCount = poolsPerExecutor * executorCount;
+// Bytes per pool, indexed by executor: DPU = 0, SHAVE = 1.
+using ExecutorPoolSizes = std::array<AddressType, executorCount>;
+
+// Operation positions index templateBody; buffer indices index classifier.buffers.
+//
+// Example with nonpersistent buffer records a=0 through s=18:
+//   pos 0: DATA_IN       -> a
+//   pos 1: DPU      a   -> b
+//   pos 2: DPU      b,c -> d
+//   pos 3: SHAVE    d   -> e
+//   pos 4: DPU      e,f -> g
+//   pos 5: DPU      g   -> h
+//   pos 6: DPU      h,i -> j
+//   pos 7: SHAVE    j,k -> l
+//   pos 8: SHAVE    l,m -> n
+//   pos 9: SHAVE    n   -> o
+//   pos 10: SHAVE   o,p -> q
+//   pos 11: SHAVE   q,r -> s
+//
+//   opExecutors        = [nullopt, DPU, DPU, SHAVE, DPU, DPU, DPU, SHAVE, SHAVE,
+//                         SHAVE, SHAVE, SHAVE]
+//   ownedBufferIndices = [{}, {a,b}, {c,d}, {e}, {f,g}, {h}, {i,j}, {k,l}, {m,n},
+//                         {o}, {p,q}, {r,s}]
+//   ownedInputs        = [{}, {a}, {c}, {}, {f}, {}, {i}, {k}, {m}, {}, {p}, {r}]
+//   ownerOp            = [1,1,2,2,3,4,4,5,6,6,7,7,8,8,9,10,10,11,11] // a..s
+//   firstClaimedAsInput = [true,false,true,false,false,true,false,false,true,false,
+//                          true,false,true,false,false,true,false,true,false]
+//
+// DATA_IN does not claim a; its first compute consumer does. Likewise, SHAVE
+// consumes d without claiming it again: d retains the DPU ownership from pos 2.
+struct ExecutorBufferOwnership {
+    // Resolved executor, or nullopt for operations that do not claim pool storage.
+    SmallVector<std::optional<config::ExecutorKind>> opExecutors;
+    // Records first claimed by each operation, with inputs visited before outputs.
+    SmallVector<SmallVector<size_t>> ownedBufferIndices;
+    // Only newly claimed input records, not every input of the operation.
+    SmallVector<SmallVector<size_t>> ownedInputs;
+    // First claiming operation per record, or noPool for unowned records.
+    SmallVector<size_t> ownerOp;
+    // Records first claimed as inputs; capacity promotion preserves these inputs.
+    SmallVector<bool> firstClaimedAsInput;
+    // Position of the first operation of the group the operation belongs to, or noPool if it is not grouped. A group
+    // is a compute op together with the DATA_UPDATE copies (possibly chained) feeding it; it shares one pool
+    // assignment that starts at the first group member that is not skipped by assignExecutorPools (the head, unless
+    // its buffers were all promoted to carry-over).
+    SmallVector<size_t> groupHead;
+};
+
+// Classify the each buffer in LoopBody to the template of ExecutorPools.
+// The buffers should be classified according to which executor first claims them in the template body.
+ExecutorBufferOwnership collectExecutorBufferOwnership(const LoopBody& templateBody,
+                                                       const ClassifierVFResult& classifier,
+                                                       const llvm::DenseSet<mlir::Value>& admittedPersistentBufs) {
+    ExecutorBufferOwnership ownership;
+    ownership.opExecutors.resize(templateBody.size());
+    ownership.ownedBufferIndices.resize(templateBody.size());
+    ownership.ownedInputs.resize(templateBody.size());
+    ownership.groupHead.assign(templateBody.size(), noPool);
+    ownership.ownerOp.assign(classifier.buffers.size(), noPool);
+    ownership.firstClaimedAsInput.assign(classifier.buffers.size(), false);
+    const auto dataUpdateExecutors = resolveDataUpdateExecutorsForDpuShvDoubleBuffering(templateBody);
+    for (size_t opPos = 0; opPos < templateBody.size(); ++opPos) {
+        const auto& info = templateBody[opPos];
+        if (info.allocationType != AllocationType::COMPUTE && info.allocationType != AllocationType::DATA_UPDATE) {
+            continue;
+        }
+        auto executor = info.queueType.type;
+        if (info.allocationType == AllocationType::DATA_UPDATE && dataUpdateExecutors[opPos].has_value()) {
+            executor = dataUpdateExecutors[opPos].value();
+        }
+        if (executor != config::ExecutorKind::DPU && executor != config::ExecutorKind::SHAVE_ACT) {
+            continue;
+        }
+        ownership.opExecutors[opPos] = executor;
+        const auto claim = [&](mlir::Value buffer) {
+            const auto recIt = classifier.valueToRecord.find(buffer);
+            if (recIt == classifier.valueToRecord.end() || admittedPersistentBufs.contains(buffer)) {
+                return;
+            }
+            const auto recIdx = recIt->second;
+            if (ownership.ownerOp[recIdx] == noPool) {
+                ownership.ownerOp[recIdx] = opPos;
+                ownership.ownedBufferIndices[opPos].push_back(recIdx);
+            }
+        };
+        for (auto buffer : info.inBuffers) {
+            claim(buffer);
+        }
+        ownership.ownedInputs[opPos] = ownership.ownedBufferIndices[opPos];
+        for (const auto idx : ownership.ownedInputs[opPos]) {
+            ownership.firstClaimedAsInput[idx] = true;
+        }
+        for (auto buffer : info.outBuffers) {
+            claim(buffer);
+        }
+    }
+
+    // A DATA_UPDATE copy only produces data for the compute op that consumes it. Group each copy with its actual
+    // consumer, following chains of copies, so that they share one pool assignment that starts at the first copy;
+    // the inputs of all members are attributed to the assignment of the group. Without this, the copy (which claims no
+    // input buffer) would continue the pool of the previous group while its consumer alternates to the other pool, so
+    // the next group's small input would be placed over the previous group's live buffers and its DMA could not start
+    // before the previous compute task finished. Independent copies feeding different compute ops form separate groups,
+    // even if their positions interleave:
+    //
+    //   COPY -> a, COPY -> b, DPU(a, A), DPU(b, B)   =>   groups {COPY a, DPU1} and {COPY b, DPU2}
+    const auto findConsumer = [&](size_t copyPos) {
+        // Walk copy -> next op reading its output until a compute op is reached.
+        auto current = copyPos;
+        llvm::SmallSet<size_t, 4> visited;
+        while (visited.insert(current).second) {
+            std::optional<size_t> consumer;
+            for (size_t pos = current + 1; pos < templateBody.size() && !consumer.has_value(); ++pos) {
+                if (!ownership.opExecutors[pos].has_value()) {
+                    continue;
+                }
+                if (llvm::any_of(templateBody[current].outBuffers, [&](mlir::Value out) {
+                        return llvm::is_contained(templateBody[pos].inBuffers, out);
+                    })) {
+                    consumer = pos;
+                }
+            }
+            if (!consumer.has_value()) {
+                return noPool;
+            }
+            if (templateBody[*consumer].allocationType != AllocationType::DATA_UPDATE) {
+                return *consumer;
+            }
+            current = *consumer;
+        }
+        return noPool;
+    };
+    llvm::DenseMap<size_t, size_t> consumerHead;  // compute position -> earliest copy position feeding it
+    SmallVector<size_t> consumerOfCopy(templateBody.size(), noPool);
+    for (size_t opPos = 0; opPos < templateBody.size(); ++opPos) {
+        if (!ownership.opExecutors[opPos].has_value() ||
+            templateBody[opPos].allocationType != AllocationType::DATA_UPDATE) {
+            continue;
+        }
+        const auto consumer = findConsumer(opPos);
+        if (consumer == noPool || ownership.opExecutors[consumer] != ownership.opExecutors[opPos]) {
+            continue;
+        }
+        consumerOfCopy[opPos] = consumer;
+        consumerHead.try_emplace(consumer, opPos);  // positions are visited in increasing order
+    }
+    for (size_t opPos = 0; opPos < templateBody.size(); ++opPos) {
+        if (consumerOfCopy[opPos] == noPool) {
+            continue;
+        }
+        const auto head = consumerHead.find(consumerOfCopy[opPos])->second;
+        ownership.groupHead[opPos] = head;
+        ownership.groupHead[consumerOfCopy[opPos]] = head;
+    }
+    return ownership;
+}
+
+// Executor pool assignment
+//
+// Example with nonpersistent buffer records a=0 through s=18:
+//   pos 0: DATA_IN       -> a
+//   pos 1: DPU      a   -> b
+//   pos 2: DPU      b,c -> d
+//   pos 3: SHAVE    d   -> e
+//   pos 4: DPU      e,f -> g
+//   pos 5: DPU      g   -> h
+//   pos 6: DPU      h,i -> j
+//   pos 7: SHAVE    j,k -> l
+//   pos 8: SHAVE    l,m -> n
+//   pos 9: SHAVE    n   -> o
+//   pos 10: SHAVE   o,p -> q
+//   pos 11: SHAVE   q,r -> s
+//   pos 5 and 9 are output-only; they continue the assignment from pos 4 and 8.
+//
+//   record indices: a..s = 0..18
+//   poolAssignmentOps = [[1,4], [2,6], [3,8,11], [7,10]] // DPU0,DPU1,SHAVE0,SHAVE1
+//   pos 9 is absent: it continues the SHAVE0 assignment started at pos 8.
+//   assignmentBuffers = [{}, {a,b}, {c,d}, {e}, {f,g,h}, {}, {i,j}, {k,l},
+//                        {m,n,o}, {}, {p,q}, {r,s}]     // indexed by start position
+//   bufferToPool      = [0,0,1,1,2,0,0,0,1,1,3,3,2,2,2,3,3,2,2] // indexed by records a=0 through s=18
+//
+// A value promoted to carry-over has no compute-pool assignment; its pool index
+// is filled in later by assignCarryOverPools().
+struct ExecutorPoolAssignment {
+    // Record index -> pool index; noPool for carry-over or unowned records until
+    // assignCarryOverPools fills in the carry-over entries.
+    SmallVector<size_t> bufferToPool;
+    // Per compute pool, template positions that start successive assignments.
+    std::array<SmallVector<size_t>, computePoolCount> poolAssignmentOps;
+    // Buffer-record indices sharing an assignment, indexed by its starting operation position.
+    SmallVector<SmallVector<size_t>> assignmentBuffers;
+    // Newly claimed input records of all operations sharing an assignment, indexed by its starting operation
+    // position. Unlike ownership.ownedInputs it follows the actual assignment start, so it stays correct when a
+    // group's head is skipped because its buffers were promoted to carry-over.
+    SmallVector<SmallVector<size_t>> assignmentInputs;
+};
+
+// Alternate executor pools when an operation first claims new input buffers.
+// Fact that operation has new input buffer indicated the need to prefetching it
+// what will benefit from swithing to new pool as then it will happen in parallel
+// If it only claims new outputs, initially assign them to the executor's current pool.
+ExecutorPoolAssignment assignExecutorPools(const ExecutorBufferOwnership& ownership, ArrayRef<bool> carryOver) {
+    ExecutorPoolAssignment assignments;
+    assignments.bufferToPool.assign(carryOver.size(), noPool);
+    assignments.assignmentBuffers.resize(ownership.opExecutors.size());
+    assignments.assignmentInputs.resize(ownership.opExecutors.size());
+    std::array<size_t, 2> nextPool = {0, 0};
+    std::array<size_t, 2> currentAssignment = {noPool, noPool};
+    SmallVector<size_t> assignmentPool(ownership.opExecutors.size(), noPool);
+    // Group head position -> start position of the assignment opened for the group; the first member that is not
+    // skipped opens it.
+    SmallVector<size_t> groupAssignment(ownership.opExecutors.size(), noPool);
+    for (size_t opPos = 0; opPos < ownership.opExecutors.size(); ++opPos) {
+        if (!llvm::any_of(ownership.ownedBufferIndices[opPos], [&](size_t recIdx) {
+                return !carryOver[recIdx];
+            })) {
+            // Skip operations that only own carry-over buffers.
+            continue;
+        }
+        const size_t executorIdx = ownership.opExecutors[opPos] == config::ExecutorKind::DPU ? 0 : 1;
+        // A member of a copy/compute group joins the pool assignment opened by the first member of its group that
+        // is not skipped. If the head was skipped (it only owns carry-over buffers) that member opens the assignment.
+        const auto head = ownership.groupHead[opPos];
+        const bool joinsGroup = head != noPool && groupAssignment[head] != noPool;
+        size_t assignmentIdx;
+        bool startedAssignment = false;
+        if (joinsGroup) {
+            assignmentIdx = groupAssignment[head];
+            currentAssignment[executorIdx] = assignmentIdx;
+        } else {
+            // Need to assign when the opPos has non-carry-over buffer to allocate, or the current executors slots
+            // are free.
+            const bool startsAssignment = currentAssignment[executorIdx] == noPool || head != noPool ||
+                                          llvm::any_of(ownership.ownedInputs[opPos], [&](size_t recIdx) {
+                                              return !carryOver[recIdx];
+                                          });
+            if (startsAssignment) {
+                startedAssignment = true;
+                currentAssignment[executorIdx] = opPos;
+                assignmentPool[opPos] = executorIdx * poolsPerExecutor + nextPool[executorIdx]++ % poolsPerExecutor;
+                assignments.poolAssignmentOps[assignmentPool[opPos]].push_back(opPos);
+                if (head != noPool) {
+                    groupAssignment[head] = opPos;
+                }
+            }
+            assignmentIdx = currentAssignment[executorIdx];
+        }
+        const auto poolIdx = assignmentPool[assignmentIdx];
+        if (joinsGroup || startedAssignment) {
+            // Operations continuing an assignment own only carry-over inputs, which need no reservation.
+            llvm::append_range(assignments.assignmentInputs[assignmentIdx], ownership.ownedInputs[opPos]);
+        }
+        for (const auto recIdx : ownership.ownedBufferIndices[opPos]) {
+            if (!carryOver[recIdx]) {
+                assignments.bufferToPool[recIdx] = poolIdx;
+                assignments.assignmentBuffers[assignmentIdx].push_back(recIdx);
+            }
+        }
+    }
+    return assignments;
+}
+
+// Use classifier last-use positions to promote values still live at pool reuse.
+// carryOver is updated monotonically; true means assignments must be rebuilt,
+// not that allocation has succeeded. Such example all buffers which have longer
+// life time which extends beyond the current pool instance
+// Example: DPU0 assignment starts at [1,4], DPU1 at [2,6]. Assume each
+// assignment initially owns one buffer; bufN denotes the buffer assigned at pos N,
+// not its classifier record index. All carryOver flags are initially false.
+//
+//                       buf1 | buf2 | buf4 | buf6
+// Assigned at pos:         1 |    2 |    4 |    6
+// DPU0:                    X |    - |    X |    -
+// DPU1:                    - |    X |    - |    X
+// LastUse:                 5 |    3 |    7 |    8
+// Next reusePos:           4 |    6 |    - |    -
+// Marked carry-over:     yes |   no |   no |   no
+//
+// buf1 is still live when DPU0 is reused: lastUse=5 >= reusePos=4.
+// buf2 dies before DPU1 is reused: lastUse=3 < reusePos=6.
+// buf4 and buf6 have no later reuse in this example, so this pass does not
+// promote them. Cross-iteration input reservations are checked separately.
+bool promoteBuffersCrossingPoolReuseToCarryOverPool(const ExecutorPoolAssignment& assignments,
+                                                    const ClassifierVFResult& classifier, SmallVector<bool>& carryOver,
+                                                    const Logger& log) {
+    bool promoted = false;
+    for (const auto& owners : assignments.poolAssignmentOps) {
+        for (size_t assignmentIdx = 1; assignmentIdx < owners.size(); ++assignmentIdx) {
+            const auto reusePos = owners[assignmentIdx];
+            for (const auto recIdx : assignments.assignmentBuffers[owners[assignmentIdx - 1]]) {
+                if (!carryOver[recIdx] && classifier.buffers[recIdx].lastUseOp >= reusePos) {
+                    carryOver[recIdx] = true;
+                    promoted = true;
+                    log.trace("Carry-over record {0}: last use {1} crosses pool reuse at {2}", recIdx,
+                              classifier.buffers[recIdx].lastUseOp, reusePos);
+                }
+            }
+        }
+    }
+    return promoted;
+}
+
+// Return each executor's largest local operation footprint, excluding carryOver
+// and records owned by the other executor. poolAlignment rounds each buffer's
+// byte contribution; persistent records were excluded during ownership collection.
+ExecutorPoolSizes computeExecutorPoolSizes(const LoopBody& templateBody, const ClassifierVFResult& classifier,
+                                           const ExecutorBufferOwnership& ownership, ArrayRef<bool> carryOver,
+                                           AddressType poolAlignment) {
+    ExecutorPoolSizes computePoolSizes = {0, 0};
+    for (size_t opPos = 0; opPos < templateBody.size(); ++opPos) {
+        if (!ownership.opExecutors[opPos].has_value()) {
+            continue;
+        }
+        llvm::DenseSet<size_t> counted;
+        AddressType localBytes = 0;
+        const auto countLocal = [&](mlir::Value buffer) {
+            const auto it = classifier.valueToRecord.find(buffer);
+            if (it == classifier.valueToRecord.end()) {
+                return;
+            }
+            const auto idx = it->second;
+            if (ownership.ownerOp[idx] == noPool || carryOver[idx] ||
+                ownership.opExecutors[ownership.ownerOp[idx]] != ownership.opExecutors[opPos] ||
+                !counted.insert(idx).second) {
+                return;
+            }
+            localBytes += vpux::alignValUp(classifier.buffers[idx].size, poolAlignment);
+        };
+        for (auto buffer : templateBody[opPos].inBuffers) {
+            countLocal(buffer);
+        }
+        for (auto buffer : templateBody[opPos].outBuffers) {
+            countLocal(buffer);
+        }
+        const size_t executorIdx = ownership.opExecutors[opPos] == config::ExecutorKind::DPU ? 0 : 1;
+        computePoolSizes[executorIdx] = std::max(computePoolSizes[executorIdx], localBytes);
+    }
+    return computePoolSizes;
+}
+
+// Return a reservation-start position per classifier record for executor
+// pool owned buffers. Accelerate the next inputs to just after the previous inputs in its pool;
+// leave other records at its original firstUseOp. This models intra-iteration storage demand
+// to account for prefetching, not DMA readiness itself.
+SmallVector<size_t> computeInputsEarliestReservationStart(const ExecutorPoolAssignment& assignments,
+                                                          const ClassifierVFResult& classifier) {
+    SmallVector<size_t> firstUse;
+    firstUse.reserve(classifier.buffers.size());
+    for (const auto& rec : classifier.buffers) {
+        firstUse.push_back(rec.firstUseOp);
+    }
+    for (const auto& owners : assignments.poolAssignmentOps) {
+        for (size_t assignmentIdx = 1; assignmentIdx < owners.size(); ++assignmentIdx) {
+            const auto previous = owners[assignmentIdx - 1];
+            if (assignments.assignmentInputs[previous].empty()) {
+                continue;
+            }
+            size_t loadStart = 0;
+            for (const auto idx : assignments.assignmentInputs[previous]) {
+                loadStart = std::max(loadStart, classifier.buffers[idx].lastUseOp + 1);
+            }
+            for (const auto idx : assignments.assignmentInputs[owners[assignmentIdx]]) {
+                firstUse[idx] = std::min(firstUse[idx], loadStart);
+            }
+        }
+    }
+    return firstUse;
+}
+
+// Check input-prefetch storage demand, including inputs of the next iteration.
+// computePoolSizes and poolAlignment are byte capacities and packing alignment.
+// carryOver is an in/out record mask; promoted is reset, then set on any promotion.
+// Return false if inputs cannot fit even after promoting eligible intermediates;
+// partial mask updates must then be discarded. On true with promotedNewCarryOverBufs=true, rebuild
+// assignments and capacities before accepting the layout. No addresses are allocated.
+bool reserveExecutorPoolInputs(const ExecutorBufferOwnership& ownership, const ExecutorPoolAssignment& assignments,
+                               const ClassifierVFResult& classifier, const ExecutorPoolSizes& computePoolSizes,
+                               AddressType poolAlignment, SmallVector<bool>& carryOver, bool& promotedNewCarryOverBufs,
+                               const Logger& log) {
+    const auto firstUse = computeInputsEarliestReservationStart(assignments, classifier);
+    const auto bodySize = ownership.opExecutors.size();
+    promotedNewCarryOverBufs = false;
+    for (size_t pool = 0; pool < computePoolCount; ++pool) {
+        size_t nextIterationLoadStart = bodySize;
+        AddressType nextIterationInputBytes = 0;
+        const auto& owners = assignments.poolAssignmentOps[pool];
+        if (!owners.empty() && !assignments.assignmentInputs[owners.back()].empty()) {
+            nextIterationLoadStart = 0;
+            for (const auto idx : assignments.assignmentInputs[owners.back()]) {
+                nextIterationLoadStart = std::max(nextIterationLoadStart, classifier.buffers[idx].lastUseOp + 1);
+            }
+            for (const auto idx : assignments.assignmentInputs[owners.front()]) {
+                if (!carryOver[idx]) {
+                    nextIterationInputBytes += vpux::alignValUp(classifier.buffers[idx].size, poolAlignment);
+                }
+            }
+        }
+        for (size_t pos = 0; pos < bodySize; ++pos) {
+            SmallVector<size_t> live;
+            AddressType liveBytes = pos >= nextIterationLoadStart ? nextIterationInputBytes : 0;
+            for (size_t idx = 0; idx < classifier.buffers.size(); ++idx) {
+                const auto& rec = classifier.buffers[idx];
+                if (assignments.bufferToPool[idx] == pool && !carryOver[idx] && firstUse[idx] <= pos &&
+                    pos <= rec.lastUseOp) {
+                    live.push_back(idx);
+                    liveBytes += vpux::alignValUp(rec.size, poolAlignment);
+                }
+            }
+            while (liveBytes > computePoolSizes[pool / poolsPerExecutor]) {
+                std::optional<size_t> victim;
+                for (const auto idx : live) {
+                    if (ownership.firstClaimedAsInput[idx] || carryOver[idx]) {
+                        continue;
+                    }
+                    const auto& rec = classifier.buffers[idx];
+                    if (!victim.has_value() ||
+                        std::tie(rec.size, rec.firstUseOp, idx) >
+                                std::tie(classifier.buffers[victim.value()].size,
+                                         classifier.buffers[victim.value()].firstUseOp, victim.value())) {
+                        victim = idx;
+                    }
+                }
+                if (!victim.has_value()) {
+                    log.trace("Separate DPU/SHV double buffering: input reservation exceeds pool {0} at {1}", pool,
+                              pos);
+                    return false;
+                }
+                carryOver[victim.value()] = true;
+                liveBytes -= vpux::alignValUp(classifier.buffers[victim.value()].size, poolAlignment);
+                promotedNewCarryOverBufs = true;
+                log.trace("Carry-over record {0}: preserving ingress reservation in pool {1} at {2}", victim.value(),
+                          pool, pos);
+            }
+        }
+    }
+    return true;
+}
+
+// Assign carryOver records to reusable pools using classifier live intervals.
+// Update bufferToPool only for those records; pool indices start at computePoolCount.
+// Return carry-over pool sizes in bytes, rounded to poolAlignment. Touching live
+// intervals cannot share a pool.
+// TODO: Possibly use 1 carry-over pool for all qualified buffers
+// instead of using multiple carry-over pools and leverage vf allocator
+// to manage buffers in this range - E#240845
+SmallVector<AddressType> assignCarryOverPools(const ClassifierVFResult& classifier, ArrayRef<bool> carryOver,
+                                              AddressType poolAlignment, SmallVector<size_t>& bufferToPool) {
+    SmallVector<size_t> orderedCarryOver;
+    for (size_t idx = 0; idx < carryOver.size(); ++idx) {
+        if (carryOver[idx]) {
+            orderedCarryOver.push_back(idx);
+        }
+    }
+    llvm::sort(orderedCarryOver, [&](size_t lhs, size_t rhs) {
+        const auto& left = classifier.buffers[lhs];
+        const auto& right = classifier.buffers[rhs];
+        return std::tie(left.firstUseOp, lhs) < std::tie(right.firstUseOp, rhs);
+    });
+
+    SmallVector<size_t> poolLastUse;
+    SmallVector<AddressType> poolSizes;
+    for (const auto recIdx : orderedCarryOver) {
+        const auto& rec = classifier.buffers[recIdx];
+        size_t pool = poolLastUse.size();
+        for (size_t candidate = 0; candidate < poolLastUse.size(); ++candidate) {
+            if (poolLastUse[candidate] < rec.firstUseOp &&
+                (pool == poolLastUse.size() || poolLastUse[candidate] < poolLastUse[pool])) {
+                pool = candidate;
+            }
+        }
+        if (pool == poolLastUse.size()) {
+            poolLastUse.push_back(rec.lastUseOp);
+            poolSizes.push_back(0);
+        } else {
+            poolLastUse[pool] = rec.lastUseOp;
+        }
+        poolSizes[pool] = std::max(poolSizes[pool], vpux::alignValUp(rec.size, poolAlignment));
+        bufferToPool[recIdx] = computePoolCount + pool;
+    }
+    return poolSizes;
+}
 
 struct PersistentBufferPlacement {
     vpux::AddressType alignedOffset;
@@ -286,10 +778,27 @@ bool vpux::VfAllocateLinear::findAndSpillPersistentBuffer(VfAllocateResult& resu
 
 // Find and spill temporary buffer. Deallocate range in linear scan
 // and record deallocation in compute schedule entry
+//
+// `failedBuffer` is the buffer whose allocation failed and is retried after the spill. With
+// separate DPU/SHV double buffering it is pinned to one bank and can only ever be placed
+// there, so spilling a buffer which lives in another bank frees no usable space - it would
+// only add DDR traffic and still leave the retry failing. In that case victims are limited
+// to the failed buffer's own bank.
 bool vpux::VfAllocateLinear::findAndSpillTemporaryBuffer(
-        ComputeExplicitSchedule& entry, size_t currentOpPos, ArrayRef<mlir::Value> inOpBuffers,
-        ArrayRef<mlir::Value> outOpBuffers, ValueOrderedSet& liveTemporary, ValueOrderedSet& speculativeReservations,
-        ArrayRef<PendingPrefetch> pendingPrefetch, VfAllocateResult& result) {
+        mlir::Value failedBuffer, ComputeExplicitSchedule& entry, size_t currentOpPos,
+        ArrayRef<mlir::Value> inOpBuffers, ArrayRef<mlir::Value> outOpBuffers, ValueOrderedSet& liveTemporary,
+        ValueOrderedSet& speculativeReservations, ArrayRef<PendingPrefetch> pendingPrefetch, VfAllocateResult& result) {
+    std::optional<size_t> failedBufferPool;
+    if (!_executorPools.empty()) {
+        const auto failedPoolIt = _bufferToPool.find(failedBuffer);
+        if (failedPoolIt == _bufferToPool.end()) {
+            // No bank to free space in for this buffer, so no spill can help it.
+            _log.trace("Op {0} no bank known for value={1}, nothing to spill", currentOpPos, failedBuffer);
+            return false;
+        }
+        failedBufferPool = failedPoolIt->second;
+    }
+
     // Pick a TEMPORARY buffer for DDR spill. Choice rule: largest
     // size first, then longest remaining use window (lastUseOp - currentOpPos).
     // Buffers that are inputs or outputs of the operation being scheduled are
@@ -305,6 +814,12 @@ bool vpux::VfAllocateLinear::findAndSpillTemporaryBuffer(
     for (auto buffer : liveTemporary) {
         if (llvm::is_contained(inOpBuffers, buffer) || llvm::is_contained(outOpBuffers, buffer)) {
             continue;
+        }
+        if (failedBufferPool.has_value()) {
+            const auto poolIt = _bufferToPool.find(buffer);
+            if (poolIt == _bufferToPool.end() || poolIt->second != failedBufferPool.value()) {
+                continue;  // lives outside the bank the failed buffer needs
+            }
         }
         // A buffer placed ahead of its producing DATA_IN op holds no data yet, so
         // there is nothing to spill — the downstream scheduler cannot emit a
@@ -403,6 +918,141 @@ void vpux::VfAllocateLinear::freeDeadAtOp(size_t opPos, ComputeExplicitSchedule&
     }
 }
 
+// Build buffer-to-pool assignments, then materialize their aligned address windows.
+// New input working sets alternate pools; operations claiming only new outputs
+// initially keep the current pool, subject to the lifetime and capacity checks below.
+// Move values to executor-independent carry-over pools when their lifetimes
+// cross pool reuse or prevent an ingress reservation, including the loop backedge.
+bool vpux::VfAllocateLinear::setupExecutorPools(const LoopBody& templateBody, AddressType persistentFloor,
+                                                const llvm::DenseSet<mlir::Value>& admittedPersistentBufs) {
+    _executorPools.clear();
+    _bufferToPool.clear();
+    _poolsTotalBytes = 0;
+
+    // Pool boundaries must keep every buffer's own offset alignment reachable, so round
+    // the pool sizes up to the strictest alignment in the region.
+    AddressType poolAlignment = static_cast<AddressType>(vpux::DEFAULT_CMX_ALIGNMENT);
+    for (const auto& bufferRec : _classifier.buffers) {
+        if (bufferRec.rootValue && admittedPersistentBufs.contains(bufferRec.rootValue)) {
+            continue;
+        }
+        poolAlignment = std::max(poolAlignment, bufferRec.offsetAlignment);
+    }
+
+    // Step 1: Identify the first operation/executor claiming each nonpersistent
+    // buffer, distinguishing newly claimed inputs from newly claimed outputs.
+    const auto ownership = collectExecutorBufferOwnership(templateBody, _classifier, admittedPersistentBufs);
+    // Auxiliary reads must not rotate input working sets or occupy their prefetch slots.
+    // Other buffers move to carry-over storage when lifetime or capacity checks require it.
+    SmallVector<bool> carryOver(_classifier.buffers.size(), false);
+    for (const auto& info : templateBody) {
+        for (auto input : info.auxiliaryInputs) {
+            const auto rec = _classifier.valueToRecord.find(input);
+            if (rec != _classifier.valueToRecord.end() && ownership.ownerOp[rec->second] != noPool) {
+                carryOver[rec->second] = true;
+            }
+        }
+    }
+    ExecutorPoolAssignment assignments;
+    ExecutorPoolSizes computePoolSizes = {0, 0};
+    while (true) {
+        // Step 2: Assign non-carry-over buffers to the two pools of their executor.
+        // New inputs rotate pools; operations claiming only outputs keep the current pool.
+        assignments = assignExecutorPools(ownership, carryOver);
+        // Step 3: Mark buffers still live when their pool is reused as carry-over.
+        // Restart at step 2 because excluding these buffers can change pool assignments.
+        if (promoteBuffersCrossingPoolReuseToCarryOverPool(assignments, _classifier, carryOver, _log)) {
+            continue;
+        }
+
+        // Step 4: Size each executor's pools from its largest local operation
+        // footprint, excluding persistent, carry-over and other-executor buffers.
+        computePoolSizes = computeExecutorPoolSizes(templateBody, _classifier, ownership, carryOver, poolAlignment);
+        // Step 5: Reserve space for data-in buffer prefetch.
+        // Promote obstructing intermediates to carry-over; reject if inputs cannot fit.
+        // Repeat steps 2-5 after any promotion, until assignments and sizes stabilize.
+        bool promotedNewCarryOverBufs = false;
+        if (!reserveExecutorPoolInputs(ownership, assignments, _classifier, computePoolSizes, poolAlignment, carryOver,
+                                       promotedNewCarryOverBufs, _log)) {
+            // Reservation not possible and no buffers to move to carry over pool
+            return false;
+        }
+        // If there are new carry over buffers repeated whole loop to reassign pools and recompute sizes.
+        if (!promotedNewCarryOverBufs) {
+            break;
+        }
+    }
+    const auto computePoolsTotal = poolsPerExecutor * (computePoolSizes[0] + computePoolSizes[1]);
+    if (computePoolsTotal == 0) {
+        _log.trace("Separate DPU/SHV double buffering: no pool-local working set");
+        return false;
+    }
+
+    // Step 6: Create the four executor pools and assign carry-over buffers to
+    // additional reusable pools. Publish the combined buffer-to-pool mapping.
+    for (size_t pool = 0; pool < computePoolCount; ++pool) {
+        const auto executor =
+                pool / poolsPerExecutor == 0 ? config::ExecutorKind::DPU : config::ExecutorKind::SHAVE_ACT;
+        _executorPools.push_back({LinearScanT::Range{}, executor, pool % poolsPerExecutor});
+    }
+
+    const auto poolSizes = assignCarryOverPools(_classifier, carryOver, poolAlignment, assignments.bufferToPool);
+    for (size_t idx = 0; idx < assignments.bufferToPool.size(); ++idx) {
+        if (assignments.bufferToPool[idx] != noPool) {
+            _bufferToPool.insert({_classifier.buffers[idx].rootValue, assignments.bufferToPool[idx]});
+        }
+    }
+
+    // Step 7: Include carry-over pool sizes and check the complete layout against
+    // the volatile byte budget below persistentFloor.
+    AddressType poolsTotal = computePoolsTotal;
+    for (size_t pool = 0; pool < poolSizes.size(); ++pool) {
+        poolsTotal += poolSizes[pool];
+        _executorPools.push_back({LinearScanT::Range{}, std::nullopt, 0});
+    }
+    if (poolsTotal > persistentFloor) {
+        _log.trace("Separate DPU/SHV double buffering infeasible: {0} carry-over pools need {1} bytes; "
+                   "executor and carry-over pools need {2}, volatile space {3}",
+                   poolSizes.size(), poolsTotal - computePoolsTotal, poolsTotal, persistentFloor);
+        return false;
+    }
+
+    // Step 8: Place used executor pools before unused ones to reduce the template's
+    // allocation high-water mark, then append carry-over pools. These are pool
+    // windows only; individual buffer addresses are assigned later by linear scan.
+    SmallVector<size_t> pools = {0, 1, 2, 3};
+    std::stable_sort(pools.begin(), pools.end(), [&](size_t a, size_t b) {
+        if (assignments.poolAssignmentOps[a].empty() == assignments.poolAssignmentOps[b].empty()) {
+            // Pools with smaller index earlier as they are more utilized because buffers used by
+            // multiple ops will be allocated in pool for first op
+            return _executorPools[a].index < _executorPools[b].index;
+        }
+        return !assignments.poolAssignmentOps[a].empty();
+    });
+
+    AddressType freeBase = 0;
+    for (auto poolIdx : pools) {
+        const auto poolSize = computePoolSizes[poolIdx / poolsPerExecutor];
+
+        _executorPools[poolIdx].window = LinearScanT::Range{freeBase, freeBase + poolSize};
+        _log.trace("Pool {0}: executor={1} index={2} window=[{3}, {4})", poolIdx,
+                   stringifyEnum(_executorPools[poolIdx].executor.value()), _executorPools[poolIdx].index,
+                   _executorPools[poolIdx].window.begin, _executorPools[poolIdx].window.end);
+        freeBase += poolSize;
+    }
+    for (size_t pool = 0; pool < poolSizes.size(); ++pool) {
+        _executorPools[computePoolCount + pool].window = LinearScanT::Range{freeBase, freeBase + poolSizes[pool]};
+        freeBase += poolSizes[pool];
+    }
+
+    _poolsTotalBytes = poolsTotal;
+    _log.trace("Separate DPU/SHV double buffering enabled: dpuPool={0}, shvPool={1}, carryOverPools={2}, "
+               "carryOverBytes={3}, poolsTotal={4}, volatileSpace={5}, assignedBuffers={6}",
+               computePoolSizes[0], computePoolSizes[1], poolSizes.size(), poolsTotal - computePoolsTotal, poolsTotal,
+               persistentFloor, _bufferToPool.size());
+    return true;
+}
+
 // Try one TEMPORARY allocation; returns the address on success or
 // InvalidAddress on failure. `extraExcludedCandidates` reserves additional
 // (addr, size) ranges. Attempts are made from the largest suffix down: first
@@ -417,11 +1067,20 @@ vpux::AddressType vpux::VfAllocateLinear::tryAllocTemporary(
     auto& scanHandler = _linearScan.handler();
     scanHandler.markAsAlive(out);
 
+    // Per-executor double buffering: the buffer is pinned to one pool and may only be
+    // placed inside that pool's window (see setupExecutorPools).
+    const bool usePoolWindow = !_executorPools.empty();
+    const auto poolIt = _bufferToPool.find(out);
+    if (usePoolWindow && poolIt == _bufferToPool.end()) {
+        return InvalidAddress;
+    }
+
     // Persistent zone occupies [persistentFloor, memoryLimit). Skip the
     // excluded-region argument entirely when the persistent zone is empty
-    // — Partitioner::allocFixed asserts size>0 on the excluded range.
+    // — Partitioner::allocFixed asserts size>0 on the excluded range. A pool window
+    // already lies below the persistent zone, so no exclusion is needed for it.
     SmallVector<ExcludedRangeOffsetAndSize> baseExcluded;
-    if (persistentFloor < _memoryLimit) {
+    if (!usePoolWindow && persistentFloor < _memoryLimit) {
         baseExcluded.push_back({persistentFloor, _memoryLimit - persistentFloor});
     }
 
@@ -432,6 +1091,15 @@ vpux::AddressType vpux::VfAllocateLinear::tryAllocTemporary(
     // by alloc(), so dropping their addresses from the exclusion set is safe.
     auto tryAlloc = [&](ArrayRef<ExcludedRangeOffsetAndSize> excluded) {
         const auto trimmed = intersectExcludedWithGaps(excluded, _linearScan.gaps());
+        if (usePoolWindow) {
+            const auto window = _executorPools[poolIt->second].window;
+            if (trimmed.empty()) {
+                return _linearScan.allocInRange(std::initializer_list<mlir::Value>{out}, window,
+                                                /*allowSpills=*/false, DirectionT::Up);
+            }
+            return _linearScan.allocInRangeWithExcludedRegion(trimmed, std::initializer_list<mlir::Value>{out}, window,
+                                                              /*allowSpills=*/false, DirectionT::Up);
+        }
         if (trimmed.empty()) {
             return _linearScan.alloc(std::initializer_list<mlir::Value>{out},
                                      /*allowSpills=*/false, DirectionT::Up);
@@ -541,10 +1209,11 @@ void vpux::VfAllocateLinear::prefetchNextComputeInputs(
         size_t opPos, ArrayRef<PrefetchCandidate> candidates, AddressType persistentFloor,
         const llvm::DenseSet<mlir::Value>& overlapSensitiveBufs,
         ArrayRef<std::pair<AddressType, AddressType>> firstInputExcludedRanges, ValueOrderedSet& liveTemporary,
-        SmallVector<PendingPrefetch>& pendingPrefetch, AddressType committedHighWater) {
+        SmallVector<PendingPrefetch>& pendingPrefetch, AddressType committedHighWater, VfAllocateResult& result) {
     auto& scanHandler = _linearScan.handler();
 
     for (const auto& candidate : candidates) {
+        ++result.stats.intraIterPrefetchCandidates;
         const auto buf = candidate.buffer;
         const auto producerOpIdx = candidate.producerOpIdx;
         const auto recIt = _classifier.valueToRecord.find(buf);
@@ -604,12 +1273,13 @@ void vpux::VfAllocateLinear::prefetchNextComputeInputs(
 void vpux::VfAllocateLinear::emitPrefetchedAllocations(size_t opPos, ArrayRef<mlir::Value> outOpBuffers,
                                                        ComputeExplicitSchedule& entry,
                                                        SmallVector<PendingPrefetch>& pendingPrefetch,
-                                                       AddressType& committedHighWater) {
+                                                       AddressType& committedHighWater, VfAllocateResult& result) {
     llvm::erase_if(pendingPrefetch, [&](const PendingPrefetch& pending) {
         if (!llvm::is_contained(outOpBuffers, pending.buffer)) {
             return false;
         }
         entry.allocations.push_back({pending.buffer, pending.addr});
+        ++result.stats.intraIterPrefetched;
         // The reservation became a real allocation entry, so it can no longer be
         // cancelled - its range now belongs to the committed high-water mark.
         committedHighWater = std::max(committedHighWater, pending.topAddr);
@@ -644,11 +1314,12 @@ void vpux::VfAllocateLinear::emitPrefetchedAllocations(size_t opPos, ArrayRef<ml
 // mark with the address it really gets.
 bool vpux::VfAllocateLinear::cancelPendingPrefetch(SmallVector<PendingPrefetch>& pendingPrefetch,
                                                    ValueOrderedSet& liveTemporary, size_t currentOpPos,
-                                                   AddressType committedHighWater) {
+                                                   AddressType committedHighWater, VfAllocateResult& result) {
     if (pendingPrefetch.empty()) {
         return false;
     }
     const auto pending = pendingPrefetch.pop_back_val();
+    ++result.stats.intraIterPrefetchCancelled;
 
     liveTemporary.erase(pending.buffer);
     _linearScan.handler().markAsDead(pending.buffer);
@@ -687,11 +1358,13 @@ bool vpux::VfAllocateLinear::cancelPendingPrefetch(SmallVector<PendingPrefetch>&
 //
 vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
     _log.trace("Start (memoryLimit={0}, iterations={1}, opsPerIter={2}, strategy(IntraIterFetch={3}, "
-               "LastComputeOverlapWithNextIterInputs={4})",
+               "LastComputeOverlapWithNextIterInputs={4}, SeparateDpuAndShvDoubleBuffering={5})",
                _memoryLimit, _classifier.numIterations, _classifier.opsPerIteration,
-               static_cast<int>(_params.intraIterFetch), static_cast<int>(_params.lastCompOverlapNextIterIn));
+               static_cast<int>(_params.intraIterFetch), static_cast<int>(_params.lastCompOverlapNextIterIn),
+               static_cast<int>(_params.separateDpuAndShvDoubleBuffering));
 
     VfAllocateResult result;
+    result.stats.persistentCandidates = _classifier.persistentFitOrder.size();
 
     // ---- Perform initial checks -----------------------------------------------------
     if (_region.schedulingLoop == nullptr) {
@@ -713,6 +1386,19 @@ vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
     }
     if (_memoryLimit == 0) {
         _log.trace("Memory limit is 0");
+        return result;
+    }
+
+    const bool isSeparateDpuShvDoubleBufferingEn = _params.separateDpuAndShvDoubleBuffering ==
+                                                   VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+
+    // Although every VF region that has DPU and SHV ops can use allocation strategy with separate
+    // SHV and DPU double buffering for now limit it only for approved cases for which it is known to provide
+    // good performance. For others per iteration PIPELINING should be used.
+    // TODO: In future once E#215946 is implemented multiple strategies can be tried and one with best cost could be
+    // used
+    if (isSeparateDpuShvDoubleBufferingEn && !isScheduleApprovedForDpuAndShvDoubleBuffering(_region)) {
+        _log.trace("Region is not approved for DPU and SHV double buffering strategy");
         return result;
     }
 
@@ -871,40 +1557,49 @@ vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
                    rec.rootValue, stringifyBufferCategory(rec.category), rec.size, rec.offsetAlignment,
                    getSpillCost(rec.size), _memoryLimit - reservedSize);
     }
+    result.stats.persistentInitiallyAdmitted = admittedPersistentCand.size();
 
     // Downgrade all persistent buffers to TEMPORARY if they are not part
     // of admitted set. This is needed to ensure that those buffers are allocated
     // as normal temporary buffers
     llvm::DenseSet<mlir::Value> persistentChangedToTemporary;
-    {
-        llvm::DenseSet<mlir::Value> admittedPersistentBufsSet;
-        for (const auto& rec : admittedPersistentCand) {
-            admittedPersistentBufsSet.insert(rec.rootValue);
-        }
-        for (const auto& rec : _classifier.buffers) {
-            if (rec.category != BufferCategory::PERSISTENT_CANDIDATE || !rec.rootValue) {
-                continue;
-            }
-            if (admittedPersistentBufsSet.contains(rec.rootValue)) {
-                continue;
-            }
-
-            // Downgrade to TEMPORARY. The buffer is loop-invariant
-            // (no cross-iteration dependency), so each iteration re-DMAs
-            // its own copy into its own per-iter TEMPORARY slot — same
-            // semantics as a per-iteration region input. No shared CMX
-            // slot, no pre-region restore — just a normal local
-            // allocation
-            scanHandler.addBufferData(rec.rootValue, BufferCategory::TEMPORARY, std::max<AddressType>(rec.size, 1),
-                                      rec.offsetAlignment, /*spillCost=*/0);
-            persistentChangedToTemporary.insert(rec.rootValue);
-            _log.trace("Downgrade loop-invariant PC to TEMPORARY (size={0})", rec.size);
-        }
-        _log.trace("Unadmitted PC processing done (downgraded={0})", persistentChangedToTemporary.size());
+    llvm::DenseSet<mlir::Value> admittedPersistentBufsSet;
+    for (const auto& rec : admittedPersistentCand) {
+        admittedPersistentBufsSet.insert(rec.rootValue);
     }
+    for (const auto& rec : _classifier.buffers) {
+        if (rec.category != BufferCategory::PERSISTENT_CANDIDATE || !rec.rootValue) {
+            continue;
+        }
+        if (admittedPersistentBufsSet.contains(rec.rootValue)) {
+            continue;
+        }
+
+        // Downgrade to TEMPORARY. The buffer is loop-invariant
+        // (no cross-iteration dependency), so each iteration re-DMAs
+        // its own copy into its own per-iter TEMPORARY slot — same
+        // semantics as a per-iteration region input. No shared CMX
+        // slot, no pre-region restore — just a normal local
+        // allocation
+        scanHandler.addBufferData(rec.rootValue, BufferCategory::TEMPORARY, std::max<AddressType>(rec.size, 1),
+                                  rec.offsetAlignment, /*spillCost=*/0);
+        persistentChangedToTemporary.insert(rec.rootValue);
+        _log.trace("Downgrade loop-invariant PC to TEMPORARY (size={0})", rec.size);
+    }
+    _log.trace("Unadmitted PC processing done (downgraded={0})", persistentChangedToTemporary.size());
 
     AddressType persistentFloor = _memoryLimit - reservedSize;
     _log.trace("Persistent zone initialized (reservedSize={0}, floor={1})", reservedSize, persistentFloor);
+
+    // Separate DPU and SHV double buffering: split the volatile region into two pools per
+    // executor and pin every buffer to one of them before scheduling starts. The strategy
+    // is only applicable when the four pools fit next to the persistent zone.
+    if (isSeparateDpuShvDoubleBufferingEn &&
+        !setupExecutorPools(templateBody, persistentFloor, admittedPersistentBufsSet)) {
+        _log.trace("Infeasible: separate DPU/SHV double buffering does not fit memoryLimit {0}", _memoryLimit);
+        return result;  // feasible=false
+    }
+    const bool usePools = !_executorPools.empty();
 
     // Track information about live temporary buffers. This is needed for
     // proper deallocation and eviction handling.
@@ -934,7 +1629,7 @@ vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
 
         // Record the allocations of buffers this op produces and an earlier
         // COMPUTE op already prefetched a range for.
-        emitPrefetchedAllocations(opPos, info.outBuffers, entry, pendingPrefetch, committedHighWater);
+        emitPrefetchedAllocations(opPos, info.outBuffers, entry, pendingPrefetch, committedHighWater, result);
 
         // Free dead TEMPORARY buffers.
         freeDeadAtOp(opPos, entry, liveTemporary);
@@ -1062,7 +1757,7 @@ vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
                 // buffers carry no data yet, so handing their range back is free — unlike a
                 // persistent eviction or a temporary spill, which both cost extra DMA traffic.
                 while (addr == InvalidAddress &&
-                       cancelPendingPrefetch(pendingPrefetch, liveTemporary, opPos, committedHighWater)) {
+                       cancelPendingPrefetch(pendingPrefetch, liveTemporary, opPos, committedHighWater, result)) {
                     addr = tryAllocTemporary(opBuf, persistentFloor);
                 }
 
@@ -1070,7 +1765,11 @@ vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
                 // TODO: Unify logic for spilling temporary and persistent buffers. There are possible
                 // improvements here as it is not guaranteed that spilling persistend buffers will be better than
                 // spilling temporary ones, especially if its cost is small or can be parallelized with compute
-                while (addr == InvalidAddress &&
+                //
+                // Skipped with per-executor pools: evicting a persistent only lowers the
+                // persistent zone, which does not grow any pool, so the retry would fail
+                // again and the eviction would be pure loss.
+                while (!usePools && addr == InvalidAddress &&
                        findAndSpillPersistentBuffer(result, entry, opPos, info.inBuffers, info.outBuffers,
                                                     admittedPersistentCand, reservedSize, persistentFloor,
                                                     committedHighWater)) {
@@ -1079,8 +1778,9 @@ vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
 
                 if (addr == InvalidAddress) {
                     while (addr == InvalidAddress &&
-                           findAndSpillTemporaryBuffer(entry, opPos, info.inBuffers, info.outBuffers, liveTemporary,
-                                                       speculativeReservations, pendingPrefetch, result)) {
+                           findAndSpillTemporaryBuffer(opBuf, entry, opPos, info.inBuffers, info.outBuffers,
+                                                       liveTemporary, speculativeReservations, pendingPrefetch,
+                                                       result)) {
                         addr = tryAllocTemporary(opBuf, persistentFloor);
                     }
                 }
@@ -1089,6 +1789,7 @@ vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
                     // After spilling of all buffers no new op could be scheduled — infeasible under current strategy
                     // parameters.
                     result.persistentReservedBytes = reservedSize;
+                    result.stats.persistentRetained = admittedPersistentCand.size();
                     result.peakUsedBytes =
                             reservedSize + effectiveTemporaryHighWater(committedHighWater, pendingPrefetch);
                     if (_log.isActive(LogLevel::Trace) && isDeveloperBuild()) {
@@ -1148,7 +1849,8 @@ vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
         // overlap with this op instead of reusing the ranges it releases.
         if (isPrefetchEnabled && !prefetchCandidates[opPos].empty()) {
             prefetchNextComputeInputs(opPos, prefetchCandidates[opPos], persistentFloor, overlapSensitiveBufs,
-                                      firstInputExcludedRanges, liveTemporary, pendingPrefetch, committedHighWater);
+                                      firstInputExcludedRanges, liveTemporary, pendingPrefetch, committedHighWater,
+                                      result);
         }
 
         _log = _log.unnest();
@@ -1193,11 +1895,31 @@ vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
     }
 
     result.feasible = true;
+    result.stats.persistentRetained = admittedPersistentCand.size();
     result.persistentReservedBytes = reservedSize;
     // No prefetch is pending at this point, so the committed mark is the final one
     result.peakUsedBytes = reservedSize + committedHighWater;
     if (_log.isActive(LogLevel::Trace) && isDeveloperBuild()) {
         result.peakLiveTemporaryBytes = computeTruePeakConcurrentBytes(result.iterationSchedule, _classifier, _log);
+    }
+
+    if (_params.separateDpuAndShvDoubleBuffering ==
+        VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED) {
+        size_t carryOverPoolsSize = 0;
+        size_t carryOverPoolBase = std::numeric_limits<size_t>::max();
+        for (const auto& pool : _executorPools) {
+            if (pool.executor.has_value()) {
+                result.executorKindToPoolRanges[pool.executor.value()].push_back(pool.window);
+            } else {
+                // if executor is not assigned its carry over pool
+                carryOverPoolsSize += pool.window.end - pool.window.begin;
+                carryOverPoolBase = std::min(carryOverPoolBase, pool.window.begin);
+            }
+        }
+        if (carryOverPoolsSize > 0) {
+            result.executorKindToPoolRanges[config::ExecutorKind::UNKNOWN].push_back(
+                    {carryOverPoolBase, carryOverPoolBase + carryOverPoolsSize});
+        }
     }
 
     VPUX_THROW_WHEN(result.peakUsedBytes > _memoryLimit,
@@ -1212,4 +1934,33 @@ vpux::VfAllocateResult vpux::VfAllocateLinear::performAllocation() {
                static_cast<int64_t>(committedHighWater) - static_cast<int64_t>(result.peakLiveTemporaryBytes));
 
     return result;
+}
+
+// Schedules which can use SHV and DPU double buffering config
+bool vpux::isScheduleApprovedForDpuAndShvDoubleBuffering(const ComputeRegion& region) {
+    if (region.schedulingLoop == nullptr || region.schedulingLoop->loopBodies.empty()) {
+        return false;
+    }
+
+    const auto& templateBody = region.schedulingLoop->loopBodies.front();
+    size_t dpuComputeCount = 0;
+    size_t shvComputeCount = 0;
+    for (const auto& info : templateBody) {
+        if (info.allocationType != AllocationType::COMPUTE) {
+            continue;
+        }
+
+        switch (info.queueType.type) {
+        case config::ExecutorKind::DPU:
+            ++dpuComputeCount;
+            break;
+        case config::ExecutorKind::SHAVE_ACT:
+            ++shvComputeCount;
+            break;
+        default:
+            return false;
+        }
+    }
+
+    return dpuComputeCount > 0 && shvComputeCount > 0;
 }

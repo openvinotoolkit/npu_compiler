@@ -164,10 +164,34 @@ size_t getBufferBinarySize(vpux::NDTypeInterface type, mlir::Operation* contextO
 mlir::Operation* lookupNearestSymbolFrom(mlir::Operation* from, mlir::StringAttr symbol);
 mlir::Operation* lookupNearestSymbolFrom(mlir::Operation* from, mlir::SymbolRefAttr symbol);
 
-// collect all uses of `symbol` inside `from`, including regions of nested `SymbolTable` operations
-// assumes nested `SymbolTable` operations have no nested regions on their own
-// note: mlir::SymbolTable::getSymbolUses will not recurse into nested `SymbolTable` operations
-mlir::SmallVector<mlir::SymbolTable::SymbolUse> getSymbolUses(mlir::Operation* symbol, ELF::MainOp from);
+/** @brief NPU specific SymbolUserMap similar to mlir::SymbolUserMap.
+
+    This class is an optimized "extension" to a mlir::SymbolUserMap that
+    supports nested symbol references.
+ */
+class SymbolUserMap {
+    // Note: SymbolRefAttr is used as a key on purpose as this allows to avoid
+    // costly symbol -> Operation* lookups during the construction. Also, it
+    // seems cheaper to construct SymbolRefAttr from the operation.
+    mlir::DenseMap<mlir::SymbolRefAttr, std::vector<mlir::Operation*>> _symbolUserMap;
+
+public:
+    // constructs the symbol -> users mapping eagerly for every discovered
+    // operation. this procedure is relatively fast (linear in the number of
+    // operations in `from`).
+    SymbolUserMap(ELF::MainOp from);
+
+    /** @brief Returns the direct users of the specified operation.
+
+        Returns the users of the specified symbol which are direct, meaning that
+        they directly reference the given symbol. This is contrary to what MLIR
+        would typically do: for a nested symbol e.g. `@foo::@bar`, users of
+        `@foo` also include users of `@foo::@bar`. This is not the case here as
+        users of `@foo` are only the users that reference `@foo` and users of
+        `@foo::@bar` are only the users that reference `@foo::@bar`.
+     */
+    ArrayRef<mlir::Operation*> getDirectUsers(mlir::Operation* symbol) const;
+};
 
 /*
     Canonical form is a form in which we preserve strides of the argument. Legalization pass

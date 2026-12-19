@@ -81,13 +81,13 @@ int64_t computeSplitCost(mlir::MLIRContext* ctx, const VPUIP::WorkloadSplit& spl
         return newWorkloads;
     };
 
-    auto getDPUWorkloadCost = [](const VPUNN::VPUCostModel& costModel, const VPUNN::DPUWorkload& vpunnWorkload,
-                                 std::string& vpunnInputCheckInfo) -> size_t {
+    auto getDPUWorkloadCost = [ctx](const VPUNN::VPUCostModel& costModel, const VPUNN::DPUWorkload& vpunnWorkload,
+                                    std::string& vpunnInputCheckInfo) -> size_t {
         // Enable a cache for DPU workload costs because the sanity check step within the VPU cost model is
         // computationally expensive. This sanity check may be invoked multiple times for the same workload when it is
         // split to fit hardware constraints.
         // TODO: This cache can be removed once the sanity check cost is sufficiently optimized.
-        auto& cache = VPU::getGlobalOpTilingCache();
+        auto& cache = VPU::getOpTilingCache(ctx);
         const auto useCache = cache.isCacheSupported();
         llvm::hash_code wlHash;
         if (useCache) {

@@ -63,6 +63,45 @@ mlir::FailureOr<TilingStorage> calculateTilingRegions(VPU::VerticalFusionOp vfOp
                                                       Logger log, const TilingOperationStorage::UPtr& opStorage,
                                                       bool enableOutputTileAdjustmentForSW = false);
 
+//
+// Reduction tiling
+//
+// An operation declares reduction dims through VerticalFusionOpInterface::getReductionDims.
+// A VF tiling strategy with more than one tile on such a dim of the output operation splits the
+// reduction: each tile covers a slice of the first operand, and partial results are accumulated.
+
+// Returns reduction dims of the operation which are tiled by the strategy
+DimArr getTiledReductionDims(mlir::Operation* op, ArrayRef<int64_t> tilingStrategy);
+
+// Checks whether the operation tiled by the strategy needs a temporary buffer for partial results, i.e. the strategy
+// splits a reduction dim of the operation and the tiles accumulate into the result of the previous tile
+bool requiresTemporaryBuffer(mlir::Operation* op, ArrayRef<int64_t> tilingStrategy);
+
+// Checks whether the tile addresses a slice of a reduction dim of the operation
+bool isReductionTile(mlir::Operation* op, const TileInfo& tile);
+
+// Returns the output shape with reduction dims sized as in the first operand
+Shape getReductionIterationShape(mlir::Operation* op);
+
+// Collapses reduction dims of a reduction tile to the real output tile
+TileInfo getReductionOutputTile(mlir::Operation* op, const TileInfo& reductionTile);
+
+// Orders tiles so that all reduction tiles of one output tile are consecutive
+void sortReductionTiles(OutputTiling& tiles, DimArrRef reductionDims);
+
+// Divides the reduction space of the output operation according to the strategy
+mlir::FailureOr<OutputTiling> fillReductionTiles(mlir::Operation* outputOp, ArrayRef<mlir::Operation*> operations,
+                                                 ShapeRef strategy,
+                                                 const std::function<bool(mlir::Operation*)>& isOpNeedDynAlignment);
+
+// Checks whether the tile of the operation produces final output values. Tiles of a split reduction produce
+// partial results of one output tile; only the last of them is final
+bool isFinalOutputTile(mlir::Operation* op, const TilingOperationStorage::UPtr& storage, size_t tileIndex);
+
+// Returns the tile which identifies the VF iteration of the operation: the reduced first operand tile when the
+// operation is tiled on a reduction dim (its output tile is shared by the reduction tiles), otherwise the output tile
+const TileInfo& getIterationTile(mlir::Operation* op, const VFOperationTiling& operationTiling);
+
 // calculate limit for number of tiles for set of operations
 int64_t getTilingLimit(Dim axis, ArrayRef<mlir::Operation*> operations, bool tilingOnHW = false);
 

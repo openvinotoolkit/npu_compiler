@@ -81,6 +81,20 @@ void dumpShvTasksWithDma(const SmallVector<size_t>& shvTasksWithDma, Logger& log
     }
 }
 
+// Returns true if there is at least one SHV task which can submit DMA ops
+bool hasShvTasksWithDma(BarrierInfo& barrierInfo) {
+    for (size_t taskIdx = 0; taskIdx < barrierInfo.getNumOfTasks(); taskIdx++) {
+        if (barrierInfo.getTaskQueueType(taskIdx).type != config::ExecutorKind::SHAVE_ACT) {
+            continue;
+        }
+        auto taskOp = barrierInfo.getTaskOpAtIndex(taskIdx);
+        if (isIoDmaSwKernel(mlir::cast<VPUIP::SwKernelOp>(taskOp.getInnerTaskOp()))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void findShvTasksWithDmaAndImpactedControlBlocks(SmallVector<size_t>& shvTasksWithDma,
                                                  std::set<size_t>& impactedControlBlockIndices,
                                                  BarrierInfo& barrierInfo, Logger& log) {
@@ -509,17 +523,24 @@ void PrepareShaveSubmitDMAsPass::safeRunOnFunc() {
     auto& barrierInfo = getAnalysis<BarrierInfo>();
     // Build task queue type map for all queues in order to test paths between tasks on different FIFOs.
     barrierInfo.buildTaskQueueTypeMap();
+    if (!hasShvTasksWithDma(barrierInfo)) {
+        _log.trace("No SHV TaskOps with DMAs found, skipping split Fetch/Release legalization");
+        barrierInfo.clearAttributes();
+        return;
+    }
+
+    // Order barriers by consumption, so that the sync task wait barrier with the largest index, which
+    // legalizeDependenciesToControlBlockBoundaries makes the last task on each queue update, is the one which becomes
+    // ready last. With production order an earlier task on the same queue can wait for it, which creates a deadlock.
+    VPURT::orderExecutionTasksAndBarriers(netFunc, barrierInfo, _log, true);
+    // Ordering rebuilds barrierInfo and changes task indices
+    barrierInfo.buildTaskQueueTypeMap();
 
     // Store information about SHV tasks which can submit DMA ops
     SmallVector<size_t> shvTasksWithDma;
     SmallVector<VPURT::TaskOp> tasksToVerify;
     std::set<size_t> impactedControlBlockIndices;
     findShvTasksWithDmaAndImpactedControlBlocks(shvTasksWithDma, impactedControlBlockIndices, barrierInfo, _log);
-    if (shvTasksWithDma.empty()) {
-        _log.trace("No SHV TaskOps with DMAs found, skipping split Fetch/Release legalization");
-        barrierInfo.clearAttributes();
-        return;
-    }
     planLegalization(barrierInfo, shvTasksWithDma, preparedInsertions, numDmaPorts, tasksToVerify, _log);
     realizePlannedInsertions(builder, barrierInfo, preparedInsertions, tasksToVerify, _log);
     barrierInfo.updateIR();

@@ -18,14 +18,15 @@ config::ExecutorKind getExecutorByOperation(mlir::Operation* operation) {
 }
 
 TimelineInterval::TimelineInterval(StrategyCost begin, StrategyCost end, mlir::Location location,
-                                   mlir::Operation* operation, int64_t index, bool isLastInPipeline /*false*/)
+                                   mlir::Operation* operation, int64_t index, bool isLastInPipeline /*false*/,
+                                   std::optional<config::ExecutorKind> executor /*std::nullopt*/)
         : _mBegin(begin),
           _mEnd(end),
           _mLoc(location),
           _mOperation(operation),
           _mIndex(index),
           _mIsLastInPipeline(isLastInPipeline) {
-    _mExecutor = getExecutorByOperation(operation);
+    _mExecutor = executor.value_or(getExecutorByOperation(operation));
 }
 
 void VFLinearContainer::addOperation(mlir::Operation* operation, int64_t index, const StrategyCost& begin,
@@ -71,13 +72,17 @@ VFPipelineContainer::VFPipelineContainer(bool prefetchDMAWithinTile): _prefetchD
 }
 
 bool VFPipelineContainer::setPlaceInTimeline(mlir::Location location, mlir::Operation* operation, int64_t index,
-                                             const StrategyCost& cost, const bool isLast) {
+                                             const StrategyCost& cost, const bool isLast, const bool prefetchWithinTile,
+                                             const bool independentOfTile,
+                                             std::optional<config::ExecutorKind> executorOverride) {
     if (cost == 0) {
         return false;
     }
 
+    const auto tileStart = _tileStarts.lookup(index);
+
     if (_containerMapper.empty()) {
-        _containerMapper.emplace_back(0, cost, location, operation, index, isLast);
+        appendInterval(tileStart, tileStart + cost, location, operation, index, isLast, executorOverride);
         _lastInterval = _containerMapper.back();
         return true;
     }
@@ -86,7 +91,7 @@ bool VFPipelineContainer::setPlaceInTimeline(mlir::Location location, mlir::Oper
         return false;
     }
 
-    auto executor = getExecutorByOperation(operation);
+    auto executor = executorOverride.value_or(getExecutorByOperation(operation));
     auto reversedContainer = llvm::reverse(_containerMapper);
     auto foundExecutor = llvm::find_if(reversedContainer, [&](const auto& item) {
         return item._mExecutor == executor;
@@ -95,11 +100,12 @@ bool VFPipelineContainer::setPlaceInTimeline(mlir::Location location, mlir::Oper
     if (_lastInterval.value()._mIndex == index) {
         // add further to the timeline
         auto lastEnd = _lastInterval.value()._mEnd;
-        if (!isLast && _prefetchDMAWithinTile && executor == config::ExecutorKind::DMA_NN &&
+        if (!isLast && prefetchWithinTile && executor == config::ExecutorKind::DMA_NN &&
             foundExecutor != reversedContainer.end()) {
             lastEnd = foundExecutor->_mEnd;
         }
-        _containerMapper.emplace_back(lastEnd, lastEnd + cost, location, operation, index, isLast);
+        lastEnd = std::max(lastEnd, tileStart);
+        appendInterval(lastEnd, lastEnd + cost, location, operation, index, isLast, executorOverride);
         if (lastEnd + cost >= _lastInterval.value()._mEnd) {
             _lastInterval = _containerMapper.back();
         }
@@ -115,6 +121,10 @@ bool VFPipelineContainer::setPlaceInTimeline(mlir::Location location, mlir::Oper
         return false;
     }
 
+    // DMA of VF inputs does not depend on the previous operations of the tile, it waits only for the DMA engine
+    const auto isIndependentDMA = independentOfTile && !isLast && executor == config::ExecutorKind::DMA_NN &&
+                                  foundExecutor != reversedContainer.end();
+
     auto lastEnd = std::numeric_limits<StrategyCost>::min();
     if (foundExecutor != reversedContainer.end()) {
         lastEnd = std::max(lastEnd, foundExecutor->_mEnd);
@@ -127,17 +137,19 @@ bool VFPipelineContainer::setPlaceInTimeline(mlir::Location location, mlir::Oper
             }
         }
     }
-    if (foundByIndex != reversedContainer.end()) {
-        lastEnd = std::max(lastEnd, foundByIndex->_mEnd);
+    if (!isIndependentDMA && foundByIndex != reversedContainer.end()) {
+        // the latest end among the intervals of the tile, independent DMA may be placed before the previous operation
+        lastEnd = std::max(lastEnd, getLastIntervalEnd(index).value_or(foundByIndex->_mEnd));
     }
+    lastEnd = std::max(lastEnd, tileStart);
 
     if (lastEnd + cost >= _lastInterval.value()._mEnd) {
-        _containerMapper.emplace_back(lastEnd, lastEnd + cost, location, operation, index, isLast);
+        appendInterval(lastEnd, lastEnd + cost, location, operation, index, isLast, executorOverride);
         _lastInterval = _containerMapper.back();
         return true;
     }
 
-    _containerMapper.emplace_back(lastEnd, lastEnd + cost, location, operation, index, isLast);
+    appendInterval(lastEnd, lastEnd + cost, location, operation, index, isLast, executorOverride);
     return true;
 }
 
@@ -147,6 +159,22 @@ std::optional<int64_t> VFPipelineContainer::getLastIntervalIndex() const {
     }
 
     return _lastInterval.value()._mIndex;
+}
+
+std::optional<StrategyCost> VFPipelineContainer::getLastIntervalEnd(int64_t index) const {
+    auto foundTile = _tileEnds.find(index);
+    if (foundTile == _tileEnds.end()) {
+        return std::nullopt;
+    }
+    return foundTile->second;
+}
+
+void VFPipelineContainer::appendInterval(StrategyCost begin, StrategyCost end, mlir::Location location,
+                                         mlir::Operation* operation, int64_t index, bool isLast,
+                                         std::optional<config::ExecutorKind> executor) {
+    _containerMapper.emplace_back(begin, end, location, operation, index, isLast, executor);
+    auto& tileEnd = _tileEnds[index];
+    tileEnd = std::max(tileEnd, end);
 }
 
 SmallVector<std::pair<int64_t, mlir::Operation*>> VFPipelineContainer::getTimeLine() const {
@@ -213,12 +241,34 @@ StrategyCost VFPipelineContainer::getPrefetchAvailability() const {
 }
 
 bool VFPipelineContainer::addOperation(mlir::Operation* operation, int64_t index, const StrategyCost& cost) {
-    return setPlaceInTimeline(operation->getLoc(), operation, index, cost);
+    return setPlaceInTimeline(operation->getLoc(), operation, index, cost, false, false, false);
 }
 
 bool VFPipelineContainer::addDMA(mlir::Operation* operation, int64_t index, const StrategyCost& cost,
                                  const bool isLast) {
-    return setPlaceInTimeline(operation->getLoc(), nullptr, index, cost, isLast);
+    return setPlaceInTimeline(operation->getLoc(), nullptr, index, cost, isLast, _prefetchDMAWithinTile, false);
+}
+
+bool VFPipelineContainer::addPrefetchDMA(mlir::Operation* operation, int64_t index, const StrategyCost& cost) {
+    return setPlaceInTimeline(operation->getLoc(), nullptr, index, cost, false, true, true);
+}
+
+bool VFPipelineContainer::addDMAOperation(mlir::Operation* operation, int64_t index, const StrategyCost& cost,
+                                          bool independentOfTile) {
+    return setPlaceInTimeline(operation->getLoc(), operation, index, cost, false, independentOfTile, independentOfTile,
+                              config::ExecutorKind::DMA_NN);
+}
+
+void VFPipelineContainer::addTimelineMarker(mlir::Operation* operation, int64_t index) {
+    // the marker has no executor and duration, it is not taken into account for the placement of other intervals
+    const auto time = getLastIntervalEnd(index).value_or(0);
+    _containerMapper.emplace_back(time, time, operation->getLoc(), operation, index, false,
+                                  config::ExecutorKind::UNKNOWN);
+}
+
+void VFPipelineContainer::setTileStart(int64_t index, StrategyCost time) {
+    auto& tileStart = _tileStarts[index];
+    tileStart = std::max(tileStart, time);
 }
 
 StrategyCost VFPipelineContainer::maxCost() const {

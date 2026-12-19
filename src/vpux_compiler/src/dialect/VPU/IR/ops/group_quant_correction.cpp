@@ -9,6 +9,7 @@
 #include "vpux/compiler/dialect/VPU/utils/distributed_tensor_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/explicit_distribution_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/type_infer.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vertical_fusion_utils.hpp"
 #include "vpux/compiler/dialect/config/IR/utils.hpp"
 #include "vpux/compiler/utils/error.hpp"
 
@@ -31,9 +32,12 @@ mlir::LogicalResult vpux::VPU::GroupQuantCorrectionOp::inferReturnTypes(
         return mlir::failure();
     }
 
-    const auto actOutType = mlir::cast<vpux::NDTypeInterface>(op.getActOut().getType());
-    inferredReturnTypes.push_back(actOutType);
-
+    SmallVector<int64_t> reductionAxes{Dims4D::Act::N.ind()};
+    if (mlir::failed(VPU::inferReduceReturnTypes(loc, op.getActOut(), true, reductionAxes, inferredReturnTypes))) {
+        return mlir::failure();
+    }
+    const auto reducedType = mlir::cast<NDTypeInterface>(inferredReturnTypes.back());
+    inferredReturnTypes.back() = reducedType.changeElemType(mlir::Float32Type::get(ctx));
     return mlir::success();
 }
 
@@ -59,7 +63,21 @@ mlir::LogicalResult vpux::VPU::GroupQuantCorrectionOp::verify() {
         return errorAt(*this, "zp must have shape [G, C, 1, 1] matching act_out.");
     }
 
+    if (auto accumulator = getAccumulator()) {
+        if (accumulator.getType() != getOutput().getType()) {
+            return errorAt(*this, "accumulator must have the same type as the reduced output.");
+        }
+    }
+
     return mlir::success();
+}
+
+DimArr vpux::VPU::GroupQuantCorrectionOp::getReductionDims() {
+    return {Dims4D::Act::N};
+}
+
+void vpux::VPU::GroupQuantCorrectionOp::setReductionAccumulator(mlir::Value accumulator) {
+    getAccumulatorMutable().assign(accumulator);
 }
 
 //
@@ -67,15 +85,7 @@ mlir::LogicalResult vpux::VPU::GroupQuantCorrectionOp::verify() {
 //
 
 bool vpux::VPU::GroupQuantCorrectionOp::checkStrategyCompatibility(VPU::MultiClusterStrategy strategy, size_t) {
-    return strategy == VPU::MultiClusterStrategy::SplitOverBatch ||
-           strategy == VPU::MultiClusterStrategy::SplitOverKernel || strategy == VPU::MultiClusterStrategy::Clustering;
-}
-
-bool vpux::VPU::GroupQuantCorrectionOp::isOperationSplitOverBatchCompatible(ShapeRef outputShape) {
-    if (outputShape == ShapeRef()) {
-        outputShape = getBoundedShape(getResult());
-    }
-    return outputShape[Dims4D::Act::N] > 1;
+    return strategy == VPU::MultiClusterStrategy::SplitOverKernel || strategy == VPU::MultiClusterStrategy::Clustering;
 }
 
 bool vpux::VPU::GroupQuantCorrectionOp::isOperationSplitOverKernelCompatible(ShapeRef outputShape, ShapeRef, ShapeRef) {
@@ -103,9 +113,9 @@ vpux::VPU::DistributionInfo vpux::VPU::GroupQuantCorrectionOp::getExplicitDistri
 //
 
 bool vpux::VPU::GroupQuantCorrectionOp::fitIntoCMX(llvm::ArrayRef<vpux::NDTypeInterface> buffers, Byte reservedMem) {
-    // 4 inputs (conv_output, input, scales, zero_points) + 1 output
-    VPUX_THROW_UNLESS(buffers.size() == 5, "GroupQuantCorrectionOp requires 4 inputs and 1 output, got {0} buffers",
-                      buffers.size());
+    const auto expectedNumBuffers = getNumOperands() + getOperation()->getNumResults();
+    VPUX_THROW_UNLESS(buffers.size() == expectedNumBuffers, "GroupQuantCorrectionOp requires {0} buffers, got {1}",
+                      expectedNumBuffers, buffers.size());
 
     SmallVector<Byte> buffersSize;
     std::transform(buffers.begin(), buffers.end(), std::back_inserter(buffersSize), [](const auto& buf) {
@@ -147,18 +157,30 @@ mlir::FailureOr<OutputTiling> vpux::VPU::GroupQuantCorrectionOp::getTilingStrate
 }
 
 vpux::InputTiling vpux::VPU::GroupQuantCorrectionOp::backInferTileInfo(const vpux::TileInfo& outputTile, vpux::Logger) {
-    // act_in: [G, 1, 1, GS] — G (N) tiles with output; GS (W) is group size, never tiled
+    TileInfo actOutTile(getShape(getActOut()));
+    transferTilingInfo(actOutTile, outputTile, {Dims4D::Act::C});
+
     TileInfo actInTile(getShape(getActIn()));
-    transferTilingInfo(actInTile, outputTile, {Dim(Dims4D::Act::N)});
 
     // scales and zp: [G, OC, 1, 1] — same layout as output
     TileInfo scalesTile(getShape(getScales()));
-    transferTilingInfo(scalesTile, outputTile, {Dim(Dims4D::Act::N), Dim(Dims4D::Act::C)});
+    transferTilingInfo(scalesTile, outputTile, {Dims4D::Act::C});
 
     TileInfo zpTile(getShape(getZp()));
-    transferTilingInfo(zpTile, outputTile, {Dim(Dims4D::Act::N), Dim(Dims4D::Act::C)});
+    transferTilingInfo(zpTile, outputTile, {Dims4D::Act::C});
 
-    return TilingInfo{{outputTile, std::move(actInTile), std::move(scalesTile), std::move(zpTile)}};
+    if (VPU::isReductionTile(getOperation(), outputTile)) {
+        transferTilingInfo(actOutTile, outputTile, {Dims4D::Act::N});
+        transferTilingInfo(actInTile, outputTile, {Dims4D::Act::N});
+        transferTilingInfo(scalesTile, outputTile, {Dims4D::Act::N});
+        transferTilingInfo(zpTile, outputTile, {Dims4D::Act::N});
+    }
+
+    SmallVector<TileInfo> tiles{std::move(actOutTile), std::move(actInTile), std::move(scalesTile), std::move(zpTile)};
+    if (getAccumulator()) {
+        tiles.push_back(VPU::getReductionOutputTile(getOperation(), outputTile));
+    }
+    return TilingInfo{std::move(tiles)};
 }
 
 void vpux::VPU::GroupQuantCorrectionOp::adjustAttrs(const TilingInfo& /*inputTiling*/, const TileInfo&

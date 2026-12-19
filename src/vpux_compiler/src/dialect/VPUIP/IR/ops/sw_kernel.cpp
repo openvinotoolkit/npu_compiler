@@ -161,6 +161,10 @@ mlir::ArrayAttr optionalIoAttr(mlir::Operation* op) {
     int32_t mask = 0;
 
     llvm::TypeSwitch<mlir::Operation*, void>(op)
+            .Case<VPU::GroupQuantCorrectionOp>([&](VPU::GroupQuantCorrectionOp correction) {
+                constexpr int32_t requiredIoMask = 0b101111;
+                mask = requiredIoMask | (static_cast<int32_t>(correction.getAccumulator() != nullptr) << 4);
+            })
             .Case<VPU::MVN6Op>([&](VPU::MVN6Op mvn) {
                 mask |= 1 << 0;  // main input
                 mask |= (mvn.getScale() ? 1 : 0) << 1;
@@ -202,22 +206,23 @@ mlir::ArrayAttr optionalIoAttr(mlir::Operation* op) {
                 mask |= 1 << 9;                                    // output
             })
             .Case<VPU::AttentionDMAOp>([&](VPU::AttentionDMAOp attention) {
-                mask |= 1 << 0;                                    // InputQ
-                mask |= 1 << 1;                                    // InputK
-                mask |= 1 << 2;                                    // InputV
-                mask |= (attention.getPastK() ? 1 : 0) << 3;       // pastK
-                mask |= (attention.getPastV() ? 1 : 0) << 4;       // pastV
-                mask |= (attention.getInputMask() ? 1 : 0) << 5;   // InputMask
-                mask |= (attention.getInputScale() ? 1 : 0) << 6;  // InputScale
-                mask |= (attention.getInputSink() ? 1 : 0) << 7;   // InputSink
-                mask |= (attention.getInputBias() ? 1 : 0) << 8;   // InputBias
-                mask |= 1 << 9;                                    // AuxBuffer
-                mask |= (attention.getSeqLenK() ? 1 : 0) << 10;    // seqLenK
-                mask |= (attention.getKScale() ? 1 : 0) << 11;     // KScale
-                mask |= (attention.getVScale() ? 1 : 0) << 12;     // VScale
-                mask |= 1 << 13;                                   // output
-                mask |= (attention.getPresentK() ? 1 : 0) << 14;   // presentK
-                mask |= (attention.getPresentV() ? 1 : 0) << 15;   // presentV
+                mask |= 1 << 0;                                      // InputQ
+                mask |= 1 << 1;                                      // InputK
+                mask |= 1 << 2;                                      // InputV
+                mask |= (attention.getPastK() ? 1 : 0) << 3;         // pastK
+                mask |= (attention.getPastV() ? 1 : 0) << 4;         // pastV
+                mask |= (attention.getInputMask() ? 1 : 0) << 5;     // InputMask
+                mask |= (attention.getInputScale() ? 1 : 0) << 6;    // InputScale
+                mask |= (attention.getInputSink() ? 1 : 0) << 7;     // InputSink
+                mask |= (attention.getInputBias() ? 1 : 0) << 8;     // InputBias
+                mask |= 1 << 9;                                      // AuxBuffer
+                mask |= (attention.getSeqLenK() ? 1 : 0) << 10;      // seqLenK
+                mask |= (attention.getKScale() ? 1 : 0) << 11;       // KScale
+                mask |= (attention.getVScale() ? 1 : 0) << 12;       // VScale
+                mask |= (attention.getQuerySeqLen() ? 1 : 0) << 13;  // querySeqLen
+                mask |= 1 << 14;                                     // output
+                mask |= (attention.getPresentK() ? 1 : 0) << 15;     // presentK
+                mask |= (attention.getPresentV() ? 1 : 0) << 16;     // presentV
             })
             .Case<VPU::PadOp>([&](VPU::PadOp pad) {
                 mask |= 1 << 0;                             // main input
@@ -1022,14 +1027,32 @@ std::tuple<SmallString, SmallString> getKernelImpl(VPU::AttentionOp op) {
     return std::tuple<SmallString, SmallString>{"attention", "attention.cpp"};
 }
 
+bool hasStaticAttentionDmaEmbeddingDims(VPU::AttentionDMAOp op) {
+    const auto qShape = getShape(op.getInputQ()).raw();
+    const auto kShape = getShape(op.getInputK()).raw();
+    const auto vShape = getShape(op.getInputV()).raw();
+    const auto outputShape = getShape(op.getOutput()).raw();
+    // vTransposedAttr describes pastV's layout, not inputV's: in cache mode inputV holds only the new
+    // rows in row-major [..., tSL, eV] order, so its embedding dim is always the last dimension.
+    const bool isCacheMode = op.getPastV() != nullptr;
+    const auto vEmbeddingDim =
+            (!isCacheMode && op.getVTransposedAttr() != nullptr) ? vShape[vShape.size() - 2] : vShape.back();
+    return !mlir::ShapedType::isDynamic(qShape[qShape.size() - 2]) && !mlir::ShapedType::isDynamic(qShape.back()) &&
+           !mlir::ShapedType::isDynamic(kShape.back()) && !mlir::ShapedType::isDynamic(vEmbeddingDim) &&
+           !mlir::ShapedType::isDynamic(outputShape.back());
+}
+
 std::tuple<SmallString, SmallString, SmallString> getKernelImpl(VPU::AttentionDMAOp op) {
     if (VPU::AttentionDMAOp::fitsAndLegalForNonFlashKernel(op)) {
         return std::tuple<SmallString, SmallString, SmallString>{"attention_dma", "attention_dma.cpp", "attention_dma"};
     }
     // tSL is the query sequence-length dim, Q shape is [..., tSL, e]
-    const auto qShape = getBoundedShape(op.getInputQ()).raw();
-    const auto tSL = qShape[qShape.size() - 2];
-    if (tSL == 1 && op.getSeqLenK() != nullptr && op.getInputMask() == nullptr) {
+    const auto qStaticShape = getShape(op.getInputQ()).raw();
+    const auto staticTsl = qStaticShape[qStaticShape.size() - 2];
+    const bool isStaticTsl1 = !mlir::ShapedType::isDynamic(staticTsl) && staticTsl == 1;
+    const bool hasStaticEmbeddings = hasStaticAttentionDmaEmbeddingDims(op);
+    if (isStaticTsl1 && hasStaticEmbeddings && op.getSeqLenK() != nullptr && op.getInputMask() == nullptr &&
+        VPU::AttentionDMAOp::fitsFoldedTslKernel(op)) {
         return std::tuple<SmallString, SmallString, SmallString>{"attention_dma_flash_tsl1",
                                                                  "attention_dma_flash_tsl1.cpp", "attention_dma"};
     }
@@ -1038,7 +1061,11 @@ std::tuple<SmallString, SmallString, SmallString> getKernelImpl(VPU::AttentionDM
     const bool tsl8WindowFits = op.getSlidingWindowCacheAttr() == nullptr || op.getLocalWindowSizeAttr() == nullptr ||
                                 !op.getLocalWindowSize().has_value() || op.getLocalWindowSize().value() < 1 ||
                                 op.getLocalWindowSize().value() >= 8;
-    if (tSL == 8 && op.getSeqLenK() != nullptr && op.getInputMask() == nullptr && tsl8WindowFits) {
+    // TSL8 is hardcoded to 8 query rows: a dynamic query length merely bounded by 8 needs the general kernel.
+    // A right-padded query chunk (querySeqLen) is handled by the general flash kernel.
+    const bool isStaticTsl8 = !mlir::ShapedType::isDynamic(staticTsl) && staticTsl == 8;
+    if (isStaticTsl8 && hasStaticEmbeddings && op.getSeqLenK() != nullptr && op.getInputMask() == nullptr &&
+        tsl8WindowFits && op.getQuerySeqLen() == nullptr && VPU::AttentionDMAOp::fitsFoldedTslKernel(op)) {
         return std::tuple<SmallString, SmallString, SmallString>{"attention_dma_flash_tsl8",
                                                                  "attention_dma_flash_tsl8.cpp", "attention_dma"};
     }
@@ -2215,6 +2242,11 @@ VPUIP::KernelInfo SwKernelOp::getKernelInfo(mlir::Operation* origOp) {
                                   "zpElemType={2}, arch={3}",
                                   inElemType, outElemType, zpElemType, config::stringifyArchKind(arch));
                 const auto delimiterAttr = getIntAttr(ctx, INT64_MAX);
+                if (op.getTransposeZp()) {
+                    VPUX_THROW_UNLESS(arch == config::ArchKind::NPU50XX,
+                                      "Permuted U2 zero points require the NPU50XX dynamic_dequantize_p00 kernel");
+                    return VPUIP::KernelInfo{SmallVector<mlir::Attribute>{delimiterAttr}, {"dynamic_dequantize_p00"}};
+                }
                 return VPUIP::KernelInfo{SmallVector<mlir::Attribute>{delimiterAttr}, {"dynamic_dequantize"}};
             })
             .Case<VPU::DepthToSpaceOp>([&](VPU::DepthToSpaceOp depth_to_space) {
@@ -3216,7 +3248,7 @@ VPUIP::KernelInfo SwKernelOp::getKernelInfo(mlir::Operation* origOp) {
             })
             .Case<VPU::GroupQuantCorrectionOp>([&](VPU::GroupQuantCorrectionOp op) {
                 auto [kernelEntry, kernelSrc] = getKernelImpl(op);
-                return VPUIP::KernelInfo{SmallVector<mlir::Attribute>{},
+                return VPUIP::KernelInfo{SmallVector<mlir::Attribute>{optionalIoAttr(op)},
                                          kernelEntry,
                                          kernelSrc,
                                          {"group_quant_correction"}};

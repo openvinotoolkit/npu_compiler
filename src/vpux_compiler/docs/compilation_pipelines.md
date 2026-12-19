@@ -26,6 +26,31 @@ Both `DefaultHW` and `ReferenceSW` compilation modes follow a structured progres
 * **Operations**: Operates on the **IE** dialect.
 * **Details**: Performs standard optimizations like constant folding, canonicalizations, layout propagation, and dimension reshaping that are largely independent of the final VPU hardware version.
 
+#### Signed LUTs For Unsigned Weights
+
+On targets supporting this signed-LUT conversion, unsigned 4-bit per-axis weights
+with f16 activations are palletized with an identity `ui4:si8` LUT only when every
+zero point is in [0, 7].
+The signed weight mode sign-extends the 4-bit zero point before subtraction;
+values 8 through 15 would therefore be interpreted as negative. If any channel
+requires unsigned extension, the operation and its `Dequantize` remain unchanged.
+Scales, zero points, and weight indices are preserved; no recentering is performed.
+
+Mixed-precision fusion retains the explicitly signed integer LUT requirement.
+Unsigned `ui8` and signless `i8` LUT entries cannot bypass it. Existing asymmetric
+zero-point and rescaled quantization approximation checks remain in effect.
+Compiler-level tests validate these transformations, not hardware numerical accuracy;
+the mixed-precision depthwise accuracy failure remains under investigation.
+
+#### Quantile Constant Dequantization
+
+Constant dequantization interprets quantile LUT indices as unsigned bit patterns of
+the logical LUT index width, even when a preceding type cast retains a signed
+physical buffer or the declared storage type is wider than the logical range.
+Both per-tensor and per-axis dequantization mask the stored value with the LUT size
+minus one before indexing, then apply the original scale and zero point. LUT sizes
+that are not nonzero powers of two are rejected before indexing.
+
 ### 2. Lower IE to VPU Pipeline
 * **Goal**: Hardware-aware operation conversion.
 * **Operations**: Converts `IE` dialect forms into `VPU` dialect representation.
@@ -346,6 +371,13 @@ flowchart TD
 ```
 
 ### Stage 6: VPUIP pipeline
+
+`AddSwKernelCacheHandlingOps` and `UnrollShaveCacheOps` run at module scope.
+Both passes can create cache-helper declarations such as `cache_flush_invalidate`
+and `cache_flush` in the shared `VPU.SW` module. Sequential traversal within each
+module prevents concurrent lookup and insertion of duplicate symbols across
+functions. Schedule these passes directly on the module, not under `func.func`.
+Other function passes retain normal MLIR parallel execution.
 
 ```mermaid("vpuip_pipeline")
 flowchart LR

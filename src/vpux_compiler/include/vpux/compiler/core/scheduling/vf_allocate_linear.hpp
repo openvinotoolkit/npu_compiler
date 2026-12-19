@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 namespace vpux {
 
@@ -38,9 +39,28 @@ struct VfSchedStrategyDescriptor {
         ENABLED,
     };
 
+    enum class SeparateDpuAndShvDoubleBuffering : uint8_t {
+        DISABLED,
+        ENABLED,
+    };
+
     IntraIterFetch intraIterFetch = IntraIterFetch::DISABLED;
     LastComputeOverlapWithNextIterInputs lastCompOverlapNextIterIn = LastComputeOverlapWithNextIterInputs::DISABLED;
+    SeparateDpuAndShvDoubleBuffering separateDpuAndShvDoubleBuffering = SeparateDpuAndShvDoubleBuffering::DISABLED;
 };
+
+// Counters for one allocation attempt; failed recipes are not accumulated.
+struct VfAllocatorStats {
+    size_t intraIterPrefetchCandidates = 0;
+    size_t intraIterPrefetched = 0;
+    size_t intraIterPrefetchCancelled = 0;
+    size_t persistentCandidates = 0;
+    size_t persistentInitiallyAdmitted = 0;
+    size_t persistentRetained = 0;
+};
+
+using LinearScanT = LinearScan<mlir::Value, VFRegionLinearScanHandler>;
+using DirectionT = LinearScanT::Direction;
 
 //
 // Allocation result. In case of schedule feasibility contains IterationSchedule
@@ -64,13 +84,20 @@ struct VfAllocateResult {
     // Confirmed persistents handed to the outer scheduler- FeasibleMemoryScheduler
     // allocates the persistent block contiguously
     ValueOrderedSet sharedExternalBuffers;
+    VfAllocatorStats stats;
+    // Per-executor double-buffering pools. Left empty
+    // unless SeparateDpuAndShvDoubleBuffering is ENABLED
+    mlir::DenseMap<config::ExecutorKind, SmallVector<LinearScanT::Range>> executorKindToPoolRanges;
 };
 
 //
 // VfAllocateLinear
 //
 // Class for performing linear allocation of VF compute regions
-// Allocate a single VF iteration in linearmode, DoubleBuffering is not supported yet.
+// Allocate a single VF iteration in linear mode. With
+// SeparateDpuAndShvDoubleBuffering=ENABLED the volatile space is split into two pools per
+// executor (DPU, SHAVE). Operations claiming new input buffers take pools in ping-pong
+// order; values spanning a pool's reuse use executor-independent carry-over pools.
 //
 //   region       : the VF compute region. Must have LoopType::VF and a non-empty
 //                  template body
@@ -92,9 +119,6 @@ public:
     VfAllocateResult performAllocation();
 
 private:
-    using LinearScanT = LinearScan<mlir::Value, VFRegionLinearScanHandler>;
-    using DirectionT = LinearScanT::Direction;
-
     // DATA_IN output buffer that may be placed while the COMPUTE op at a given
     // template position is still holding its own buffers. `producerOpIdx` is the
     // index of the DATA_IN operation loading the buffer - the DMA the prefetch is
@@ -123,9 +147,29 @@ private:
         AddressType topAddr;
     };
 
+    // One allocation window:
+    //  - A DPU pool (two per executor).
+    //  - A SHAVE pool (two per executor).
+    //  - An executor-independent carry-over pool.
+    // Carry-over buffers with disjoint live intervals may reuse a pool;
+    // the number of pools depends on overlapping buffer lifetimes.
+    struct ExecutorPool {
+        LinearScanT::Range window;
+        std::optional<config::ExecutorKind> executor;
+        // Executor-local index (0/1); unused for carry-over pools.
+        size_t index;
+    };
+
     static size_t getSpillCost(size_t bufferSize);
     static AddressType effectiveTemporaryHighWater(AddressType committedHighWater,
                                                    ArrayRef<PendingPrefetch> pendingPrefetch);
+
+    // Set up pools for templateBody, the first iteration described by _classifier.
+    // persistentFloor is the exclusive byte limit of local storage [0, persistentFloor).
+    // admittedPersistentBufs already have external storage and are excluded.
+    // Return false if the strategy cannot fit; callers must discard partial pool state.
+    bool setupExecutorPools(const LoopBody& templateBody, AddressType persistentFloor,
+                            const llvm::DenseSet<mlir::Value>& admittedPersistentBufs);
 
     void freeDeadAtOp(size_t opPos, ComputeExplicitSchedule& entry, ValueOrderedSet& liveTemporary);
     AddressType tryAllocTemporary(mlir::Value out, AddressType persistentFloor,
@@ -137,17 +181,18 @@ private:
                                    const llvm::DenseSet<mlir::Value>& overlapSensitiveBufs,
                                    ArrayRef<std::pair<AddressType, AddressType>> firstInputExcludedRanges,
                                    ValueOrderedSet& liveTemporary, SmallVector<PendingPrefetch>& pendingPrefetch,
-                                   AddressType committedHighWater);
+                                   AddressType committedHighWater, VfAllocateResult& result);
     void emitPrefetchedAllocations(size_t opPos, ArrayRef<mlir::Value> outOpBuffers, ComputeExplicitSchedule& entry,
-                                   SmallVector<PendingPrefetch>& pendingPrefetch, AddressType& committedHighWater);
+                                   SmallVector<PendingPrefetch>& pendingPrefetch, AddressType& committedHighWater,
+                                   VfAllocateResult& result);
     bool cancelPendingPrefetch(SmallVector<PendingPrefetch>& pendingPrefetch, ValueOrderedSet& liveTemporary,
-                               size_t currentOpPos, AddressType committedHighWater);
+                               size_t currentOpPos, AddressType committedHighWater, VfAllocateResult& result);
 
     bool findAndSpillPersistentBuffer(VfAllocateResult& result, ComputeExplicitSchedule& entry, size_t currentOpPos,
                                       ArrayRef<mlir::Value> inOpBuffers, ArrayRef<mlir::Value> outOpBuffers,
                                       SmallVector<BufferRecord>& admittedPersistentCand, AddressType& reservedSize,
                                       AddressType& persistentFloor, AddressType& committedHighWater);
-    bool findAndSpillTemporaryBuffer(ComputeExplicitSchedule& entry, size_t currentOpPos,
+    bool findAndSpillTemporaryBuffer(mlir::Value failedBuffer, ComputeExplicitSchedule& entry, size_t currentOpPos,
                                      ArrayRef<mlir::Value> inOpBuffers, ArrayRef<mlir::Value> outOpBuffers,
                                      ValueOrderedSet& liveTemporary, ValueOrderedSet& speculativeReservations,
                                      ArrayRef<PendingPrefetch> pendingPrefetch, VfAllocateResult& result);
@@ -159,6 +204,15 @@ private:
     Logger _log;
 
     LinearScanT _linearScan;
+
+    // Executor and carry-over pools, plus buffer -> pool assignment.
+    // Left empty unless SeparateDpuAndShvDoubleBuffering is ENABLED.
+    // `_poolsTotalBytes` includes the four compute pools and all carry-over pools.
+    SmallVector<ExecutorPool> _executorPools;
+    llvm::DenseMap<mlir::Value, size_t> _bufferToPool;
+    AddressType _poolsTotalBytes = 0;
 };
+
+bool isScheduleApprovedForDpuAndShvDoubleBuffering(const ComputeRegion& region);
 
 }  // namespace vpux

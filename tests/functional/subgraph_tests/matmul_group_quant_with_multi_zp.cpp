@@ -181,6 +181,7 @@ public:
 //
 
 TEST_P(GroupQuantWithMultiZpTestCommon, NPU4000_DebugTestKindSubgraph) {
+    configuration["NPU_COMPILATION_MODE_PARAMS"] = "optimization-level=3";
     setDefaultHardwareMode();
     run(Platform::NPU4000);
 }

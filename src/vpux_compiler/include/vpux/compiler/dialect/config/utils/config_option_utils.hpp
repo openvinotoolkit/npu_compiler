@@ -15,6 +15,10 @@ namespace config {
 
 mlir::func::FuncOp getOwningFuncOp(mlir::Operation* operation);
 
+// Optimization Level
+constexpr StringRef OPTIMIZATION_LEVEL = "config.OptimizationLevel";
+int64_t getOptimizationLevel(mlir::Operation* op);
+
 // Adaptive Stripping
 constexpr StringRef ENABLE_ADAPTIVE_STRIPPING = "config.EnableAdaptiveStripping";
 bool hasEnableAdaptiveStripping(mlir::ModuleOp module);

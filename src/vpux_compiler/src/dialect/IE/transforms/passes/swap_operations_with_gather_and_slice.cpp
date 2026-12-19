@@ -7,6 +7,7 @@
 #include "vpux/compiler/dialect/IE/IR/ops/data_type.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/eltwise.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/normalization.hpp"
+#include "vpux/compiler/dialect/IE/IR/ops/specialized.hpp"
 #include "vpux/compiler/dialect/IE/transforms/passes.hpp"
 #include "vpux/compiler/dialect/IE/transforms/rewriters/propagate_transpose_affine_reshape_common.hpp"
 #include "vpux/compiler/dialect/IE/utils/dynamic_dequantize_utils.hpp"
@@ -169,6 +170,73 @@ mlir::LogicalResult MoveTwoInputsEltwiseOpAfterGather<ConcreteOp>::matchAndRewri
 
     return mlir::success();
 }
+
+//
+// MoveSelectAfterGather
+//
+
+class MoveSelectAfterGather final : public mlir::OpRewritePattern<IE::GatherOp> {
+public:
+    MoveSelectAfterGather(mlir::MLIRContext* ctx, Logger log): mlir::OpRewritePattern<IE::GatherOp>(ctx), _log(log) {
+        setDebugName("MoveSelectAfterGather");
+    }
+
+    mlir::LogicalResult matchAndRewrite(IE::GatherOp gatherOp, mlir::PatternRewriter& rewriter) const final {
+        auto selectOp = gatherOp.getInput().getDefiningOp<IE::SelectOp>();
+        if (selectOp == nullptr || !selectOp->hasOneUse() ||
+            selectOp.getAutoBroadcast() != IE::AutoBroadcastType::NUMPY || gatherOp.getBatchDims() != 0) {
+            return mlir::failure();
+        }
+
+        const auto conditionShape = getShape(selectOp->getOperand(0));
+        const auto inputShape = getShape(gatherOp.getInput());
+        const auto outputShape = getShape(gatherOp.getOutput());
+        if (conditionShape.isDynamic() || inputShape.isDynamic() || outputShape.isDynamic() ||
+            getShape(gatherOp.getIndices()).isDynamic() || conditionShape.totalSize() != 1 ||
+            conditionShape.size() > outputShape.size() || getShape(selectOp->getOperand(1)) != inputShape ||
+            getShape(selectOp->getOperand(2)) != inputShape) {
+            return mlir::failure();
+        }
+
+        if (gatherOp.getAxisValueAttr() == nullptr) {
+            return mlir::failure();
+        }
+        const auto axis = gatherOp.getAxisValue();
+        if (axis < 0 || axis >= checked_cast<int64_t>(inputShape.size())) {
+            return mlir::failure();
+        }
+        for (int64_t dim = 0; dim < axis; ++dim) {
+            if (inputShape[Dim(dim)] != 1) {
+                return mlir::failure();
+            }
+        }
+
+        // Performance heuristic: require a 10x reduction in Select
+        // element count to justify the additional Gather.
+        constexpr int64_t minimumReduction = 10;
+        if (outputShape.totalSize() == 0 || inputShape.totalSize() / outputShape.totalSize() < minimumReduction) {
+            return matchFailed(_log.nest(), rewriter, gatherOp,
+                               "Select reduction does not justify an additional Gather");
+        }
+
+        mlir::IRMapping mapper;
+        for (const auto operandIndex : {1, 2}) {
+            auto operand = selectOp->getOperand(operandIndex);
+            auto gathered = IE::GatherOp::create(
+                    rewriter, appendLoc(gatherOp.getLoc(), operandIndex == 1 ? "true_branch" : "false_branch"), operand,
+                    gatherOp.getIndices(), gatherOp.getAxisValue(), gatherOp.getBatchDims(),
+                    gatherOp.getIndicesRankAttr());
+            mapper.map(operand, gathered.getOutput());
+        }
+        auto newSelect = rewriter.clone(*selectOp, mapper);
+        vpux::inferReturnTypes(newSelect, vpux::InferShapedTypeMode::ALL);
+        rewriter.replaceOp(gatherOp, newSelect->getResult(0));
+        return mlir::success();
+    }
+
+private:
+    Logger _log;
+};
 
 //
 // MoveConvertAfterGather
@@ -1526,8 +1594,9 @@ mlir::LogicalResult MergeHorizontalSlices::matchAndRewrite(IE::SliceOp sliceOp, 
 class SwapOperationsWithGatherAndSlicePass final :
         public IE::impl::SwapOperationsWithGatherAndSliceBase<SwapOperationsWithGatherAndSlicePass> {
 public:
-    explicit SwapOperationsWithGatherAndSlicePass(Logger log) {
+    explicit SwapOperationsWithGatherAndSlicePass(bool enableLoopAllocation, Logger log) {
         Base::initLogger(log, Base::getArgumentName());
+        this->enableLoopAllocation = enableLoopAllocation;
     }
 
 private:
@@ -1545,6 +1614,11 @@ void SwapOperationsWithGatherAndSlicePass::safeRunOnFunc() {
     patterns.add<MoveTwoInputsEltwiseOpAfterGather<IE::MultiplyOp>>(&ctx, _log);
     patterns.add<MoveTwoInputsEltwiseOpAfterGather<IE::SubtractOp>>(&ctx, _log);
     patterns.add<MoveTwoInputsEltwiseOpAfterGather<IE::DynamicDequantizeOp>>(&ctx, _log);
+    // Select/Gather reordering can change CMX allocation and serialize weight prefetches.
+    // Require tiling-loop allocation to retain ping-pong buffers instead of relying on cost-driven pipelining.
+    if (enableLoopAllocation) {
+        patterns.add<MoveSelectAfterGather>(&ctx, _log);
+    }
     patterns.add<MoveConvertAfterGather>(&ctx, _log);
     patterns.add<MoveConvertBeforeGather>(&ctx, _log);
     patterns.add<MoveSliceBeforeEltwise<IE::MultiplyOp>>(&ctx, _log);
@@ -1570,6 +1644,7 @@ void SwapOperationsWithGatherAndSlicePass::safeRunOnFunc() {
 // createSwapOperationsWithGatherAndSlicePass
 //
 
-std::unique_ptr<mlir::Pass> vpux::IE::createSwapOperationsWithGatherAndSlicePass(Logger log) {
-    return std::make_unique<SwapOperationsWithGatherAndSlicePass>(log);
+std::unique_ptr<mlir::Pass> vpux::IE::createSwapOperationsWithGatherAndSlicePass(bool enableLoopAllocation,
+                                                                                 Logger log) {
+    return std::make_unique<SwapOperationsWithGatherAndSlicePass>(enableLoopAllocation, log);
 }

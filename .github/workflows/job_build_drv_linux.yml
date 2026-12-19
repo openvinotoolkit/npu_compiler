@@ -95,7 +95,7 @@ jobs:
 
       - name: System info
         if: ${{ !steps.cache-restore.outputs.cache-hit }}
-        uses: openvinotoolkit/openvino/.github/actions/system_info@e213a14725769a6a2bf86fc86650aa78a9c05d3e # 2026.4.1
+        uses: openvinotoolkit/openvino/.github/actions/system_info@f36b4c17f38cabca6d928606a1a0c996698fa5eb # 2026.5.0
 
       - name: Install system packages
         if: ${{ !steps.cache-restore.outputs.cache-hit }}

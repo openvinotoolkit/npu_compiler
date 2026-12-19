@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "vpux/compiler/core/tiling.hpp"
 #include "vpux/compiler/dialect/IE/IR/dialect.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/activation.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/data_movement.hpp"
@@ -15,6 +16,7 @@
 #include "vpux/compiler/dialect/IE/transforms/passes.hpp"
 #include "vpux/compiler/dialect/IE/utils/concat_utils.hpp"
 #include "vpux/compiler/dialect/IE/utils/permute_to_pool_utils.hpp"
+#include "vpux/compiler/dialect/IE/utils/permute_utils.hpp"
 #include "vpux/compiler/dialect/IE/utils/pooling_utils.hpp"
 #include "vpux/compiler/dialect/IE/utils/slice_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/eltwise_utils.hpp"
@@ -24,6 +26,7 @@
 #include "vpux/compiler/utils/attributes.hpp"
 #include "vpux/compiler/utils/error.hpp"
 #include "vpux/compiler/utils/permute_utils.hpp"
+#include "vpux/compiler/utils/quantization.hpp"
 #include "vpux/compiler/utils/rewriter.hpp"
 
 #include <llvm/ADT/DenseMap.h>
@@ -1557,18 +1560,17 @@ mlir::LogicalResult AdjustForDynamicDequantize::matchAndRewrite(IE::DynamicDequa
         return mlir::failure();
     }
 
-    const auto elementsInOneByte = CHAR_BIT / bitWidth;
-
-    const auto isNAlign =
-            inputDynDequantShape[Dims4D::Act::N] == 1 || inputDynDequantShape[Dims4D::Act::N] % elementsInOneByte == 0;
-    const auto isCAlign =
-            inputDynDequantShape[Dims4D::Act::C] == 1 || inputDynDequantShape[Dims4D::Act::C] % elementsInOneByte == 0;
-    const auto isHAlign =
-            inputDynDequantShape[Dims4D::Act::H] == 1 || inputDynDequantShape[Dims4D::Act::H] % elementsInOneByte == 0;
-    const auto isWAlign =
-            inputDynDequantShape[Dims4D::Act::W] == 1 || inputDynDequantShape[Dims4D::Act::W] % elementsInOneByte == 0;
-    if (!isNAlign || !isCAlign || !isHAlign || !isWAlign) {
-        _log.trace("Not beneficial moving MemPermute up due to non-aligned shape");
+    // Every sub-byte operand permuted at runtime must hold whole bytes on its innermost non-unit memory dimension
+    // before and after the permutation, so that every row moved by the DMA starts on a byte boundary. Checking the
+    // permuted layout matters for operands with a unit innermost dimension (e.g. zero points [1, groups, OC, 1]):
+    // for them the permutation is a transpose that changes the innermost dimension. A permute of a constant is
+    // folded at compile time and moves no data.
+    const auto memPerm = outputPermuteOp.getMemPerm();
+    const auto canFuseZpPermute = IE::canFuseDynamicDequantizeZpPermute(origOp, outputPermuteOp);
+    if (!llvm::all_of(origOp->getOperands(), [&](mlir::Value operand) {
+            return (canFuseZpPermute && operand == origOp.getZp()) || IE::hasWholeByteRows(operand, memPerm);
+        })) {
+        _log.trace("Not beneficial moving MemPermute up due to a sub-byte operand with non-aligned rows");
         return mlir::failure();
     }
 
@@ -1614,10 +1616,12 @@ mlir::LogicalResult AdjustForDynamicDequantize::matchAndRewrite(IE::DynamicDequa
         _log.trace("Sub-byte permutation would produce an unsupported DMA pattern, skipping transformation");
         return mlir::failure();
     }
-
     // Add permutes to inputs
     auto index{0};  // Initialize a counter for unique identifiers
     for (auto& inputOperand : origOp->getOpOperands()) {
+        if (canFuseZpPermute && inputOperand.get() == origOp.getZp()) {
+            continue;
+        }
         auto inMemPermuteOp = IE::MemPermuteOp::create(
                 rewriter, appendLoc(origOp->getLoc(), "input_permute" + std::to_string(index)), inputOperand.get(),
                 outputPermuteOp.getDstOrder(), outputPermuteOp.getMemPerm());
@@ -1628,6 +1632,9 @@ mlir::LogicalResult AdjustForDynamicDequantize::matchAndRewrite(IE::DynamicDequa
     }
 
     rewriter.modifyOpInPlace(origOp, [&] {
+        if (canFuseZpPermute) {
+            origOp.setTransposeZpAttr(rewriter.getUnitAttr());
+        }
         vpux::inferReturnTypes(origOp, vpux::InferShapedTypeMode::ALL);
     });
 

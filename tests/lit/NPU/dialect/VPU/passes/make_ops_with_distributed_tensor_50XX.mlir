@@ -1097,29 +1097,29 @@ func.func @GatedDeltaNetGroupedQueryAlignment(%q: tensor<1x32x4x32xf16>, %k: ten
 module @executors {
 config.Resources 3 of @NCE at 1.700000e+03 MHz
 
-// CHECK-LABEL: @GroupQuantCorrectionSOB
+// CHECK-LABEL: @GroupQuantCorrectionGroupsSOK
 // CHECK-SAME: ([[ACT_OUT:%.+]]: tensor<6x96x1x1xf16>, [[ACT_IN:%.+]]: tensor<6x1x1x64xf16>, [[SCALES:%.+]]: tensor<6x96x1x1xf16>, [[ZP:%.+]]: tensor<6x96x1x1xui2>)
-func.func @GroupQuantCorrectionSOB(%actOut: tensor<6x96x1x1xf16>, %actIn: tensor<6x1x1x64xf16>,
+func.func @GroupQuantCorrectionGroupsSOK(%actOut: tensor<6x96x1x1xf16>, %actIn: tensor<6x1x1x64xf16>,
                                   %scales: tensor<6x96x1x1xf16>, %zp: tensor<6x96x1x1xui2>)
-        -> tensor<6x96x1x1xf16> {
+    -> tensor<1x96x1x1xf32> {
     %0 = VPU.GroupQuantCorrection(%actOut, %actIn, %scales, %zp) {
-        multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverBatch>}
+        multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverKernel>}
         : tensor<6x96x1x1xf16>, tensor<6x1x1x64xf16>, tensor<6x96x1x1xf16>, tensor<6x96x1x1xui2>
-        -> tensor<6x96x1x1xf16>
-    return %0 : tensor<6x96x1x1xf16>
+        -> tensor<1x96x1x1xf32>
+    return %0 : tensor<1x96x1x1xf32>
 
     // CHECK: [[ACT_OUT_DIST:%.+]] = VPU.UnrolledType([[ACT_OUT]] : tensor<6x96x1x1xf16>)
-    // CHECK-SAME: -> !VPU.DistributedTensor<6x96x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [3, 1, 1, 1], num_clusters = 3 : i64, alignment = [1, 1, 1, 1],
+    // CHECK-SAME: -> !VPU.DistributedTensor<6x96x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
     // CHECK: [[ACT_IN_DIST:%.+]] = VPU.UnrolledType([[ACT_IN]] : tensor<6x1x1x64xf16>)
-    // CHECK-SAME: -> !VPU.DistributedTensor<6x1x1x64xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [3, 1, 1, 1], num_clusters = 3 : i64, alignment = [1, 1, 1, 1],
+    // CHECK-SAME: -> !VPU.DistributedTensor<6x1x1x64xf16, #NCHW, @CMX_NN, {mode = "DUPLICATED", num_clusters = 3 : i64,
     // CHECK: [[SCALES_DIST:%.+]] = VPU.UnrolledType([[SCALES]] : tensor<6x96x1x1xf16>)
-    // CHECK-SAME: -> !VPU.DistributedTensor<6x96x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [3, 1, 1, 1], num_clusters = 3 : i64, alignment = [1, 1, 1, 1],
+    // CHECK-SAME: -> !VPU.DistributedTensor<6x96x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
     // CHECK: [[ZP_DIST:%.+]] = VPU.UnrolledType([[ZP]] : tensor<6x96x1x1xui2>)
-    // CHECK-SAME: -> !VPU.DistributedTensor<6x96x1x1xui2, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [3, 1, 1, 1], num_clusters = 3 : i64, alignment = [1, 1, 1, 1],
+    // CHECK-SAME: -> !VPU.DistributedTensor<6x96x1x1xui2, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
     // CHECK: [[GQC:%.+]] = VPU.GroupQuantCorrection([[ACT_OUT_DIST]], [[ACT_IN_DIST]], [[SCALES_DIST]], [[ZP_DIST]])
-    // CHECK-SAME: -> !VPU.DistributedTensor<6x96x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [3, 1, 1, 1], num_clusters = 3 : i64, alignment = [1, 1, 1, 1],
-    // CHECK: [[OUTPUT:%.+]] = VPU.UnrolledType([[GQC]] : !VPU.DistributedTensor<6x96x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [3, 1, 1, 1], num_clusters = 3 : i64, alignment = [1, 1, 1, 1],
-    // CHECK: return [[OUTPUT]] : tensor<6x96x1x1xf16>
+    // CHECK-SAME: -> !VPU.DistributedTensor<1x96x1x1xf32, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
+    // CHECK: [[OUTPUT:%.+]] = VPU.UnrolledType([[GQC]] : !VPU.DistributedTensor<1x96x1x1xf32, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
+    // CHECK: return [[OUTPUT]] : tensor<1x96x1x1xf32>
 }
 }
 
@@ -1132,12 +1132,12 @@ config.Resources 3 of @NCE at 1.700000e+03 MHz
 // CHECK-SAME: ([[ACT_OUT:%.+]]: tensor<1x96x1x1xf16>, [[ACT_IN:%.+]]: tensor<1x1x1x64xf16>, [[SCALES:%.+]]: tensor<1x96x1x1xf16>, [[ZP:%.+]]: tensor<1x96x1x1xui2>)
 func.func @GroupQuantCorrectionSOK(%actOut: tensor<1x96x1x1xf16>, %actIn: tensor<1x1x1x64xf16>,
                                   %scales: tensor<1x96x1x1xf16>, %zp: tensor<1x96x1x1xui2>)
-        -> tensor<1x96x1x1xf16> {
+    -> tensor<1x96x1x1xf32> {
     %0 = VPU.GroupQuantCorrection(%actOut, %actIn, %scales, %zp) {
         multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverKernel>}
         : tensor<1x96x1x1xf16>, tensor<1x1x1x64xf16>, tensor<1x96x1x1xf16>, tensor<1x96x1x1xui2>
-        -> tensor<1x96x1x1xf16>
-    return %0 : tensor<1x96x1x1xf16>
+        -> tensor<1x96x1x1xf32>
+    return %0 : tensor<1x96x1x1xf32>
 
     // CHECK: [[ACT_OUT_DIST:%.+]] = VPU.UnrolledType([[ACT_OUT]] : tensor<1x96x1x1xf16>)
     // CHECK-SAME: -> !VPU.DistributedTensor<1x96x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
@@ -1148,8 +1148,8 @@ func.func @GroupQuantCorrectionSOK(%actOut: tensor<1x96x1x1xf16>, %actIn: tensor
     // CHECK: [[ZP_DIST:%.+]] = VPU.UnrolledType([[ZP]] : tensor<1x96x1x1xui2>)
     // CHECK-SAME: -> !VPU.DistributedTensor<1x96x1x1xui2, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
     // CHECK: [[GQC:%.+]] = VPU.GroupQuantCorrection([[ACT_OUT_DIST]], [[ACT_IN_DIST]], [[SCALES_DIST]], [[ZP_DIST]])
-    // CHECK-SAME: -> !VPU.DistributedTensor<1x96x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
-    // CHECK: [[OUTPUT:%.+]] = VPU.UnrolledType([[GQC]] : !VPU.DistributedTensor<1x96x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
-    // CHECK: return [[OUTPUT]] : tensor<1x96x1x1xf16>
+    // CHECK-SAME: -> !VPU.DistributedTensor<1x96x1x1xf32, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
+    // CHECK: [[OUTPUT:%.+]] = VPU.UnrolledType([[GQC]] : !VPU.DistributedTensor<1x96x1x1xf32, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1],
+    // CHECK: return [[OUTPUT]] : tensor<1x96x1x1xf32>
 }
 }

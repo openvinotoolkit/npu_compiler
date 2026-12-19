@@ -32,6 +32,45 @@ bool tryAdjustStrategy(VPU::ClusteredOpInterface opToAdjust, const OpWithViewInp
                        VPU::ClusteredOpInterface consumerOp, MultiClusterStrategyMap& strategies,
                        ArrayRef<VPU::MultiClusterStrategy> candidates);
 
+// Describes the two tiled axes when one spans every operation in the VF subgraph
+// (the fusion dimension) and the other does not.
+struct TwoDimTilingWithOneFusionDimInfo {
+    Dim fusionDim;
+    Dim nonFusionDim;
+};
+
+// A slab groups output tile indices with the same fusion-dimension coordinate; the other tiled dimension varies
+// within the slab. For C/H tiling, a slab therefore contains all H tiles for one C tile.
+// Example 1:
+//   DQ -> Conv:                    Conv(C0,H0), Conv(C0,H1), ... form one slab.
+// Example 2:
+//   DQ0 -> Conv0 --+
+//                   Add: Add(C0,H0), Add(C0,H1), ... form one slab.
+//   DQ1 -> Conv1 --+
+using VFTileSlab = SmallVector<size_t>;
+
+// Summarizes distinct buffers for a slab: sharedSize counts buffers with identical tiles across the slab;
+// nonSharedSize counts tile-varying buffers, with external input/output sizes identifying their IO categories.
+// externalInputOutputSize is the union of the non-shared external input and output buffers.
+// memoryStepOutputSize is the subset of output buffers that must remain live across memory steps.
+// Example 1 (for C/H tiling and the slabs above):
+//   DQ -> Conv: shared DQ weights contribute to sharedSize; H-varying activation inputs and Conv outputs
+//               contribute to nonSharedSize and their respective external IO categories.
+//
+// Example 2 (for C/H tiling and the slabs above):
+//   DQ0 -> Conv0 --+
+//                   Add: H-varying Conv0 outputs retained until accumulation contribute to
+//   DQ1 -> Conv1 --+     memoryStepOutputSize; slab-shared buffers are counted once in sharedSize.
+struct VFTileBufferUsage {
+    Byte sharedSize = Byte(0);
+    Byte sharedIntermediateSize = Byte(0);
+    Byte externalInputSize = Byte(0);
+    Byte externalOutputSize = Byte(0);
+    Byte externalInputOutputSize = Byte(0);
+    Byte nonSharedSize = Byte(0);
+    Byte memoryStepOutputSize = Byte(0);
+};
+
 // check if whole operation is in CMX
 bool isCmxOperation(mlir::Operation* operation, const bool checkTilingType);
 
@@ -78,6 +117,39 @@ SmallVector<int64_t> restoreTilingBySplit(int64_t rank, const VFSplit& split);
 // Return Vf tiling split from strategy
 VFSplit getVFTilingSplit(ArrayRef<int64_t> tilingStrategy);
 
+// Derive the VF tiling strategy from the output tiles of the current tiling candidate
+std::optional<SmallVector<int64_t>> getVFTilingStrategy(VFConfig& config,
+                                                        const TilingOperationStorage::UPtr& tilingInfo);
+
+// Return the tiled dimensions when exactly one of two tiled output dimensions propagates through the whole VF
+std::optional<TwoDimTilingWithOneFusionDimInfo> getTwoDimTilingWithOneFusionDimInfo(
+        VFConfig& config, const std::optional<SmallVector<int64_t>>& tilingStrategy);
+
+// Group VF tile indices by fusion-dimension offset
+std::optional<SmallVector<VFTileSlab>> getVFTileSlabs(
+        VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
+        const TwoDimTilingWithOneFusionDimInfo& twoDimTilingWithOneFusionDim);
+
+// Return the slab containing tile 0 when exactly two dimensions are tiled and only one propagates through the VF.
+std::optional<VFTileSlab> getVFTileMemorySlab(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
+                                              ArrayRef<int64_t> tilingStrategy);
+
+// Return the compute operations whose buffers are simultaneously relevant to one slab prefetch step
+SmallVector<mlir::Operation*> getVFTileMemoryOperations(VFConfig& config);
+
+// Calculate distinct shared and tile-varying buffers for one tile in a slab
+std::optional<VFTileBufferUsage> getVFTileBufferUsage(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
+                                                      const VFTileSlab& slab, size_t tileIndex,
+                                                      ArrayRef<mlir::Operation*> operations);
+
+// Count distinct external IO with more than one tiled axis in a two-dimensional, one-fusion-dimension slab.
+std::optional<VFTileBufferUsage> getVFSlabPrefetchIO(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
+                                                     ArrayRef<mlir::Operation*> operations);
+
+// Calculate the buffers of one operation that are shared by all tiles in a slab
+std::optional<Byte> getVFOperationSharedSize(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo,
+                                             const VFTileSlab& slab, size_t tileIndex, mlir::Operation* operation);
+
 // Get dim for optimization (the one without tiling value)
 std::optional<Dim> getNonTiledDimForVFOptimization(const VFSplit& vfSplit);
 
@@ -121,4 +193,28 @@ std::optional<std::pair<mlir::Operation*, int64_t>> findFirstNonViewUser(mlir::O
 // Check if the eltwise op with sw op user will cause cmx size exceed for the shared input, which will cause dynamic
 // spilling
 bool cmxSizeExceedForEltwiseOpWithSwOpUser(VFConfig& currentConfig, ArrayRef<mlir::OpResult> parentResults, Logger log);
+
+// Marks VF tiles in which an operation produces the same output tile as for one of the previous VF tiles.
+// Such operation is tiled over a subset of VF tiling dims and is executed only for the first tile which produces
+// the output tile, e.g. DynamicDequantize of Convolution weights in VF tiled over C and H is executed once per C tile.
+// Returns mask[opIdx][tileIdx], true when the tile repeats an earlier tile of the same operation.
+SmallVector<SmallVector<bool>> getRepeatedTilesMask(ArrayRef<mlir::Operation*> operations,
+                                                    const TilingOperationStorage::UPtr& tilingInfo, size_t tilesNumber);
+
+// Returns true when at least one operation produces the same output tile in several VF tiles, see
+// getRepeatedTilesMask. Only the first VF tile is checked: the operation has fewer tiles than VF.
+bool hasRepeatedTiles(ArrayRef<mlir::Operation*> operations, const TilingOperationStorage::UPtr& tilingInfo,
+                      size_t tilesNumber);
+
+// Order of VF operations which keeps the operations of one chain together.
+// Post-order traversal from the VF outputs: an operation is placed right after all its producers. For
+//   Eltwise_2(Eltwise_1(Conv_A(DQ_A), Conv_B(DQ_B)), Conv_C(DQ_C))
+// the order is DQ_A, Conv_A, DQ_B, Conv_B, Eltwise_1, DQ_C, Conv_C, Eltwise_2, so the accumulated value is
+// consumed as soon as the next chain is ready.
+SmallVector<mlir::Operation*> getChainMajorOrder(ArrayRef<mlir::Operation*> operations,
+                                                 ArrayRef<mlir::Operation*> outputs);
+
+// Returns the VF operation which produces the value, view-like operations in VF are skipped.
+// Returns nullptr when the value comes from outside of VF.
+mlir::Operation* getVFComputeProducer(mlir::Value value, VFConfig& config);
 }  // namespace vpux::VPU::VF::v2

@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// RUN: vpux-opt --split-input-file --init-compiler="platform=%platform%" --unroll-shave-cache-ops  %s | FileCheck %s
+// RUN: vpux-opt --split-input-file --init-compiler="platform=%platform%" --unroll-shave-cache-ops %s | FileCheck %s
+// RUN: vpux-opt --mlir-disable-threading --split-input-file --init-compiler="platform=%platform%" --unroll-shave-cache-ops %s | FileCheck %s
 // REQUIRES: platform-NPU5010 || platform-NPU6010
 
 #NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
@@ -128,4 +129,74 @@ func.func @barrier_counters(%arg0: memref<1x64x32x514xf16, @DDR>, %arg1: memref<
 
   return %arg1 : memref<1x64x32x514xf16, @DDR>
 }
+}
+
+// -----
+
+// Both functions create canonical cache helpers from differently named declarations.
+// CHECK-LABEL: module @SharedCacheHelpers
+module @SharedCacheHelpers {
+  module @VPU.SW {
+    func.func nested @invalidate() attributes {VPU.task_type = @CACHE_FLUSH_INVALIDATE}
+    func.func nested @flush() attributes {VPU.task_type = @CACHE_FLUSH}
+  }
+
+  // CHECK-DAG: func.func nested @cache_flush() attributes {VPU.task_type = @CACHE_FLUSH}
+  // CHECK-DAG: func.func nested @cache_flush_invalidate() attributes {VPU.task_type = @CACHE_FLUSH_INVALIDATE}
+  // CHECK-NOT: func.func nested @cache_flush
+  // CHECK-LABEL: func.func @foo0()
+  func.func @foo0() {
+    %barrier = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+    VPURT.Task updates(%barrier : !VPURT.Barrier) {
+      VPUIP.SW.Kernel {resultSegmentSizes = array<i32: 0, 0, 0>} @VPU.SW::@invalidate inputs() outputs() on tile 0 list 0 {
+        VPUIP.SW.Kernel.run
+      }
+    }
+    VPURT.Task waits(%barrier : !VPURT.Barrier) {
+      VPUIP.SW.Kernel {resultSegmentSizes = array<i32: 0, 0, 0>} @VPU.SW::@flush inputs() outputs() on tile 1 list 0 {
+        VPUIP.SW.Kernel.run
+      }
+    }
+    return
+  }
+
+  // CHECK: [[BAR0:%.+]] = VPURT.DeclareVirtualBarrier
+  // CHECK: VPURT.Task updates([[BAR0]] : !VPURT.Barrier)
+  // CHECK: @VPU.SW::@invalidate inputs() outputs() on tile 0 list 0
+  // CHECK: VPURT.Task updates([[BAR0]] : !VPURT.Barrier)
+  // CHECK: @VPU.SW::@cache_flush_invalidate inputs() outputs() on tile 1 list 0
+  // CHECK: VPURT.Task waits([[BAR0]] : !VPURT.Barrier)
+  // CHECK: @VPU.SW::@flush inputs() outputs() on tile 1 list 0
+  // CHECK: VPURT.Task waits([[BAR0]] : !VPURT.Barrier)
+  // CHECK: @VPU.SW::@cache_flush inputs() outputs() on tile 0 list 0
+  // CHECK: return
+
+  // CHECK-NOT: func.func nested @cache_flush
+  // CHECK-LABEL: func.func @foo1()
+  func.func @foo1() {
+    %barrier = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+    VPURT.Task updates(%barrier : !VPURT.Barrier) {
+      VPUIP.SW.Kernel {resultSegmentSizes = array<i32: 0, 0, 0>} @VPU.SW::@invalidate inputs() outputs() on tile 0 list 0 {
+        VPUIP.SW.Kernel.run
+      }
+    }
+    VPURT.Task waits(%barrier : !VPURT.Barrier) {
+      VPUIP.SW.Kernel {resultSegmentSizes = array<i32: 0, 0, 0>} @VPU.SW::@flush inputs() outputs() on tile 1 list 0 {
+        VPUIP.SW.Kernel.run
+      }
+    }
+    return
+  }
+
+  // CHECK: [[BAR1:%.+]] = VPURT.DeclareVirtualBarrier
+  // CHECK: VPURT.Task updates([[BAR1]] : !VPURT.Barrier)
+  // CHECK: @VPU.SW::@invalidate inputs() outputs() on tile 0 list 0
+  // CHECK: VPURT.Task updates([[BAR1]] : !VPURT.Barrier)
+  // CHECK: @VPU.SW::@cache_flush_invalidate inputs() outputs() on tile 1 list 0
+  // CHECK: VPURT.Task waits([[BAR1]] : !VPURT.Barrier)
+  // CHECK: @VPU.SW::@flush inputs() outputs() on tile 1 list 0
+  // CHECK: VPURT.Task waits([[BAR1]] : !VPURT.Barrier)
+  // CHECK: @VPU.SW::@cache_flush inputs() outputs() on tile 0 list 0
+  // CHECK: return
+  // CHECK-NOT: func.func nested @cache_flush
 }

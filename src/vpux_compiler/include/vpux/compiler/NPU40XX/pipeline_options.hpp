@@ -31,6 +31,17 @@ struct DefaultHWOptions40XX final :
         }
         return result;
     }
+
+    mlir::detail::PassOptions::Option<WeightsTableReuseMode> weightsTableReuseMode{
+            *this, "weights-table-reuse-mode",
+            ::llvm::cl::desc("Option for enabling weights table reuse for different modes."),
+            ::llvm::cl::values(clEnumValN(WeightsTableReuseMode::ENABLED, "ENABLED",
+                                          "Fully enable weights table reuse for all operations"),
+                               clEnumValN(WeightsTableReuseMode::VF_ENABLED, "VF_ENABLED",
+                                          "Enable weights table reuse for pure vertical fusion region only"),
+                               clEnumValN(WeightsTableReuseMode::DISABLED, "DISABLED",
+                                          "Disable weights table reuse for all operations")),
+            ::llvm::cl::init(WeightsTableReuseMode::DISABLED)};
 };
 
 //
@@ -43,7 +54,8 @@ struct BackendCompilationOptions40XX final : public BackendCompilationOptionsBas
 // BackendCompilationOptions40XX
 //
 
-void setupParamsAccordingToOptimizationLevel(int optimizationLevel, DefaultHWOptions40XX& compilationOptions);
+void setupParamsAccordingToOptimizationLevel(int optimizationLevel, DefaultHWOptions40XX& compilationOptions,
+                                             bool enableWeightsDynamicDequantization);
 void setupPWLMParams(DefaultHWOptions40XX& compilationOptions, LogLevel logLevel = LogLevel::None);
 
 }  // namespace vpux

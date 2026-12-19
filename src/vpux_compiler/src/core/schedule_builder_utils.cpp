@@ -5,8 +5,10 @@
 
 #include "vpux/compiler/core/schedule_builder_utils.hpp"
 #include "vpux/compiler/core/cost_model_utils.hpp"
+#include "vpux/compiler/core/types/quantile_types/types.hpp"
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPUIP/IR/dialect.hpp"
+#include "vpux/compiler/dialect/VPUIP/IR/ops.hpp"
 #include "vpux/compiler/dialect/VPUIP/utils/async_dialect_utils.hpp"
 #include "vpux/compiler/dialect/VPUIP/utils/utils.hpp"
 #include "vpux/compiler/utils/analysis.hpp"
@@ -14,6 +16,7 @@
 #include "vpux/compiler/utils/dma.hpp"
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Support/JSON.h>
 #include <cerrno>
@@ -34,6 +37,9 @@
 using namespace vpux;
 
 namespace {
+constexpr size_t GQC_INPUTS_PER_SLICE = 4;
+constexpr size_t GQC_ACCUMULATING_INPUTS_PER_SLICE = GQC_INPUTS_PER_SLICE + 1;
+
 VPURT::TaskQueueType getQueueType(mlir::async::ExecuteOp execOp) {
     VPURT::TaskQueueType queueType = {};
     queueType.type = VPUIP::getExecutorType(execOp);
@@ -58,6 +64,19 @@ AllocationType getAllocationType(mlir::async::ExecuteOp execOp, bool hasValidDep
     }
 
     return AllocationType::COMPUTE;
+}
+
+std::optional<size_t> getGroupQuantCorrectionInputsPerSlice(VPUIP::SwKernelOp kernel) {
+    if (!kernel.getKernelFunction().getLeafReference().getValue().starts_with("builtin_GroupQuantCorrection")) {
+        return std::nullopt;
+    }
+    const auto inputs = kernel.getInputs();
+    const auto outputs = kernel.getOutputBuffs();
+    if (outputs.empty() || (inputs.size() != GQC_INPUTS_PER_SLICE * outputs.size() &&
+                            inputs.size() != GQC_ACCUMULATING_INPUTS_PER_SLICE * outputs.size())) {
+        return std::nullopt;
+    }
+    return inputs.size() / outputs.size();
 }
 
 std::pair<SmallVector<mlir::Value>, SmallVector<mlir::Value>> getOperationBuffers(mlir::async::ExecuteOp execOp,
@@ -137,7 +156,7 @@ std::unique_ptr<SchedulingLoop> makeSchedulingLoopFromIterations(std::vector<Loo
 
 OpAllocationInfo createAllocInfo(size_t opIdx, AsyncDepsInfo& depsInfo, AliasesInfo& aliasInfo,
                                  [[maybe_unused]] Logger log) {
-    const auto execOp = depsInfo.getExecuteOpAtIndex(opIdx);
+    auto execOp = depsInfo.getExecuteOpAtIndex(opIdx);
     const auto dependencies = depsInfo.getOpDeps(opIdx);
     // has non-dma dependency
     bool hasNonDmaDep = false;
@@ -157,6 +176,18 @@ OpAllocationInfo createAllocInfo(size_t opIdx, AsyncDepsInfo& depsInfo, AliasesI
 #endif
 
     auto allocInfo = OpAllocationInfo(opIdx, queueType, inBuffers, outBuffers, allocationType);
+    for (auto& innerOp : execOp.getBody()->getOperations()) {
+        auto nceOp = mlir::dyn_cast<VPUIP::NCEClusterTaskOp>(innerOp);
+        if (!nceOp) {
+            continue;
+        }
+        // TODO: To be removed as part of E#240845
+        for (auto lookup : {nceOp.getSprLookupTable(), nceOp.getPalletLookupTable()}) {
+            if (lookup && mlir::cast<NDTypeInterface>(lookup.getType()).getMemoryKind() == VPU::MemoryKind::CMX_NN) {
+                allocInfo.auxiliaryInputs.push_back(aliasInfo.getRoot(lookup));
+            }
+        }
+    }
     allocInfo.cycleCost =
             execOp->hasAttr(cycleCostAttrName)
                     ? checked_cast<size_t>(mlir::cast<mlir::IntegerAttr>(execOp->getAttr(cycleCostAttrName))
@@ -299,7 +330,10 @@ llvm::DenseMap<size_t, ComputeRegionVec> createInnerLoopsFromIterations(
             continue;
         }
         const auto& computeAllocVec = getComputeAlloc(currentIdx);
-        if (computeAllocVec.empty()) {
+        // The loop is inserted at its first COMPUTE op, so an iteration made only of CMX2CMX DMAs cannot form a loop
+        if (llvm::none_of(computeAllocVec, [](const OpAllocationInfo& info) {
+                return info.allocationType == AllocationType::COMPUTE;
+            })) {
             log.trace("skip currentIdx {0} without compute operations", currentIdx);
             continue;
         }
@@ -544,7 +578,8 @@ void sortDataOpsAroundComputeOp(LoopBody& allocInfos, size_t computeOpPosition, 
 SmallVector<LoopBody> createTiledOpDepsConsDescriptor(llvm::DenseMap<size_t, SmallVector<size_t>>& loopOps,
                                                       LoopType loopType, AliasesInfo& aliasInfo,
                                                       AsyncDepsInfo& depsInfo, const llvm::DenseSet<size_t>& nonDmaOps,
-                                                      Logger log) {
+                                                      Logger log,
+                                                      const llvm::DenseMap<mlir::Operation*, size_t>* vfOpOrder) {
     log.trace("createTiledOpDepsConsDescriptor called for {0} tiles", loopOps.size());
     auto iterations = loopOps.size();
     SmallVector<LoopBody> loop;
@@ -725,16 +760,279 @@ SmallVector<LoopBody> createTiledOpDepsConsDescriptor(llvm::DenseMap<size_t, Sma
                             "Compute op {0} count {1} is shared between iterations, but it should not be", op.opIdx,
                             loopOpCounts[op.opIdx]);
 
-            if (loopOpCounts[op.opIdx] == numIterations) {
+            // With a single iteration every op trivially appears in "all" iterations, so nothing can be
+            // classified as shared and the whole body must be kept.
+            if (numIterations > 1 && loopOpCounts[op.opIdx] == numIterations) {
                 // op appears in all the iterations of the loop, consider it as shared op and filter it out
                 continue;
             }
             filteredIteration.push_back(std::move(op));
         }
+        // Restore only the order of collected VF members, after removing shared operations.
+        if (loopType == LoopType::VF && vfOpOrder != nullptr) {
+            const auto hasOriginalVFOrder = [&](const OpAllocationInfo& info) {
+                return vfOpOrder->contains(depsInfo.getExecuteOpAtIndex(info.opIdx).getOperation());
+            };
+            if (llvm::all_of(filteredIteration, hasOriginalVFOrder)) {
+                llvm::stable_sort(filteredIteration, [&](const OpAllocationInfo& lhs, const OpAllocationInfo& rhs) {
+                    return vfOpOrder->lookup(depsInfo.getExecuteOpAtIndex(lhs.opIdx).getOperation()) <
+                           vfOpOrder->lookup(depsInfo.getExecuteOpAtIndex(rhs.opIdx).getOperation());
+                });
+            } else {
+                log.debug("vfOpOrder replay failed: Loop has operations not recorded in original VF order");
+            }
+        }
         filteredLoop.push_back(std::move(filteredIteration));
     }
 
     return filteredLoop;
+}
+
+std::optional<std::pair<size_t, size_t>> getICInnerVFBodyPattern(const LoopBody& body, AsyncDepsInfo& depsInfo) {
+    size_t dequantCount = 0;
+    size_t convCount = 0;
+    size_t addCount = 0;
+    llvm::DenseMap<mlir::Value, size_t> dequantOutputs;
+    llvm::DenseSet<mlir::Value> convOutputs;
+    SmallVector<const OpAllocationInfo*> convs;
+    SmallVector<const OpAllocationInfo*> adds;
+
+    for (const auto& allocInfo : body) {
+        if (allocInfo.allocationType != AllocationType::COMPUTE) {
+            continue;
+        }
+
+        auto execOp = depsInfo.getExecuteOpAtIndex(allocInfo.opIdx);
+        bool hasRecognizedCompute = false;
+        for (auto& innerOp : execOp.getBody()->getOperations()) {
+            if (auto swKernel = mlir::dyn_cast<VPUIP::SwKernelOp>(innerOp)) {
+                if (!swKernel.getKernelFunction().getLeafReference().getValue().starts_with(
+                            "builtin_DynamicDequantize")) {
+                    return std::nullopt;
+                }
+                for (auto output : allocInfo.outBuffers) {
+                    if (!dequantOutputs.insert({output, dequantCount}).second) {
+                        return std::nullopt;
+                    }
+                }
+                ++dequantCount;
+                hasRecognizedCompute = true;
+                continue;
+            }
+            if (auto nceOp = mlir::dyn_cast<VPUIP::NCEClusterTaskOp>(innerOp)) {
+                if (nceOp.getTaskType() == VPUIP::NCETaskType::CONV) {
+                    ++convCount;
+                    convs.push_back(&allocInfo);
+                    convOutputs.insert(allocInfo.outBuffers.begin(), allocInfo.outBuffers.end());
+                    hasRecognizedCompute = true;
+                    continue;
+                }
+                const auto eltwiseType = nceOp.getEltwiseTypeAttr();
+                if (nceOp.getTaskType() == VPUIP::NCETaskType::ELTWISE && eltwiseType &&
+                    eltwiseType.getValue() == VPU::EltwiseType::ADD) {
+                    ++addCount;
+                    adds.push_back(&allocInfo);
+                    hasRecognizedCompute = true;
+                    continue;
+                }
+                return std::nullopt;
+            }
+        }
+        if (!hasRecognizedCompute) {
+            return std::nullopt;
+        }
+    }
+
+    if (dequantCount == 0 || convCount < dequantCount || convCount % dequantCount != 0) {
+        return std::nullopt;
+    }
+    const auto convsPerDequant = convCount / dequantCount;
+    if (convsPerDequant == 0 || addCount != convCount - convsPerDequant) {
+        return std::nullopt;
+    }
+
+    // Each dequant feeds N convolutions. Track which IC contributions each value
+    // contains, so matching counts alone cannot admit unrelated ADD subgraphs.
+    SmallVector<size_t> dequantConsumers(dequantCount, 0);
+    llvm::DenseMap<mlir::Value, SmallVector<size_t>> contributions;
+    for (const auto* conv : convs) {
+        std::optional<size_t> dequant;
+        for (auto input : conv->inBuffers) {
+            // IC partial sums must not depend on another convolution in this body.
+            if (convOutputs.contains(input)) {
+                return std::nullopt;
+            }
+            const auto it = dequantOutputs.find(input);
+            if (it == dequantOutputs.end()) {
+                continue;
+            }
+            if (dequant.has_value() && dequant.value() != it->second) {
+                return std::nullopt;
+            }
+            dequant = it->second;
+        }
+        if (!dequant.has_value() || conv->outBuffers.size() != 1 ||
+            !contributions.insert({conv->outBuffers.front(), {dequant.value()}}).second) {
+            return std::nullopt;
+        }
+        ++dequantConsumers[dequant.value()];
+    }
+    if (llvm::any_of(dequantConsumers, [&](size_t count) {
+            return count != convsPerDequant;
+        })) {
+        return std::nullopt;
+    }
+
+    // An ADD joins two disjoint partial sums. Consuming each partial sum once
+    // yields N independent reductions, each containing exactly one conv per IC.
+    for (const auto* add : adds) {
+        if (add->inBuffers.size() < 2 || add->outBuffers.size() != 1) {
+            return std::nullopt;
+        }
+        const auto lhs = contributions.find(add->inBuffers[0]);
+        const auto rhs = contributions.find(add->inBuffers[1]);
+        if (lhs == contributions.end() || rhs == contributions.end()) {
+            return std::nullopt;
+        }
+        auto combined = lhs->second;
+        for (const auto ic : rhs->second) {
+            if (llvm::is_contained(combined, ic)) {
+                return std::nullopt;
+            }
+            combined.push_back(ic);
+        }
+        contributions.erase(add->inBuffers[0]);
+        contributions.erase(add->inBuffers[1]);
+        if (!contributions.insert({add->outBuffers.front(), std::move(combined)}).second) {
+            return std::nullopt;
+        }
+    }
+    if (contributions.size() != convsPerDequant || llvm::any_of(contributions, [&](const auto& value) {
+            return value.second.size() != dequantCount;
+        })) {
+        return std::nullopt;
+    }
+    return std::make_pair(dequantCount, convsPerDequant);
+}
+
+/**
+ * Matches one scheduler iteration of the restricted 64-group U2 decoder CONV -> GroupQuantCorrection pattern.
+ * The iteration holds one or more CONV tasks and the GroupQuantCorrection kernels consuming them. When the
+ * correction accumulates into the previous slice the whole slice chain forms a single iteration, e.g.
+ *
+ *   CONV0, GQC(CONV0), CONV1, GQC(CONV1, acc), ... CONVn, GQC(CONVn, acc)
+ *
+ * Every CONV output must feed exactly one correction and every correction must read the output of a CONV of the
+ * iteration as its first input. One CONV followed by one correction is the original single-pair form. This is a
+ * temporary VF allocator whitelist, not a general convolution/correction legality check (E#202070).
+ */
+bool getDecoderVFBodyPattern(const LoopBody& body, AsyncDepsInfo& depsInfo) {
+    SmallVector<const OpAllocationInfo*> corrections;
+    llvm::DenseSet<mlir::Value> convOutputs;
+    size_t convCount = 0;
+
+    for (const auto& allocInfo : body) {
+        if (allocInfo.allocationType != AllocationType::COMPUTE) {
+            continue;
+        }
+        auto execOp = depsInfo.getExecuteOpAtIndex(allocInfo.opIdx);
+        size_t recognizedComputeCount = 0;
+        for (auto& innerOp : execOp.getBody()->getOperations()) {
+            if (auto nceOp = mlir::dyn_cast<VPUIP::NCEClusterTaskOp>(innerOp)) {
+                if (nceOp.getTaskType() != VPUIP::NCETaskType::CONV || nceOp.getWeights() == nullptr) {
+                    return false;
+                }
+                const auto weightsType = mlir::cast<NDTypeInterface>(nceOp.getWeights().getType());
+                const auto quantizedType = mlir::dyn_cast<mlir::quant::QuantizedType>(weightsType.getElementType());
+                if (quantizedType == nullptr) {
+                    return false;
+                }
+                const auto quantileType = mlir::dyn_cast<mlir::quant::QuantileType>(quantizedType.getStorageType());
+                if (quantileType == nullptr || !quantileType.getStorageType().isUnsignedInteger(2) ||
+                    weightsType.getRank() != 5 || weightsType.getShape()[Dim(2)] != 64) {
+                    return false;
+                }
+                if (allocInfo.outBuffers.size() != 1 || !convOutputs.insert(allocInfo.outBuffers.front()).second) {
+                    return false;
+                }
+                ++convCount;
+                ++recognizedComputeCount;
+            } else if (auto swKernel = mlir::dyn_cast<VPUIP::SwKernelOp>(innerOp)) {
+                const auto inputsPerSlice = getGroupQuantCorrectionInputsPerSlice(swKernel);
+                if (!inputsPerSlice.has_value() || swKernel.getOutputs().size() > 2) {
+                    return false;
+                }
+                for (size_t inputIndex = 0; inputIndex < swKernel.getInputs().size(); inputIndex += *inputsPerSlice) {
+                    const auto partialType = mlir::cast<NDTypeInterface>(swKernel.getInputs()[inputIndex].getType());
+                    const auto activationType =
+                            mlir::cast<NDTypeInterface>(swKernel.getInputs()[inputIndex + 1].getType());
+                    const auto scaleType = mlir::cast<NDTypeInterface>(swKernel.getInputs()[inputIndex + 2].getType());
+                    const auto zeroPointType =
+                            mlir::cast<NDTypeInterface>(swKernel.getInputs()[inputIndex + 3].getType());
+                    if (!partialType.getElementType().isF16() || !activationType.getElementType().isF16() ||
+                        !scaleType.getElementType().isF32() || !zeroPointType.getElementType().isUnsignedInteger(2) ||
+                        partialType.getRank() != 4 || activationType.getRank() != 4 ||
+                        activationType.getShape()[Dim(3)] != 64 || partialType.getShape() != scaleType.getShape() ||
+                        partialType.getShape() != zeroPointType.getShape()) {
+                        return false;
+                    }
+                }
+                corrections.push_back(&allocInfo);
+                ++recognizedComputeCount;
+            }
+        }
+        if (recognizedComputeCount != 1) {
+            return false;
+        }
+    }
+    if (convCount == 0 || corrections.empty()) {
+        return false;
+    }
+
+    // The first input of each correction is the output of exactly one distinct CONV of the iteration. A single
+    // CONV with a single correction is the original one-pair pattern.
+    llvm::DenseSet<mlir::Value> consumedConvOutputs;
+    for (const auto* correction : corrections) {
+        if (correction->inBuffers.empty() || correction->outBuffers.size() != 1) {
+            return false;
+        }
+        const auto partial = correction->inBuffers.front();
+        if (!convOutputs.contains(partial) || !consumedConvOutputs.insert(partial).second) {
+            return false;
+        }
+    }
+    return consumedConvOutputs.size() == convCount;
+}
+
+bool isDecoderVFRegion(const ComputeRegion& computeRegion, AsyncDepsInfo& depsInfo, const Logger& log) {
+    if (computeRegion.getLoopType() != LoopType::VF || computeRegion.schedulingLoop->loopBodies.empty() ||
+        !llvm::all_of(computeRegion.schedulingLoop->loopBodies, [&](const auto& body) {
+            return getDecoderVFBodyPattern(body, depsInfo);
+        })) {
+        return false;
+    }
+    log.info("U2 decoder VF region matched: loop={0}, iterations={1}", computeRegion.vfLoopIndex,
+             computeRegion.schedulingLoop->loopBodies.size());
+    return true;
+}
+
+bool isICInnerVFRegion(const ComputeRegion& computeRegion, AsyncDepsInfo& depsInfo, const Logger& log) {
+    if (computeRegion.getLoopType() != LoopType::VF || computeRegion.schedulingLoop->loopBodies.empty()) {
+        return false;
+    }
+    std::optional<std::pair<size_t, size_t>> firstPattern;
+    const bool matched = llvm::all_of(computeRegion.schedulingLoop->loopBodies, [&](const auto& body) {
+        const auto pattern = getICInnerVFBodyPattern(body, depsInfo);
+        if (!firstPattern.has_value()) {
+            firstPattern = pattern;
+        }
+        return pattern.has_value();
+    });
+    if (matched) {
+        log.info("IC-inner VF region matched: first iteration IC={0}, N={1}, iterations={2}", firstPattern->first,
+                 firstPattern->second, computeRegion.schedulingLoop->loopBodies.size());
+    }
+    return matched;
 }
 
 }  // namespace
@@ -1068,7 +1366,8 @@ void vpux::dumpScheduleASCII(const PredefinedSchedule& schedule, const Logger& l
 }
 
 // Extract compute regions from async.execute ops based on loop attributes
-ComputeRegionVec vpux::getComputeRegionsFromAsyncExec(AliasesInfo& aliasInfo, AsyncDepsInfo& depsInfo, Logger log) {
+ComputeRegionVec vpux::getComputeRegionsFromAsyncExec(AliasesInfo& aliasInfo, AsyncDepsInfo& depsInfo, Logger log,
+                                                      const llvm::DenseMap<mlir::Operation*, size_t>* vfOpOrder) {
     depsInfo.buildConsMap();
 
     // 1. Scan all async.exec ops to collect loop regions (via loop attributes) and track non-DMA ops.
@@ -1078,6 +1377,7 @@ ComputeRegionVec vpux::getComputeRegionsFromAsyncExec(AliasesInfo& aliasInfo, As
     // reproducibility and debugging).
     // Usage: loopRegions[loopType][loopIndex][loopTileIndex] = SmallVector<size_t: opIdx in the loop iteration>
     std::map<LoopType, std::map<size_t, llvm::DenseMap<size_t, SmallVector<size_t>>>> loopRegions;
+    std::map<size_t, std::string> requestedVfStrategies;
     llvm::DenseSet<size_t> nonDmaOps;
 
     log.debug("Scanning async.exec ops for tiled regions, total ops {0}", depsInfo.getExecOpCount());
@@ -1098,6 +1398,10 @@ ComputeRegionVec vpux::getComputeRegionsFromAsyncExec(AliasesInfo& aliasInfo, As
                 auto vfLoopIndex = mlir::cast<mlir::IntegerAttr>(loopAttributes.vfLoopIndex).getInt();
                 auto vfLoopTileIdx = mlir::cast<mlir::IntegerAttr>(loopAttributes.vfLoopTileIndex).getInt();
                 loopRegions[LoopType::VF][vfLoopIndex][vfLoopTileIdx].push_back(opIdx);
+                if (const auto scenario =
+                            getVfSchedulingScenario(execOp->getParentOfType<mlir::func::FuncOp>(), vfLoopIndex)) {
+                    requestedVfStrategies[vfLoopIndex] = *scenario;
+                }
             }
         }
 
@@ -1123,14 +1427,20 @@ ComputeRegionVec vpux::getComputeRegionsFromAsyncExec(AliasesInfo& aliasInfo, As
     for (auto& [loopType, loopRegion] : loopRegions) {
         for (auto& [loopIndex, loopOps] : loopRegion) {
             if (loopType == LoopType::VF) {
+                const auto tilesBeforeGrouping = loopOps.size();
                 // A scheduler iteration may contain tiles with different operation-local tile indices.
                 groupVfOpsByDependencies(loopOps, depsInfo);
+                log.trace("VF loop index {0}: {1} tile index(es) grouped into {2} scheduler iteration(s)", loopIndex,
+                          tilesBeforeGrouping, loopOps.size());
             }
 
             // For each loop region with enough iterations
             const auto iterations = loopOps.size();
+            log.debug("Loop type {0} index {1}: {2} tile(s) found", toString(loopType), loopIndex, iterations);
             if ((loopType == LoopType::VF && iterations < MIN_VF_LOOP_OPS) ||
                 (loopType == LoopType::Tiling && iterations < MIN_TILING_LOOP_OPS)) {
+                log.trace("Skip loop type {0} index {1}: only {2} tile(s), minimum is {3}", toString(loopType),
+                          loopIndex, iterations, loopType == LoopType::VF ? MIN_VF_LOOP_OPS : MIN_TILING_LOOP_OPS);
                 continue;
             }
 
@@ -1149,14 +1459,29 @@ ComputeRegionVec vpux::getComputeRegionsFromAsyncExec(AliasesInfo& aliasInfo, As
 
             // build per-iteration descriptors of compute + data-in/out ops (excluding shared ops)
             SmallVector<LoopBody> loop =
-                    createTiledOpDepsConsDescriptor(loopOps, loopType, aliasInfo, depsInfo, nonDmaOps, log);
+                    createTiledOpDepsConsDescriptor(loopOps, loopType, aliasInfo, depsInfo, nonDmaOps, log, vfOpOrder);
 
             // Merge per-iteration LoopBody entries into schedulable loops
             llvm::DenseMap<size_t, ComputeRegionVec> thisOpInsertionPoints = createInnerLoopsFromIterations(
                     loop, allLoopOperations, loopType, depsInfo, nonDmaOps, aliasInfo, log);
 
             for (auto& [insertionPoint, regions] : thisOpInsertionPoints) {
+                if (loopType == LoopType::VF) {
+                    for (auto& region : regions) {
+                        region.vfLoopIndex = loopIndex;
+                        if (const auto scenario = requestedVfStrategies.find(loopIndex);
+                            scenario != requestedVfStrategies.end()) {
+                            region.requestedVfStrategy = scenario->second;
+                        }
+                    }
+                }
                 auto& dest = insertionPoints[insertionPoint];
+                if (loopType == LoopType::VF) {
+                    for (auto& region : regions) {
+                        region.isICInnerVFRegion = isICInnerVFRegion(region, depsInfo, log);
+                        region.isDecoderVFRegion = isDecoderVFRegion(region, depsInfo, log);
+                    }
+                }
                 dest.insert(dest.end(), std::make_move_iterator(regions.begin()),
                             std::make_move_iterator(regions.end()));
             }

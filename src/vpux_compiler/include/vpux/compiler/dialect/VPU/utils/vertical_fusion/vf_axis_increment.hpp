@@ -41,9 +41,4 @@ public:
                                   mlir::ArrayRef<int64_t> unalignedValues) const = 0;
 };
 
-/*
-   Find right class to calculate changes for each axis for VF
-*/
-std::unique_ptr<IVFAxisIncrement> getVFAxisIncrement(Dim axis);
-
 }  // namespace vpux::VPU

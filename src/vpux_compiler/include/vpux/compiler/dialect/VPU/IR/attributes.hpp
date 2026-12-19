@@ -273,11 +273,15 @@ SmallVector<Shape> getPerClusterMemoryShapeOffsets(ShapeRef shapeRef, Distributi
 SmallVector<Shape> getPerClusterComputeShapes(ShapeRef shapeRef, DistributionInfoAttr distributionAttr);
 SmallVector<Shape> getPerClusterComputeShapeOffsets(ShapeRef shapeRef, DistributionInfoAttr distributionAttr);
 
-std::optional<SmallVector<Shape>> getPerClusterMemoryShapes(ShapeRef shapeRef,
+// The context selects the op tiling cache that memoizes the per-cluster memory shapes.
+std::optional<SmallVector<Shape>> getPerClusterMemoryShapes(mlir::MLIRContext* ctx, ShapeRef shapeRef,
                                                             const VPU::DistributionInfo& distribution);
-SmallVector<Shape> getPerClusterMemoryShapeOffsets(ShapeRef shapeRef, const VPU::DistributionInfo& distribution);
-SmallVector<Shape> getPerClusterComputeShapes(ShapeRef shapeRef, const VPU::DistributionInfo& distribution);
-SmallVector<Shape> getPerClusterComputeShapeOffsets(ShapeRef shapeRef, const VPU::DistributionInfo& distribution);
+SmallVector<Shape> getPerClusterMemoryShapeOffsets(mlir::MLIRContext* ctx, ShapeRef shapeRef,
+                                                   const VPU::DistributionInfo& distribution);
+SmallVector<Shape> getPerClusterComputeShapes(mlir::MLIRContext* ctx, ShapeRef shapeRef,
+                                              const VPU::DistributionInfo& distribution);
+SmallVector<Shape> getPerClusterComputeShapeOffsets(mlir::MLIRContext* ctx, ShapeRef shapeRef,
+                                                    const VPU::DistributionInfo& distribution);
 //
 SmallVector<PadInfo> getPerClusterPadding(DistributionInfoAttr distributionAttr, PadInfo kernelPadding);
 // Non-throwing counterpart of getPerClusterMemoryStridedShapes(). Returns failure instead of throwing for a

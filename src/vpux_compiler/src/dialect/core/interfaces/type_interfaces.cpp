@@ -803,16 +803,8 @@ vpux::NDTypeInterface MemRefNDTypeInterface::changeDimsOrder(mlir::Type type, co
 vpux::NDTypeInterface MemRefNDTypeInterface::changeMemSpace(mlir::Type type, vpux::IndexedSymbolAttr memSpace) const {
     return llvm::TypeSwitch<mlir::Type, mlir::ShapedType>(type)
             .Case<mlir::MemRefType>([&](mlir::MemRefType memrefType) {
-                // TODO (E#211610): implement for strided layout support for other methods where it makes sense
-                if (hasStridedLayout(memrefType)) {
-                    return mlir::MemRefType::get(memrefType.getShape(), memrefType.getElementType(),
-                                                 memrefType.getLayout(), memSpace);
-                }
-                const auto strides = getStridesUnlessUnbounded(mlir::cast<vpux::NDTypeInterface>(type));
-                return vpux::getMemRefType(getShape(type), getElementType(type), getDimsOrder(type), memSpace, strides,
-                                           getBounds(type), VPUIP::getSwizzlingSchemeAttr(type),
-                                           VPUIP::getSparsityCompressionAttr(type), VPUIP::getAllocSizeAttr(type),
-                                           VPUIP::getCompressionStateAttr(type));
+                return mlir::MemRefType::get(memrefType.getShape(), memrefType.getElementType(), memrefType.getLayout(),
+                                             memSpace);
             })
             .Case<mlir::UnrankedMemRefType>([&](mlir::UnrankedMemRefType) {
                 return mlir::UnrankedMemRefType::get(getElementType(type), memSpace);

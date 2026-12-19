@@ -104,8 +104,15 @@ struct LoopAttributes {
 };
 
 LoopAttributes getLoopAttributes(mlir::Operation* op);
-/// Copies loop attributes from srcOp to dstOp.
+/// Clears the destination's old loop attributes, then copies the source's loop ID and tile information.
+/// If the source has both tiling and VF loop IDs, copies only the VF ID and its tile information.
 void copyLoopAttributes(mlir::Operation* srcOp, mlir::Operation* dstOp);
+
+// Diagnostic-only side channel for preserving the VF scenario after VerticalFusionOp is rewritten.
+// This deliberately does not use an MLIR attribute, so enabling statistics cannot alter the IR.
+void clearVfSchedulingScenarios(mlir::func::FuncOp func);
+void setVfSchedulingScenario(mlir::func::FuncOp func, int64_t vfLoopIndex, std::string scenario);
+std::optional<std::string> getVfSchedulingScenario(mlir::func::FuncOp func, int64_t vfLoopIndex);
 
 class LoopIndexAllocator final {
 public:

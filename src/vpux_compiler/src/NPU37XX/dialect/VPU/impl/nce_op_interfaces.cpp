@@ -7,6 +7,7 @@
 #include "vpux/compiler/NPU37XX/dialect/VPU/IR/ops_interfaces.hpp"
 #include "vpux/compiler/dialect/VPU/IR/dialect.hpp"
 #include "vpux/compiler/dialect/VPU/utils/nce_utils.hpp"
+#include "vpux/compiler/dialect/config/utils/config_option_utils.hpp"
 
 using namespace vpux;
 
@@ -57,7 +58,14 @@ public:
     VPU::MPEMode getMpeModeImpl(mlir::Operation* op, mlir::Type inElemType, mlir::Type outElemType,
                                 ShapeRef shape) const {
         if (shape.size() == DimsGroups5D::Act::numDims) {
-            return VPU::MPEMode::CUBOID_16x16;
+            const auto kernel = vpux::VPU::getKernelSize(mlir::cast<vpux::VPU::NCEMatMulOp>(op));
+            const auto isOneByOneKernel = kernel[vpux::DimsGroups5D::Kernel::Y.ind()] == 1 &&
+                                          kernel[vpux::DimsGroups5D::Kernel::X.ind()] == 1;
+            const auto isSingleSpatialPosition =
+                    shape[vpux::DimsGroups5D::Act::H] == 1 && shape[vpux::DimsGroups5D::Act::W] == 1;
+            return isOneByOneKernel && isSingleSpatialPosition && config::getOptimizationLevel(op) >= 3
+                           ? vpux::VPU::MPEMode::CUBOID_4x16
+                           : vpux::VPU::MPEMode::CUBOID_16x16;
         }
         return ConvMpeModeModel::getMpeModeImpl(op, inElemType, outElemType, shape);
     }

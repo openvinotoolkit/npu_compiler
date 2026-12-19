@@ -42,6 +42,44 @@ func.func @main(%arg0: tensor<1x1000xf32>) -> tensor<1x1000xf32> {
 
 // -----
 
+// CHECK-LABEL: @GroupQuantCorrectionFP32Result
+module @GroupQuantCorrectionFP32Result {
+    net.NetworkInfo entryPoint : @main
+    inputsInfo : {
+        DataInfo "partials" : tensor<4x96x1x1xf32>
+        DataInfo "activation" : tensor<4x1x1x64xf32>
+        DataInfo "scales" : tensor<4x96x1x1xf32>
+        DataInfo "zeroPoints" : tensor<4x96x1x1xui2>
+    } outputsInfo : {
+        DataInfo "output" : tensor<1x96x1x1xf32>
+    }
+
+    // CHECK: func.func @main(
+    // CHECK-SAME: [[PARTIALS:%[^:]+]]: tensor<4x96x1x1xf16>
+    // CHECK-SAME: [[ACTIVATION:%[^:]+]]: tensor<4x1x1x64xf16>
+    // CHECK-SAME: [[SCALES:%[^:]+]]: tensor<4x96x1x1xf16>
+    // CHECK-SAME: [[ZERO_POINTS:%[^:]+]]: tensor<4x96x1x1xui2>
+    // CHECK-SAME: -> tensor<1x96x1x1xf16>
+    func.func @main(%partials: tensor<4x96x1x1xf32>, %activation: tensor<4x1x1x64xf32>,
+                    %scales: tensor<4x96x1x1xf32>, %zeroPoints: tensor<4x96x1x1xui2>)
+            -> tensor<1x96x1x1xf32> {
+        // CHECK: [[CORRECTION:%.+]] = IE.GroupQuantCorrection([[PARTIALS]], [[ACTIVATION]], [[SCALES]], [[ZERO_POINTS]])
+        // CHECK-SAME: -> tensor<1x96x1x1xf32>
+        %correction = IE.GroupQuantCorrection(%partials, %activation, %scales, %zeroPoints)
+            : tensor<4x96x1x1xf32>, tensor<4x1x1x64xf32>, tensor<4x96x1x1xf32>, tensor<4x96x1x1xui2>
+            -> tensor<1x96x1x1xf32>
+        // CHECK: [[CONVERT:%.+]] = IE.Convert([[CORRECTION]]) {dstElemType = f16}
+        // CHECK-SAME: tensor<1x96x1x1xf32> -> tensor<1x96x1x1xf16>
+        // CHECK: [[OUTPUT:%.+]] = IE.SoftMax([[CONVERT]])
+        // CHECK-SAME: tensor<1x96x1x1xf16> -> tensor<1x96x1x1xf16>
+        %output = IE.SoftMax(%correction) {axisInd = 1} : tensor<1x96x1x1xf32> -> tensor<1x96x1x1xf32>
+        // CHECK: return [[OUTPUT]] : tensor<1x96x1x1xf16>
+        return %output : tensor<1x96x1x1xf32>
+    }
+}
+
+// -----
+
 // IE.GreaterEqual feeds two f32 converts and an existing f16 convert.
 // The f32 branches share a result after deduplication. Subsequent canonicalization
 // collapses their conversion chain, leaving it separate from the existing f16 convert.
@@ -625,7 +663,6 @@ module @FP32Less {
 
     }
 }
-
 
 // -----
 
@@ -2130,4 +2167,347 @@ func.func @main(%arg0: tensor<1x2xf32>, %arg1: tensor<1x2xf32>) -> tensor<1x2xf3
     // CHECK:     return [[SELECT]] : tensor<1x2xf16>
 }
 
+}
+
+// -----
+
+// At runtime, scale=4.9047805077861995e-5 is flushed to zero in f16,
+// although 65535*scale=3.2143478393554688 is normal and representable.
+// Both the scale and gamma must survive in f32 through the multiplication.
+// CHECK-LABEL: func.func @direct(
+// CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1xf32>) -> tensor<1xf16>
+func.func @direct(%scale: tensor<1xf32>) -> tensor<1xf32> {
+    %gamma = const.Declare tensor<1xf32> = dense<65535.0> : tensor<1xf32>
+    %product = IE.Multiply(%gamma, %scale) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+    return %product : tensor<1xf32>
+    // CHECK: [[GAMMA:%[^ ]+]] = const.Declare tensor<1xf32> = dense<6.553500e+04>
+    // CHECK: [[PRODUCT:%[^ ]+]] = IE.Multiply([[SCALE]], [[GAMMA]])
+    // CHECK-SAME: tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+    // CHECK: IE.Convert([[PRODUCT]]) {dstElemType = f16}
+}
+
+// -----
+
+// CHECK-LABEL: func.func @reshaped(
+// CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1xf32>) -> tensor<1x1xf16>
+func.func @reshaped(%scale: tensor<1xf32>) -> tensor<1x1xf32> {
+    %view = IE.AffineReshape(%scale) {dim_mapping = [[0, 1]], shape_value = [1, 1]} : tensor<1xf32> -> tensor<1x1xf32>
+    %gamma = const.Declare tensor<1x1xf32> = dense<65535.0> : tensor<1x1xf32>
+    %product = IE.Multiply(%view, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1xf32>, tensor<1x1xf32> -> tensor<1x1xf32>
+    return %product : tensor<1x1xf32>
+    // CHECK: [[VIEW:%[^ ]+]] = IE.AffineReshape([[SCALE]])
+    // CHECK-SAME: tensor<1xf32> -> tensor<1x1xf32>
+    // CHECK: IE.Multiply([[VIEW]], %{{[^ ]+}})
+    // CHECK-SAME: tensor<1x1xf32>, tensor<1x1xf32> -> tensor<1x1xf32>
+}
+
+// -----
+
+// Preserve the scale across outlining; unrelated users may still convert to f16.
+// CHECK-LABEL: func.func @caller(
+// CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1xf32>) -> tensor<1xf16>
+func.func @caller(%scale: tensor<1xf32>) -> tensor<1xf32> {
+    %result = func.call @callee(%scale) : (tensor<1xf32>) -> tensor<1xf32>
+    return %result : tensor<1xf32>
+    // CHECK: call @callee([[SCALE]]) : (tensor<1xf32>) -> tensor<1xf16>
+}
+// CHECK-LABEL: func.func @callee(
+// CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1xf32>) -> tensor<1xf16>
+func.func @callee(%scale: tensor<1xf32>) -> tensor<1xf32> {
+    %gamma = const.Declare tensor<1xf32> = dense<65535.0> : tensor<1xf32>
+    %product = IE.Multiply(%scale, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+    return %product : tensor<1xf32>
+    // CHECK: IE.Multiply([[SCALE]], %{{[^ ]+}})
+    // CHECK-SAME: tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @if_branch(
+func.func @if_branch(%cond: tensor<1xsi8>, %scale: tensor<1xf32>) -> tensor<1xf32> {
+    %result = IE.If then_branch : {
+    ^bb0(%branch_scale: tensor<1xf32>):
+        %gamma = const.Declare tensor<1xf32> = dense<65535.0> : tensor<1xf32>
+        %product = IE.Multiply(%branch_scale, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+        "IE.Yield"(%product) : (tensor<1xf32>) -> ()
+    } else_branch : {
+    ^bb0(%branch_scale: tensor<1xf32>):
+        "IE.Yield"(%branch_scale) : (tensor<1xf32>) -> ()
+    }(%cond, %scale) : tensor<1xsi8>, tensor<1xf32> -> tensor<1xf32>
+    return %result : tensor<1xf32>
+    // CHECK: const.Declare tensor<1xf32> = dense<6.553500e+04>
+    // CHECK: IE.Multiply
+    // CHECK-SAME: tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @if_branch_call(
+func.func @if_branch_call(%cond: tensor<1xsi8>, %scale: tensor<1xf32>) -> tensor<1xf32> {
+    %result = IE.If then_branch : {
+    ^bb0(%branch_scale: tensor<1xf32>):
+        %product = func.call @if_callee(%branch_scale) : (tensor<1xf32>) -> tensor<1xf32>
+        "IE.Yield"(%product) : (tensor<1xf32>) -> ()
+    } else_branch : {
+    ^bb0(%branch_scale: tensor<1xf32>):
+        "IE.Yield"(%branch_scale) : (tensor<1xf32>) -> ()
+    }(%cond, %scale) : tensor<1xsi8>, tensor<1xf32> -> tensor<1xf32>
+    return %result : tensor<1xf32>
+    // CHECK: call @if_callee(%{{[^)]+}}) : (tensor<1xf32>)
+}
+// CHECK-LABEL: func.func @if_callee(
+// CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1xf32>)
+func.func @if_callee(%scale: tensor<1xf32>) -> tensor<1xf32> {
+    %gamma = const.Declare tensor<1xf32> = dense<65535.0> : tensor<1xf32>
+    %product = IE.Multiply(%scale, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+    return %product : tensor<1xf32>
+    // CHECK: IE.Multiply([[SCALE]], %{{[^ ]+}})
+    // CHECK-SAME: tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+}
+
+// -----
+
+// A small constant retains the existing f16 lowering.
+// CHECK-LABEL: func.func @ordinary(
+// CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1xf16>) -> tensor<1xf16>
+func.func @ordinary(%scale: tensor<1xf32>) -> tensor<1xf32> {
+    %gamma = const.Declare tensor<1xf32> = dense<2.0> : tensor<1xf32>
+    %product = IE.Multiply(%gamma, %scale) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+    return %product : tensor<1xf32>
+    // CHECK: IE.Multiply([[SCALE]], %{{[^ ]+}})
+    // CHECK-SAME: tensor<1xf16>, tensor<1xf16> -> tensor<1xf16>
+}
+
+// -----
+
+// Sharing gamma with an unrelated f16 computation must retain its clamp there.
+// CHECK-LABEL: func.func @shared_gamma(
+// CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1xf32>, [[DATA:%[^:]+]]: tensor<1xf16>) -> (tensor<1xf16>, tensor<1xf16>)
+func.func @shared_gamma(%scale: tensor<1xf32>, %data: tensor<1xf32>) -> (tensor<1xf32>, tensor<1xf32>) {
+    %gamma = const.Declare tensor<1xf32> = dense<65535.0> : tensor<1xf32>
+    %product = IE.Multiply(%gamma, %scale) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+    %sum = IE.Add(%data, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+    return %product, %sum : tensor<1xf32>, tensor<1xf32>
+    // CHECK-DAG: [[GAMMA:%[^ ]+]] = const.Declare tensor<1xf32> = dense<6.553500e+04> : tensor<1xf32>
+    // CHECK-DAG: [[CLAMPED:%[^ ]+]] = const.Declare tensor<1xf16>{{.*}}#const.Clamp
+    // CHECK: IE.Multiply([[SCALE]], [[GAMMA]])
+    // CHECK-SAME: tensor<1xf32>, tensor<1xf32> -> tensor<1xf32>
+    // CHECK: IE.Add([[DATA]], [[CLAMPED]])
+    // CHECK-SAME: tensor<1xf16>, tensor<1xf16> -> tensor<1xf16>
+}
+
+// -----
+
+// Every caller must preserve a shared scale, including a caller-side shape view.
+// Multiple protected multiplies in the callee must not repeat argument tracing.
+// CHECK-LABEL: func.func @direct_scale_caller(
+// CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1x1xf32>) -> (tensor<1x1xf16>, tensor<1x1xf16>)
+func.func @direct_scale_caller(%scale: tensor<1x1xf32>) -> (tensor<1x1xf32>, tensor<1x1xf32>) {
+    %result:2 = func.call @shared_scale_callee(%scale) : (tensor<1x1xf32>) -> (tensor<1x1xf32>, tensor<1x1xf32>)
+    return %result#0, %result#1 : tensor<1x1xf32>, tensor<1x1xf32>
+    // CHECK: call @shared_scale_callee([[SCALE]]) : (tensor<1x1xf32>) -> (tensor<1x1xf16>, tensor<1x1xf16>)
+}
+
+// CHECK-LABEL: func.func @reshaped_scale_caller(
+// CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1xf32>) -> (tensor<1x1xf16>, tensor<1x1xf16>)
+func.func @reshaped_scale_caller(%scale: tensor<1xf32>) -> (tensor<1x1xf32>, tensor<1x1xf32>) {
+    %view = IE.AffineReshape(%scale) {dim_mapping = [[0, 1]], shape_value = [1, 1]} : tensor<1xf32> -> tensor<1x1xf32>
+    %result:2 = func.call @shared_scale_callee(%view) : (tensor<1x1xf32>) -> (tensor<1x1xf32>, tensor<1x1xf32>)
+    return %result#0, %result#1 : tensor<1x1xf32>, tensor<1x1xf32>
+    // CHECK: [[VIEW:%[^ ]+]] = IE.AffineReshape([[SCALE]])
+    // CHECK-SAME: tensor<1xf32> -> tensor<1x1xf32>
+    // CHECK: call @shared_scale_callee([[VIEW]]) : (tensor<1x1xf32>) -> (tensor<1x1xf16>, tensor<1x1xf16>)
+}
+
+// CHECK-LABEL: func.func @shared_scale_callee(
+// CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1x1xf32>) -> (tensor<1x1xf16>, tensor<1x1xf16>)
+func.func @shared_scale_callee(%scale: tensor<1x1xf32>) -> (tensor<1x1xf32>, tensor<1x1xf32>) {
+    %gamma0 = const.Declare tensor<1x1xf32> = dense<65535.0> : tensor<1x1xf32>
+    %gamma1 = const.Declare tensor<1x1xf32> = dense<131070.0> : tensor<1x1xf32>
+    %product0 = IE.Multiply(%scale, %gamma0) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1xf32>, tensor<1x1xf32> -> tensor<1x1xf32>
+    %product1 = IE.Multiply(%scale, %gamma1) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1xf32>, tensor<1x1xf32> -> tensor<1x1xf32>
+    return %product0, %product1 : tensor<1x1xf32>, tensor<1x1xf32>
+    // CHECK: IE.Multiply([[SCALE]], %{{[^ ]+}})
+    // CHECK-SAME: tensor<1x1xf32>, tensor<1x1xf32> -> tensor<1x1xf32>
+    // CHECK: IE.Multiply([[SCALE]], %{{[^ ]+}})
+    // CHECK-SAME: tensor<1x1xf32>, tensor<1x1xf32> -> tensor<1x1xf32>
+}
+
+// -----
+
+!Data = tensor<1x3x4x6xf32>
+!Scale = tensor<2xf32>
+!Output = tensor<1x3x?x?xf32, {bounds = #const.OpaqueI64Elements<[1, 3, 32, 48]> : tensor<4xsi64>, order = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>}>
+#Interp = #IE.Interpolate<mode = <LINEAR>, shape_calc_mode = <SCALES>, coord_mode = <HALF_PIXEL>, nearest_mode = <FLOOR>, antialias = false, pads_begin = [0, 0, 0, 0], pads_end = [0, 0, 0, 0], cube_coeff = -7.5e-1 : f64>
+
+// CHECK-LABEL: @CriticalScaleSharedDirect
+module @CriticalScaleSharedDirect {
+    net.NetworkInfo entryPoint : @main
+        inputsInfo : { DataInfo "data" : !Data DataInfo "scales" : !Scale }
+        outputsInfo : { DataInfo "interp" : !Output DataInfo "product" : !Scale }
+    // CHECK: func.func @main(
+    // CHECK-SAME: [[DATA:%[^:]+]]: tensor<1x3x4x6xf16>,
+    // CHECK-SAME: [[SCALE:%[^:]+]]: tensor<2xf32>
+    func.func @main(%data: !Data, %scales: !Scale) -> (!Output, !Scale) {
+        %interp = IE.Interpolate(%data, %scales) {attr = #Interp, axes_attr = [2, 3], operandSegmentSizes = array<i32: 1, 0, 1, 0>, sizes_attr = []} : !Data, !Scale -> !Output
+        %gamma = const.Declare !Scale = dense<65535.0> : !Scale
+        %product = IE.Multiply(%scales, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : !Scale, !Scale -> !Scale
+        return %interp, %product : !Output, !Scale
+        // CHECK: IE.Interpolate([[DATA]], [[SCALE]])
+        // CHECK-SAME: : tensor<1x3x4x6xf16>, tensor<2xf32> -> tensor<1x3x?x?xf16
+        // CHECK: IE.Multiply([[SCALE]], %{{[^ )]+}})
+        // CHECK-SAME: : tensor<2xf32>, tensor<2xf32> -> tensor<2xf32>
+    }
+}
+
+// -----
+
+!Data = tensor<1x3x4x6xf32>
+!Scale = tensor<2xf32>
+!Output = tensor<1x3x?x?xf32, {bounds = #const.OpaqueI64Elements<[1, 3, 32, 48]> : tensor<4xsi64>, order = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>}>
+#Interp = #IE.Interpolate<mode = <LINEAR>, shape_calc_mode = <SCALES>, coord_mode = <HALF_PIXEL>, nearest_mode = <FLOOR>, antialias = false, pads_begin = [0, 0, 0, 0], pads_end = [0, 0, 0, 0], cube_coeff = -7.5e-1 : f64>
+
+// CHECK-LABEL: @CriticalScaleSharedDirectWithView
+module @CriticalScaleSharedDirectWithView {
+    net.NetworkInfo entryPoint : @main
+        inputsInfo : { DataInfo "data" : !Data DataInfo "scales" : tensor<1x2xf32> }
+        outputsInfo : { DataInfo "interp" : !Output DataInfo "product" : !Scale }
+    // CHECK: func.func @main(
+    // CHECK-SAME: [[DATA:%[^:]+]]: tensor<1x3x4x6xf16>,
+    // CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1x2xf32>
+    func.func @main(%data: !Data, %scales: tensor<1x2xf32>) -> (!Output, !Scale) {
+        %view = IE.AffineReshape(%scales) {dim_mapping = [[0], [0]], shape_value = [2]} : tensor<1x2xf32> -> !Scale
+        %interp = IE.Interpolate(%data, %view) {attr = #Interp, axes_attr = [2, 3], operandSegmentSizes = array<i32: 1, 0, 1, 0>, sizes_attr = []} : !Data, !Scale -> !Output
+        %gamma = const.Declare !Scale = dense<65535.0> : !Scale
+        %product = IE.Multiply(%view, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : !Scale, !Scale -> !Scale
+        return %interp, %product : !Output, !Scale
+        // CHECK: [[VIEW:%[^ ]+]] = IE.AffineReshape([[SCALE]])
+        // CHECK-SAME: tensor<1x2xf32> -> tensor<2xf32>
+        // CHECK: IE.Interpolate([[DATA]], [[VIEW]])
+        // CHECK-SAME: : tensor<1x3x4x6xf16>, tensor<2xf32> -> tensor<1x3x?x?xf16
+        // CHECK: IE.Multiply([[VIEW]], %{{[^ )]+}})
+        // CHECK-SAME: : tensor<2xf32>, tensor<2xf32> -> tensor<2xf32>
+    }
+}
+
+// -----
+
+!Data = tensor<1x3x4x6xf32>
+!Scale = tensor<2xf32>
+!Output = tensor<1x3x?x?xf32, {bounds = #const.OpaqueI64Elements<[1, 3, 32, 48]> : tensor<4xsi64>, order = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>}>
+#Interp = #IE.Interpolate<mode = <LINEAR>, shape_calc_mode = <SCALES>, coord_mode = <HALF_PIXEL>, nearest_mode = <FLOOR>, antialias = false, pads_begin = [0, 0, 0, 0], pads_end = [0, 0, 0, 0], cube_coeff = -7.5e-1 : f64>
+
+// CHECK-LABEL: @CriticalScaleSharedSharedCallee
+module @CriticalScaleSharedSharedCallee {
+    net.NetworkInfo entryPoint : @main
+        inputsInfo : { DataInfo "data" : !Data DataInfo "scales" : !Scale }
+        outputsInfo : { DataInfo "interp" : !Output DataInfo "product" : !Scale }
+    // CHECK: func.func @shared(
+    // CHECK-SAME: [[DATA:%[^:]+]]: tensor<1x3x4x6xf16>,
+    // CHECK-SAME: [[SCALE:%[^:]+]]: tensor<2xf32>
+    func.func @shared(%data: !Data, %scales: !Scale) -> (!Output, !Scale) {
+        %interp = IE.Interpolate(%data, %scales) {attr = #Interp, axes_attr = [2, 3], operandSegmentSizes = array<i32: 1, 0, 1, 0>, sizes_attr = []} : !Data, !Scale -> !Output
+        %gamma = const.Declare !Scale = dense<65535.0> : !Scale
+        %product = IE.Multiply(%scales, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : !Scale, !Scale -> !Scale
+        return %interp, %product : !Output, !Scale
+        // CHECK: IE.Interpolate([[DATA]], [[SCALE]])
+        // CHECK-SAME: : tensor<1x3x4x6xf16>, tensor<2xf32> -> tensor<1x3x?x?xf16
+        // CHECK: IE.Multiply([[SCALE]], %{{[^ )]+}})
+        // CHECK-SAME: : tensor<2xf32>, tensor<2xf32> -> tensor<2xf32>
+    }
+    // CHECK: func.func @main(
+    // CHECK-SAME: [[DATA:%[^:]+]]: tensor<1x3x4x6xf16>,
+    // CHECK-SAME: [[SCALE:%[^:]+]]: tensor<2xf32>
+    func.func @main(%data: !Data, %scales: !Scale) -> (!Output, !Scale) {
+        %results:2 = func.call @shared(%data, %scales) : (!Data, !Scale) -> (!Output, !Scale)
+        return %results#0, %results#1 : !Output, !Scale
+        // CHECK: call @shared([[DATA]], [[SCALE]]) : (tensor<1x3x4x6xf16>, tensor<2xf32>)
+    }
+}
+
+// -----
+
+!Data = tensor<1x3x4x6xf32>
+!Scale = tensor<2xf32>
+!Output = tensor<1x3x?x?xf32, {bounds = #const.OpaqueI64Elements<[1, 3, 32, 48]> : tensor<4xsi64>, order = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>}>
+#Interp = #IE.Interpolate<mode = <LINEAR>, shape_calc_mode = <SCALES>, coord_mode = <HALF_PIXEL>, nearest_mode = <FLOOR>, antialias = false, pads_begin = [0, 0, 0, 0], pads_end = [0, 0, 0, 0], cube_coeff = -7.5e-1 : f64>
+
+// CHECK-LABEL: @CriticalScaleSharedSeparateCalls
+module @CriticalScaleSharedSeparateCalls {
+    net.NetworkInfo entryPoint : @main
+        inputsInfo : { DataInfo "data" : !Data DataInfo "scales" : !Scale }
+        outputsInfo : { DataInfo "interp" : !Output DataInfo "product" : !Scale }
+    // CHECK: func.func @multiply(
+    // CHECK-SAME: [[SCALE:%[^:]+]]: tensor<2xf32>
+    func.func @multiply(%scales: !Scale) -> !Scale {
+        %gamma = const.Declare !Scale = dense<65535.0> : !Scale
+        %product = IE.Multiply(%scales, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : !Scale, !Scale -> !Scale
+        return %product : !Scale
+        // CHECK: IE.Multiply([[SCALE]], %{{[^ )]+}})
+        // CHECK-SAME: : tensor<2xf32>, tensor<2xf32> -> tensor<2xf32>
+    }
+    // CHECK: func.func @interpolate(
+    // CHECK-SAME: [[DATA:%[^:]+]]: tensor<1x3x4x6xf16>,
+    // CHECK-SAME: [[SCALE:%[^:]+]]: tensor<2xf32>
+    func.func @interpolate(%data: !Data, %scales: !Scale) -> !Output {
+        %interp = IE.Interpolate(%data, %scales) {attr = #Interp, axes_attr = [2, 3], operandSegmentSizes = array<i32: 1, 0, 1, 0>, sizes_attr = []} : !Data, !Scale -> !Output
+        return %interp : !Output
+        // CHECK: IE.Interpolate([[DATA]], [[SCALE]])
+        // CHECK-SAME: : tensor<1x3x4x6xf16>, tensor<2xf32> -> tensor<1x3x?x?xf16
+    }
+    // CHECK: func.func @main(
+    // CHECK-SAME: [[DATA:%[^:]+]]: tensor<1x3x4x6xf16>,
+    // CHECK-SAME: [[SCALE:%[^:]+]]: tensor<2xf32>
+    func.func @main(%data: !Data, %scales: !Scale) -> (!Output, !Scale) {
+        %product = func.call @multiply(%scales) : (!Scale) -> !Scale
+        %interp = func.call @interpolate(%data, %scales) : (!Data, !Scale) -> !Output
+        return %interp, %product : !Output, !Scale
+        // CHECK: call @multiply([[SCALE]]) : (tensor<2xf32>) -> tensor<2xf16>
+        // CHECK: call @interpolate([[DATA]], [[SCALE]]) : (tensor<1x3x4x6xf16>, tensor<2xf32>)
+    }
+}
+
+// -----
+
+!Data = tensor<1x3x4x6xf32>
+!Scale = tensor<2xf32>
+!Output = tensor<1x3x?x?xf32, {bounds = #const.OpaqueI64Elements<[1, 3, 32, 48]> : tensor<4xsi64>, order = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>}>
+#Interp = #IE.Interpolate<mode = <LINEAR>, shape_calc_mode = <SCALES>, coord_mode = <HALF_PIXEL>, nearest_mode = <FLOOR>, antialias = false, pads_begin = [0, 0, 0, 0], pads_end = [0, 0, 0, 0], cube_coeff = -7.5e-1 : f64>
+
+// CHECK-LABEL: @CriticalScaleSharedReverseCallsWithView
+module @CriticalScaleSharedReverseCallsWithView {
+    net.NetworkInfo entryPoint : @main
+        inputsInfo : { DataInfo "data" : !Data DataInfo "scales" : tensor<1x2xf32> }
+        outputsInfo : { DataInfo "interp" : !Output DataInfo "product" : !Scale }
+    // CHECK: func.func @multiply(
+    // CHECK-SAME: [[SCALE:%[^:]+]]: tensor<2xf32>
+    func.func @multiply(%scales: !Scale) -> !Scale {
+        %gamma = const.Declare !Scale = dense<65535.0> : !Scale
+        %product = IE.Multiply(%scales, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : !Scale, !Scale -> !Scale
+        return %product : !Scale
+        // CHECK: IE.Multiply([[SCALE]], %{{[^ )]+}})
+        // CHECK-SAME: : tensor<2xf32>, tensor<2xf32> -> tensor<2xf32>
+    }
+    // CHECK: func.func @interpolate(
+    // CHECK-SAME: [[DATA:%[^:]+]]: tensor<1x3x4x6xf16>,
+    // CHECK-SAME: [[SCALE:%[^:]+]]: tensor<2xf32>
+    func.func @interpolate(%data: !Data, %scales: !Scale) -> !Output {
+        %interp = IE.Interpolate(%data, %scales) {attr = #Interp, axes_attr = [2, 3], operandSegmentSizes = array<i32: 1, 0, 1, 0>, sizes_attr = []} : !Data, !Scale -> !Output
+        return %interp : !Output
+        // CHECK: IE.Interpolate([[DATA]], [[SCALE]])
+        // CHECK-SAME: : tensor<1x3x4x6xf16>, tensor<2xf32> -> tensor<1x3x?x?xf16
+    }
+    // CHECK: func.func @main(
+    // CHECK-SAME: [[DATA:%[^:]+]]: tensor<1x3x4x6xf16>,
+    // CHECK-SAME: [[SCALE:%[^:]+]]: tensor<1x2xf32>
+    func.func @main(%data: !Data, %scales: tensor<1x2xf32>) -> (!Output, !Scale) {
+        %view = IE.AffineReshape(%scales) {dim_mapping = [[0], [0]], shape_value = [2]} : tensor<1x2xf32> -> !Scale
+        %interp = func.call @interpolate(%data, %view) : (!Data, !Scale) -> !Output
+        %product = func.call @multiply(%view) : (!Scale) -> !Scale
+        return %interp, %product : !Output, !Scale
+        // CHECK: [[VIEW:%[^ ]+]] = IE.AffineReshape([[SCALE]])
+        // CHECK-SAME: tensor<1x2xf32> -> tensor<2xf32>
+        // CHECK: call @interpolate([[DATA]], [[VIEW]]) : (tensor<1x3x4x6xf16>, tensor<2xf32>)
+        // CHECK: call @multiply([[VIEW]]) : (tensor<2xf32>) -> tensor<2xf16>
+    }
 }

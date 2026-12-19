@@ -187,7 +187,13 @@ bool isTransparentOp(mlir::Operation* op) {
 using SiblingSearchStackFrame = std::pair<mlir::Value, int64_t>;
 
 void findSiblings(mlir::Value operand, std::set<VPU::ClusteredOpInterface>& siblings,
-                  std::set<llvm::hash_code>& visited, const int64_t level = 2) {
+                  std::set<llvm::hash_code>& visited, bool includeAllConcat, const int64_t level = 2) {
+    // Cost-cache dependency lists are reused across strategy changes, but CMX Concat eligibility depends on strategies.
+    // Include all Concat paths for cache dependency discovery to avoid missing neighbours that become relevant later.
+    // With includeAllConcat=false, normal distribution searches retain the existing passthrough rules.
+    const auto isSearchPassthrough = [includeAllConcat](mlir::Operation* op) {
+        return (includeAllConcat && mlir::isa<VPU::ConcatOp>(op)) || isPassthroughOp(op);
+    };
     std::stack<SiblingSearchStackFrame> stack;
     stack.emplace(operand, level);
 
@@ -216,7 +222,7 @@ void findSiblings(mlir::Value operand, std::set<VPU::ClusteredOpInterface>& sibl
                 return;
             }
 
-            if (user->getResult(0) != currentOperand && isPassthroughOp(user)) {
+            if (user->getResult(0) != currentOperand && isSearchPassthrough(user)) {
                 stack.emplace(user->getResult(0), currentLevel - 1);
             }
 
@@ -235,12 +241,12 @@ void findSiblings(mlir::Value operand, std::set<VPU::ClusteredOpInterface>& sibl
             }
         };
 
-        if (currentOperand.getDefiningOp() != nullptr && isPassthroughOp(currentOperand.getDefiningOp())) {
+        if (currentOperand.getDefiningOp() != nullptr && isSearchPassthrough(currentOperand.getDefiningOp())) {
             findSiblingsForPassthroughOrMultiInputOp(currentOperand.getDefiningOp());
         }
 
         for (const auto& sibling : currentOperand.getUsers()) {
-            if (isPassthroughOp(sibling)) {
+            if (isSearchPassthrough(sibling)) {
                 findSiblingsForPassthroughOrMultiInputOp(sibling);
             } else if (mlir::isa_and_nonnull<VPU::NCEEltwiseOp>(sibling)) {
                 findSiblingsForPassthroughOrMultiInputOp(sibling);
@@ -344,14 +350,14 @@ OverlapDistributionParams vpux::VPU::getOverlappedDistributionParameters(
             uniformDistributedSegments, {}, {}, {}, {}, {}, outputTensorMemoryNumTiles);
 
     const auto shape = getBoundedShape(tensorType);
-    const auto computeShapes = getPerClusterComputeShapes(shape, neutralDistribution);
-    const auto computeOffsets = getPerClusterComputeShapeOffsets(shape, neutralDistribution);
+    const auto computeShapes = getPerClusterComputeShapes(tensorType.getContext(), shape, neutralDistribution);
+    const auto computeOffsets = getPerClusterComputeShapeOffsets(tensorType.getContext(), shape, neutralDistribution);
 
     auto memoryShapes = outputTensorMemoryNumTiles.has_value()
-                                ? getPerClusterMemoryShapes(shape, neutralDistribution).value()
+                                ? getPerClusterMemoryShapes(tensorType.getContext(), shape, neutralDistribution).value()
                                 : computeShapes;
     auto memoryOffsets = outputTensorMemoryNumTiles.has_value()
-                                 ? getPerClusterMemoryShapeOffsets(shape, neutralDistribution)
+                                 ? getPerClusterMemoryShapeOffsets(tensorType.getContext(), shape, neutralDistribution)
                                  : computeOffsets;
 
     SmallVector<VPU::NCEOpInterface> nceOpCandidates;
@@ -415,14 +421,15 @@ OverlapDistributionParams vpux::VPU::getOverlappedDistributionParameters(
             }
         }
 
-        auto consumerMemoryShapesOpt = getPerClusterMemoryShapes(tensorShape, consumerDistr);
+        auto consumerMemoryShapesOpt = getPerClusterMemoryShapes(tensorType.getContext(), tensorShape, consumerDistr);
         if (!consumerMemoryShapesOpt.has_value()) {
             // op is not SOH/SOW Compatible
             continue;
         }
 
         auto consumerMemoryShapes = consumerMemoryShapesOpt.value();
-        auto consumerMemoryOffsets = getPerClusterMemoryShapeOffsets(tensorShape, consumerDistr);
+        auto consumerMemoryOffsets =
+                getPerClusterMemoryShapeOffsets(tensorType.getContext(), tensorShape, consumerDistr);
 
         if (origTensorHasSETable) {
             memoryShapes = std::move(consumerMemoryShapes);
@@ -622,13 +629,17 @@ OverlapDistributionParams vpux::VPU::getActivationOverlappedParams(VPU::Clustere
             localOverlappedParams.getStride(), localOverlappedParams.getPads(), numTilesPerDim, {},
             /*hasUniformDistributedSegments*/ true, {}, {}, {}, {}, {}, std::nullopt);
 
-    const auto candidateOffsets = getPerClusterMemoryShapeOffsets(inputShape, candidateDistribution);
-    const auto optionalCandidateShapes = getPerClusterMemoryShapes(inputShape, candidateDistribution);
+    const auto candidateOffsets =
+            getPerClusterMemoryShapeOffsets(clusteredOp->getContext(), inputShape, candidateDistribution);
+    const auto optionalCandidateShapes =
+            getPerClusterMemoryShapes(clusteredOp->getContext(), inputShape, candidateDistribution);
     VPUX_THROW_UNLESS(optionalCandidateShapes.has_value(),
                       "Cannot get per cluster memory shapes. Unsupported distribution: {0}", candidateDistribution);
     const auto& candidateShapes = optionalCandidateShapes.value();
-    const auto localOffsets = getPerClusterMemoryShapeOffsets(inputShape, localDistributedAttr);
-    const auto optionalLocalShapes = getPerClusterMemoryShapes(inputShape, localDistributedAttr);
+    const auto localOffsets =
+            getPerClusterMemoryShapeOffsets(clusteredOp->getContext(), inputShape, localDistributedAttr);
+    const auto optionalLocalShapes =
+            getPerClusterMemoryShapes(clusteredOp->getContext(), inputShape, localDistributedAttr);
     VPUX_THROW_UNLESS(optionalLocalShapes.has_value(),
                       "Cannot get per cluster memory shapes. Unsupported distribution: {0}", localDistributedAttr);
     const auto& localShapes = optionalLocalShapes.value();
@@ -657,8 +668,9 @@ OverlapDistributionParams vpux::VPU::getActivationOverlappedParams(VPU::Clustere
     return candidateOverlappedParams;
 }
 
-std::set<VPU::ClusteredOpInterface> vpux::VPU::getSiblingOps(mlir::Operation* op) {
-    if (!mlir::isa<VPU::ClusteredOpInterface>(op) && !isPassthroughOp(op)) {
+std::set<VPU::ClusteredOpInterface> vpux::VPU::getSiblingOps(mlir::Operation* op, bool includeAllConcat) {
+    if (!mlir::isa<VPU::ClusteredOpInterface>(op) && !(includeAllConcat && mlir::isa<VPU::ConcatOp>(op)) &&
+        !isPassthroughOp(op)) {
         return {};
     }
 
@@ -668,7 +680,7 @@ std::set<VPU::ClusteredOpInterface> vpux::VPU::getSiblingOps(mlir::Operation* op
 
     std::set<llvm::hash_code> visited = {};
     for (auto operand : op->getOperands()) {
-        findSiblings(operand, siblingSubgraph, visited);
+        findSiblings(operand, siblingSubgraph, visited, includeAllConcat);
 
         if (!isMultiInputOp) {
             break;
@@ -847,15 +859,19 @@ OverlapDistributionParams vpux::VPU::getOutputOverlappedParams(VPU::ClusteredOpI
 
     const auto outputShape =
             (outputType == nullptr) ? getBoundedShape(clusteredOp->getResult(0)) : getBoundedShape(outputType);
-    const auto optionalCandidateMemoryShapes = getPerClusterMemoryShapes(outputShape, candidateDistribution);
+    const auto optionalCandidateMemoryShapes =
+            getPerClusterMemoryShapes(clusteredOp->getContext(), outputShape, candidateDistribution);
     if (!optionalCandidateMemoryShapes.has_value()) {
         // If NCEProducer has tiling required and the tiled shape does not satisfy producer op
         return fallbackOverlappedParams;
     }
 
-    const auto candidateMemoryOffsets = getPerClusterMemoryShapeOffsets(outputShape, candidateDistribution);
-    const auto candidateComputeOffsets = getPerClusterComputeShapeOffsets(outputShape, candidateDistribution);
-    const auto candidateComputeShapes = getPerClusterComputeShapes(outputShape, candidateDistribution);
+    const auto candidateMemoryOffsets =
+            getPerClusterMemoryShapeOffsets(clusteredOp->getContext(), outputShape, candidateDistribution);
+    const auto candidateComputeOffsets =
+            getPerClusterComputeShapeOffsets(clusteredOp->getContext(), outputShape, candidateDistribution);
+    const auto candidateComputeShapes =
+            getPerClusterComputeShapes(clusteredOp->getContext(), outputShape, candidateDistribution);
 
     // Memory start offset must be before or equal to compute start offset
     for (auto startOffsetsPerClusterZip : zip(candidateMemoryOffsets, candidateComputeOffsets)) {

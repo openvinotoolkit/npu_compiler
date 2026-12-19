@@ -434,12 +434,13 @@ void classifyBuffers(const vpux::SchedulingLoop& loop, ClassifierVFResult& resul
         //
         // Produced inside the loop by every iteration and never consumed inside:
         // a shared output leaving the region (e.g. accumulator sink). Mark as PERSISTENT_CANDIDATE.
-        const bool producedNeverConsumed =
-                numIterations >= 2 && producerIterCount[i] == numIterations && consumerIterCount[i] == 0;
+        // For a single-iteration loop the iteration trivially covers "every iteration", so a buffer without an
+        // in-loop producer is an external input and a produced-never-consumed buffer is an output leaving the loop.
+        const bool producedNeverConsumed = producerIterCount[i] == numIterations && consumerIterCount[i] == 0;
         // Consumed by every iteration and never produced by any in-loop DATA_IN
         // DMA (no in-loop producer at all). Truly shared external input with no
         // per-iteration reload path — must stay persistent for the whole loop.
-        const bool externalConsumed = numIterations >= 2 && !hasAnyProducer[i] && consumerIterCount[i] == numIterations;
+        const bool externalConsumed = !hasAnyProducer[i] && consumerIterCount[i] == numIterations;
         if (producedNeverConsumed || externalConsumed || explicitExternal) {
             result.buffers[i].category = BufferCategory::PERSISTENT_CANDIDATE;
             // Prefetchable when externally produced (no in-loop producer) or every in-loop
@@ -488,8 +489,9 @@ void classifyBuffers(const vpux::SchedulingLoop& loop, ClassifierVFResult& resul
 
 // Scan template COMPUTE ops and find the largest per-op footprint.
 //
-// Per COMPUTE op footprint is defined as:
-//   sum(aligned inBuffers) + sum(aligned outBuffers).
+// Per COMPUTE op footprint is defined as the sum of unique physical buffer records
+// referenced by inBuffers and outBuffers. An in-place output resolves to the same
+// record as one of the inputs and must not consume CMX twice.
 //
 // Return value:
 // - Sum of aligned sizes of PERSISTENT_CANDIDATE input buffers for the op that
@@ -507,11 +509,15 @@ vpux::AddressType computeLargestComputeOpPeakAndWeights(const LoopBody& template
 
         vpux::AddressType opPeakMemory = 0;
         vpux::AddressType opWeights = 0;
+        llvm::DenseSet<size_t> countedBuffers;
 
         for (auto buf : info.inBuffers) {
             auto it = result.valueToRecord.find(buf);
             if (it != result.valueToRecord.end()) {
                 const auto idx = it->second;
+                if (!countedBuffers.insert(idx).second) {
+                    continue;
+                }
                 const auto& bufferRecord = result.buffers[idx];
                 opPeakMemory += alignedBufferSizes[idx];
                 if (bufferRecord.category == BufferCategory::PERSISTENT_CANDIDATE) {
@@ -522,7 +528,7 @@ vpux::AddressType computeLargestComputeOpPeakAndWeights(const LoopBody& template
 
         for (auto buf : info.outBuffers) {
             auto it = result.valueToRecord.find(buf);
-            if (it != result.valueToRecord.end()) {
+            if (it != result.valueToRecord.end() && countedBuffers.insert(it->second).second) {
                 opPeakMemory += alignedBufferSizes[it->second];
             }
         }
@@ -558,6 +564,111 @@ void computeTemporaryPeak(const LoopBody& templateBody, const SmallVector<vpux::
         }
         result.temporaryPeakBytes = std::max(result.temporaryPeakBytes, liveTemp);
     }
+}
+
+// Find the largest per-op local footprint of the DPU and of the SHAVE_ACT executor and
+// store them in `result`.
+//
+// An op's footprint is the sum of aligned sizes of its in and out buffers, with two
+// buffers left out:
+//   - persistent candidates admitted by the persistent-fit estimate. They are kept
+//     resident outside the loop schedule memory space, so they take no room in a
+//     per-executor bank. Rejected candidates are counted - the allocator downgrades them
+//     to TEMPORARY and places them locally.
+//   - buffers owned by the other executor. A buffer handed from one executor to the other
+//     (e.g. a DPU output consumed by a SHAVE op) exists once and is paid for once, by the
+//     executor which touches it first. The single forward pass below visits the template
+//     body in program order, so the first op to reference a buffer claims it for its
+//     executor in `bufferOwner` and later ops of the other executor skip it. Ops of the
+//     same executor keep counting it - it must be resident in that executor's bank while
+//     they run.
+// A buffer used both as input and output of the same op (structural in-place) occupies a
+// single slot, so each distinct buffer record contributes once.
+//
+// Ops of any other executor (e.g. the DMA queues) are skipped: they neither own buffers
+// nor get a bank of their own, so a buffer a DATA_IN op loads is owned by the first
+// compute executor that uses it. The exception is a DATA_UPDATE copy: it runs on a DMA
+// queue but belongs to the executor it feeds (see
+// resolveDataUpdateExecutorsForDpuShvDoubleBuffering), and both of its buffers have to be
+// resident while it runs - neither can be spilled mid-copy. It is therefore sized as an op
+// of that executor, exactly as the allocator places it, so a copy whose input plus output
+// exceeds its consumer's footprint still gets a bank big enough to hold it.
+//
+// Must run after the persistent-fit estimate: the admitted set decides which buffers are
+// kept outside the loop schedule memory space and are therefore not accounted here.
+void computeLargestOpLocalBytesPerExecutor(const LoopBody& templateBody, ArrayRef<vpux::AddressType> alignedBufferSizes,
+                                           ClassifierVFResult& result, Logger& log) {
+    const llvm::DenseSet<size_t> admittedPersistentBuffers(result.persistentFitInitial.begin(),
+                                                           result.persistentFitInitial.end());
+    // Buffer record index -> executor which referenced it first.
+    llvm::DenseMap<size_t, config::ExecutorKind> bufferOwner;
+    const auto dataUpdateExecutors = resolveDataUpdateExecutorsForDpuShvDoubleBuffering(templateBody);
+
+    for (size_t opPos = 0; opPos < templateBody.size(); ++opPos) {
+        const auto& info = templateBody[opPos];
+        if (info.allocationType != AllocationType::COMPUTE && info.allocationType != AllocationType::DATA_UPDATE) {
+            continue;
+        }
+
+        auto executor = info.queueType.type;
+        if (info.allocationType == AllocationType::DATA_UPDATE && executor != config::ExecutorKind::DPU &&
+            executor != config::ExecutorKind::SHAVE_ACT) {
+            if (!dataUpdateExecutors[opPos].has_value()) {
+                continue;  // the copy feeds no DPU/SHAVE op, it owns nothing
+            }
+            executor = dataUpdateExecutors[opPos].value();
+        }
+
+        vpux::AddressType* largestOpLocalBytes = nullptr;
+        switch (executor) {
+        case config::ExecutorKind::DPU:
+            largestOpLocalBytes = &result.largestDpuOpLocalBytes;
+            break;
+        case config::ExecutorKind::SHAVE_ACT:
+            largestOpLocalBytes = &result.largestShvOpLocalBytes;
+            break;
+        default:
+            continue;
+        }
+
+        llvm::DenseSet<size_t> countedBuffers;
+        vpux::AddressType opLocalBytes = 0;
+        const auto addBuffer = [&](mlir::Value buf) {
+            const auto it = result.valueToRecord.find(buf);
+            if (it == result.valueToRecord.end()) {
+                return;  // appears only in non-template iterations
+            }
+            const auto idx = it->second;
+            if (admittedPersistentBuffers.contains(idx)) {
+                return;
+            }
+            if (!countedBuffers.insert(idx).second) {
+                return;
+            }
+            // First executor to reference the buffer claims it; a later op of the other
+            // executor must not pay for it again.
+            const auto [ownerIt, isFirstUse] = bufferOwner.insert({idx, executor});
+            if (!isFirstUse && ownerIt->second != executor) {
+                return;
+            }
+            opLocalBytes += alignedBufferSizes[idx];
+        };
+
+        for (auto buf : info.inBuffers) {
+            addBuffer(buf);
+        }
+        for (auto buf : info.outBuffers) {
+            addBuffer(buf);
+        }
+
+        log.trace("op[{0}] executor={1} ownedLocalBytes={2} (in={3}, out={4})", info.opIdx, stringifyEnum(executor),
+                  opLocalBytes, info.inBuffers.size(), info.outBuffers.size());
+        *largestOpLocalBytes = std::max(*largestOpLocalBytes, opLocalBytes);
+    }
+
+    log.trace("largest op local footprint: DPU={0}, SHV={1} (admitted persistents excluded: {2}, owned buffers: {3})",
+              result.largestDpuOpLocalBytes, result.largestShvOpLocalBytes, admittedPersistentBuffers.size(),
+              bufferOwner.size());
 }
 
 void computeRegionBoundaryBytes(const LoopBody& templateBody, const SmallVector<vpux::AddressType>& alignedBufferSizes,
@@ -637,8 +748,11 @@ SmallVector<vpux::AddressType> computeMemoryStats(const LoopBody& templateBody, 
 // Add candidates in that order while they fit in the budget.
 // If one candidate does not fit, continue checking the rest so smaller
 // ones can still be admitted.
-void addPersistentCandidatesInFittingOrder(const LoopBody& templateBody, vpux::AddressType memoryLimit,
-                                           ClassifierVFResult& result, Logger& log) {
+//
+// Returns the aligned size of every buffer record, as computed by computeMemoryStats().
+SmallVector<vpux::AddressType> addPersistentCandidatesInFittingOrder(const LoopBody& templateBody,
+                                                                     vpux::AddressType memoryLimit,
+                                                                     ClassifierVFResult& result, Logger& log) {
     const auto alignedBufferSizes = computeMemoryStats(templateBody, result);
 
     for (size_t i = 0; i < result.buffers.size(); ++i) {
@@ -696,11 +810,53 @@ void addPersistentCandidatesInFittingOrder(const LoopBody& templateBody, vpux::A
                       alignedBufferSizes[idx], candidateEnd, result.persistentFitBudgetBytes, bufferRecord.rootValue);
         }
     }
+
+    return alignedBufferSizes;
 }
 
 }  // namespace
 
 namespace vpux {
+
+// See the declaration in classifier_vf.hpp for what this resolves and why it is shared.
+SmallVector<std::optional<config::ExecutorKind>> resolveDataUpdateExecutorsForDpuShvDoubleBuffering(
+        const LoopBody& templateBody) {
+    SmallVector<std::optional<config::ExecutorKind>> dataUpdateExecutors(templateBody.size());
+
+    for (size_t opPos = 0; opPos < templateBody.size(); ++opPos) {
+        const auto& info = templateBody[opPos];
+        if (info.allocationType != AllocationType::DATA_UPDATE) {
+            continue;
+        }
+        if (info.queueType.type == config::ExecutorKind::DPU ||
+            info.queueType.type == config::ExecutorKind::SHAVE_ACT) {
+            continue;  // already runs on an executor with banks of its own
+        }
+
+        llvm::DenseSet<mlir::Value> copiedBuffers(info.outBuffers.begin(), info.outBuffers.end());
+        for (size_t nextPos = opPos + 1; nextPos < templateBody.size(); ++nextPos) {
+            const auto& nextInfo = templateBody[nextPos];
+            const bool consumesCopy = llvm::any_of(nextInfo.inBuffers, [&](mlir::Value buf) {
+                return copiedBuffers.contains(buf);
+            });
+            if (!consumesCopy) {
+                continue;
+            }
+            if (nextInfo.allocationType == AllocationType::COMPUTE &&
+                (nextInfo.queueType.type == config::ExecutorKind::DPU ||
+                 nextInfo.queueType.type == config::ExecutorKind::SHAVE_ACT)) {
+                dataUpdateExecutors[opPos] = nextInfo.queueType.type;
+                break;
+            }
+            if (nextInfo.allocationType == AllocationType::DATA_UPDATE) {
+                // Chained copy - keep following what it produces.
+                copiedBuffers.insert(nextInfo.outBuffers.begin(), nextInfo.outBuffers.end());
+            }
+        }
+    }
+
+    return dataUpdateExecutors;
+}
 
 ClassifierVFResult classifyVFRegion(const ComputeRegion& region, vpux::AddressType memoryLimit, Logger& log) {
     VPUX_THROW_WHEN(region.schedulingLoop == nullptr, "ComputeRegion has no scheduling loop");
@@ -715,8 +871,10 @@ ClassifierVFResult classifyVFRegion(const ComputeRegion& region, vpux::AddressTy
     result.numIterations = loop.loopBodies.size();
     result.opsPerIteration = 0;
 
-    if (loop.loopBodies.empty() || result.numIterations < 2) {
-        log.trace("VF region has no iteration bodies or less than 2 iterations - returning empty classification");
+    // A single iteration is a valid (degenerate) loop: nothing is shared or carried between iterations,
+    // so only regions without any iteration body are rejected.
+    if (loop.loopBodies.empty()) {
+        log.trace("VF region has no iteration bodies - returning empty classification");
         result.classifierSupportedRegion = false;
         result.fallbackReason = ClassifierVFFallbackReason::EMPTY_OR_SINGLE_ITERATION;
         return result;
@@ -770,16 +928,21 @@ ClassifierVFResult classifyVFRegion(const ComputeRegion& region, vpux::AddressTy
         return result;
     }
 
-    addPersistentCandidatesInFittingOrder(templateBody, memoryLimit, result, log);
+    const auto alignedBufferSizes = addPersistentCandidatesInFittingOrder(templateBody, memoryLimit, result, log);
+
+    // Depends on the persistent-fit estimate above: only buffers the loop schedule places
+    // itself contribute to the per-executor op footprints.
+    computeLargestOpLocalBytesPerExecutor(templateBody, alignedBufferSizes, result, log);
 
     result.prefetchHint = getBestPrefetchHint(result);
 
     log.trace("VF region classified: buffers={0}, persistents={1}, peak={2}, tempPeak={3}, "
-              "fitReserved={4}, identity={5}, loopNoSpill={6}, inBytes={7}, outBytes={8}, hint={9}",
+              "fitReserved={4}, identity={5}, loopNoSpill={6}, inBytes={7}, outBytes={8}, hint={9}, "
+              "largestDpuOpLocal={10}, largestShvOpLocal={11}",
               result.buffers.size(), result.persistentFitOrder.size(), result.peakBaselineBytes,
               result.temporaryPeakBytes, result.persistentFitReservedBytes, result.iterationIdentityHolds,
               result.loopBodyNoSpillPeakBytes, result.inputBytes, result.outputBytes,
-              stringifyPrefetchHint(result.prefetchHint));
+              stringifyPrefetchHint(result.prefetchHint), result.largestDpuOpLocalBytes, result.largestShvOpLocalBytes);
 
     return result;
 }
@@ -844,6 +1007,7 @@ void ClassifierVFResult::print(llvm::raw_ostream& os) const {
        << ", persistentCandidateTotalBytes=" << persistentCandidateTotalBytes << "\n";
     os << "  memoryBreakdown: loopBodyNoSpillPeak=" << loopBodyNoSpillPeakBytes << ", inputBytes=" << inputBytes
        << ", outputBytes=" << outputBytes << "\n";
+    os << "  largestOpLocalBytes: DPU=" << largestDpuOpLocalBytes << ", SHV=" << largestShvOpLocalBytes << "\n";
     os << "  cmxLimit=" << cmxMemoryLimitBytes << ", hint=" << stringifyPrefetchHint(prefetchHint) << "\n";
     os << "  persistentFit: reserved=" << persistentFitReservedBytes << ", budget=" << persistentFitBudgetBytes
        << ", initialAdmitted=" << persistentFitInitial.size() << "/" << persistentFitOrder.size() << "\n";
@@ -861,12 +1025,13 @@ std::string ClassifierVFResult::summarize() const {
     return llvm::formatv("ops/iter={0} iters={1} buffers={2} (persistents={3}/{4}) "
                          "supported={5} fallbackReason={6} tempPeak={7} persistTotal={8} peakBaseline={9} "
                          "loopNoSpillPeak={10} inBytes={11} outBytes={12} "
-                         "persistFitBudget={13} hint={14}",
+                         "persistFitBudget={13} hint={14} largestDpuOpLocal={15} largestShvOpLocal={16}",
                          opsPerIteration, numIterations, buffers.size(), persistentFitInitial.size(),
                          persistentFitOrder.size(), classifierSupportedRegion,
                          stringifyClassifierVFFallbackReason(fallbackReason), temporaryPeakBytes,
                          persistentCandidateTotalBytes, peakBaselineBytes, loopBodyNoSpillPeakBytes, inputBytes,
-                         outputBytes, persistentFitBudgetBytes, stringifyPrefetchHint(prefetchHint))
+                         outputBytes, persistentFitBudgetBytes, stringifyPrefetchHint(prefetchHint),
+                         largestDpuOpLocalBytes, largestShvOpLocalBytes)
             .str();
 }
 

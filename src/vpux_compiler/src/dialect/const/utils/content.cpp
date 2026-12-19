@@ -139,7 +139,9 @@ void vpux::Const::Content::copySubByteContent(MutableArrayRef<char> targetData, 
     // e.g. source data contains bytes with values 1 or 0 representing (i.e. boolean element type) while the target
     // buffer contains 1/8th of elements - the source values will be packed into bytes in the target buffer
     if (targetData.size() < _data.size()) {
-        auto sourceValues = getValues<int8_t>();
+        // Read as int16_t: unsigned storage may hold values above INT8_MAX (e.g. fillWithZero replicates a quantile
+        // zero index of 8 as 0x88), which cannot be read as int8_t. Masking below keeps only the sub-byte bits.
+        auto sourceValues = getValues<int16_t>();
         const auto bits = vpux::getElemTypeSize(elemType).count();
         VPUX_THROW_UNLESS(bits > 0 && bits < CHAR_BIT && CHAR_BIT % bits == 0, "Invalid sub-byte element size '{0}'",
                           bits);

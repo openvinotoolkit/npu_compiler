@@ -39,14 +39,6 @@ bool containsConvolution(mlir::async::ExecuteOp execOp) {
     return walkResult.wasInterrupted();
 }
 
-bool canMoveAfter(mlir::Operation* op, mlir::Operation* insertionPoint) {
-    return llvm::all_of(op->getResults(), [&](mlir::Value result) {
-        return llvm::all_of(result.getUsers(), [&](mlir::Operation* user) {
-            return user->getBlock() == insertionPoint->getBlock() && insertionPoint->isBeforeInBlock(user);
-        });
-    });
-}
-
 class AddAsyncSchedulingDependenciesPass final :
         public VPUIP::impl::AddAsyncSchedulingDependenciesBase<AddAsyncSchedulingDependenciesPass> {
 public:
@@ -63,32 +55,35 @@ void AddAsyncSchedulingDependenciesPass::safeRunOnFunc() {
     auto& depsInfo = getAnalysis<AsyncDepsInfo>();
     depsInfo.buildConsMap();
 
-    mlir::async::ExecuteOp lastConvolutionConsumer;
+    // convolution consumers of the previous DynamicDequantize
+    SmallVector<mlir::async::ExecuteOp> prevConvolutionConsumers;
     const auto execOps = to_small_vector(func.getOps<mlir::async::ExecuteOp>());
     for (auto dynamicDequantizeExecOp : execOps) {
         if (!containsDynamicDequantize(dynamicDequantizeExecOp)) {
             continue;
         }
 
-        if (lastConvolutionConsumer != nullptr) {
-            if (!lastConvolutionConsumer->isBeforeInBlock(dynamicDequantizeExecOp)) {
-                if (!canMoveAfter(dynamicDequantizeExecOp, lastConvolutionConsumer)) {
-                    _log.trace("Cannot safely add a dependency from '{0}' to '{1}' without breaking dominance",
-                               lastConvolutionConsumer.getLoc(), dynamicDequantizeExecOp.getLoc());
-                } else {
-                    dynamicDequantizeExecOp->moveAfter(lastConvolutionConsumer);
-                    depsInfo.addDependency(lastConvolutionConsumer, dynamicDequantizeExecOp);
-                }
-            } else {
-                depsInfo.addDependency(lastConvolutionConsumer, dynamicDequantizeExecOp);
-            }
+        // Pipelined VF tiling places the DynamicDequantize before some consumers of the previous one to execute them in
+        // parallel. The dependency would serialize them and break the order, so it is added only when all consumers
+        // of the previous DynamicDequantize are placed before it in IR.
+        const auto isPlacedAfterPrevConsumers = llvm::all_of(prevConvolutionConsumers, [&](auto consumerExecOp) {
+            return consumerExecOp->isBeforeInBlock(dynamicDequantizeExecOp);
+        });
+        if (!isPlacedAfterPrevConsumers) {
+            _log.trace("DynamicDequantize '{0}' is pipelined with the consumers of the previous one, skip it",
+                       dynamicDequantizeExecOp.getLoc());
+        } else if (!prevConvolutionConsumers.empty()) {
+            auto lastConsumer = *llvm::max_element(prevConvolutionConsumers, [](auto lhs, auto rhs) {
+                return lhs->isBeforeInBlock(rhs);
+            });
+            depsInfo.addDependency(lastConsumer, dynamicDequantizeExecOp);
         }
 
-        lastConvolutionConsumer = nullptr;
+        prevConvolutionConsumers.clear();
         for (const auto consumerIdx : depsInfo.getConsumerOps(depsInfo.getIndex(dynamicDequantizeExecOp))) {
             auto consumerExecOp = depsInfo.getExecuteOpAtIndex(consumerIdx);
             if (containsConvolution(consumerExecOp)) {
-                lastConvolutionConsumer = consumerExecOp;
+                prevConvolutionConsumers.push_back(consumerExecOp);
             }
         }
     }

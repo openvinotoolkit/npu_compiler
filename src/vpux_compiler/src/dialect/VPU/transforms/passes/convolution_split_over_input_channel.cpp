@@ -12,6 +12,7 @@
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/mpe_engine_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/nce_invariant.hpp"
+#include "vpux/compiler/dialect/VPU/utils/precomputed_strategy_table_cache.hpp"
 #include "vpux/compiler/dialect/VPU/utils/tile_utils.hpp"
 #include "vpux/compiler/dialect/config/IR/resources.hpp"
 #include "vpux/compiler/dialect/const/ops.hpp"
@@ -163,6 +164,13 @@ void NCEConvolutionSplitOverInputChannel::setStrategies(
 // TODO: support for 5D MatMul, E#179189
 mlir::LogicalResult NCEConvolutionSplitOverInputChannel::matchAndRewrite(VPU::NCEConvolutionOp origOp,
                                                                          mlir::PatternRewriter& rewriter) const {
+    // The IC split of these convolutions is pinned by the IC strategy table (EnsureNCEOpsSizeRequirements).
+    if (origOp->hasAttr(VPU::ptcICTilingAttr)) {
+        _log.trace("[{0}] Skipping NCEConvolutionSplitOverInputChannel for IC-table pinned op {1}",
+                   this->getDebugName(), origOp);
+        return mlir::failure();
+    }
+
     const auto ndInputs = mlir::cast<vpux::NDTypeInterface>(origOp.getInput().getType());
     const auto ndWeights = mlir::cast<vpux::NDTypeInterface>(origOp.getFilter().getType());
     const auto ndOutputs = mlir::cast<vpux::NDTypeInterface>(origOp.getOutput().getType());

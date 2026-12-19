@@ -13,6 +13,8 @@
 #include <llvm/Support/raw_ostream.h>
 #include <mlir/IR/Value.h>
 
+#include <optional>
+
 namespace vpux {
 
 enum class ClassifierVFFallbackReason {
@@ -90,9 +92,32 @@ struct ClassifierVFResult {
     vpux::AddressType peakBaselineBytes = 0;
 
     // Peak loop-body footprint of the largest single COMPUTE operation.
-    // For each COMPUTE op: sum of its direct inputs (weights) + outputs.
+    // For each COMPUTE op: sum of its unique direct input/output buffer records.
+    // In-place outputs alias an input record and are counted once.
     // loopBodyNoSpillPeakBytes = max across all COMPUTE ops.
     vpux::AddressType loopBodyNoSpillPeakBytes = 0;
+
+    // Largest single-op footprint inside the VF loop's own memory space, reported
+    // separately for the DPU and the SHAVE_ACT executor. The two values are disjoint:
+    // together they size one bank per executor without paying twice for a buffer the two
+    // executors share.
+    //
+    // Per op: sum of aligned sizes of its distinct in and out buffers, counting only
+    // buffers the loop schedule has to place itself and which belong to that op's own
+    // executor:
+    //   - persistent candidates admitted by the persistent-fit estimate
+    //     (persistentFitInitial) are excluded, they stay resident outside the loop
+    //     schedule memory space. Candidates which were not admitted are counted, as the
+    //     allocator falls back to allocating them locally.
+    //   - a buffer passed between the executors belongs to whichever of them references
+    //     it first in template program order, and is not counted again on the other side.
+    //     For `DPU: in(buf0, buf1) out(buf2)` followed by `SHV: in(buf2, buf3) out(buf4)`,
+    //     buf2 counts towards the DPU op only.
+    //
+    // Zero when the region has no op on that executor. Used to size per-executor
+    // double-buffered banks.
+    vpux::AddressType largestDpuOpLocalBytes = 0;
+    vpux::AddressType largestShvOpLocalBytes = 0;
 
     // Sum of aligned sizes of unique inputs produced by DATA_IN ops (region inputs).
     vpux::AddressType inputBytes = 0;
@@ -153,6 +178,26 @@ inline llvm::raw_ostream& operator<<(llvm::raw_ostream& os, const ClassifierVFRe
     classifierResult.print(os);
     return os;
 }
+
+// Executor each DATA_UPDATE op of the template body belongs to, by template position.
+//
+// A DATA_UPDATE is a CMX-to-CMX copy running on a DMA queue, so no DPU/SHAVE op claims it
+// - and the buffer it reads is touched by DMAs only, which would leave it without an
+// executor:
+//
+//   DATA_IN -> bufX -> DATA_UPDATE -> bufY -> DPU -> bufZ
+//
+// Follow the data flow from the copy's output to the first DPU/SHAVE op consuming it,
+// across further DATA_UPDATE copies, and report that executor. The copy is then treated as
+// a task of it, so bufX and bufY belong to that executor - both for the per-executor
+// footprint the classifier reports and for the bank the allocator places them in. Positions
+// which are not a DMA-queue DATA_UPDATE, or whose chain never reaches a DPU/SHAVE op, stay
+// unset.
+//
+// Shared by classifyVFRegion() and VfAllocateLinear::setupExecutorPools() so that the
+// sizing of a bank and what is put into it follow the same rule.
+SmallVector<std::optional<config::ExecutorKind>> resolveDataUpdateExecutorsForDpuShvDoubleBuffering(
+        const LoopBody& templateBody);
 
 // Pure analysis function. No MLIR mutation, no allocation, no logging beyond LOG_TRACE.
 // `memoryLimit` is consumed only to derive the persistent-fit budget.

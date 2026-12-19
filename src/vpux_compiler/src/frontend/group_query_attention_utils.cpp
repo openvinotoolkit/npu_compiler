@@ -104,6 +104,12 @@ bool isGQAFlashEligible(const std::shared_ptr<const ov::Node>& node, int optimiz
         return false;
     }
 
+    // query_seqlens can grow a non-windowed present past the cache capacity; the kernel keeps present == past.
+    if (hasGroupQueryAttentionQuerySeqLens(gqa) && !gqa->get_sliding_window_cache() &&
+        gqa->get_output_partial_shape(1) != gqa->get_input_partial_shape(static_cast<size_t>(GQAInput::PAST_KEY))) {
+        return false;
+    }
+
     // RoPE must cover the full head.
     if (gqa->get_do_rotary()) {
         if (!hasGroupQueryAttentionInput(gqa, GQAInput::COS_CACHE)) {
@@ -129,6 +135,12 @@ bool hasGroupQueryAttentionInput(const std::shared_ptr<const ov::op::internal::G
                                  ov::op::internal::GroupQueryAttentionInputs input) {
     const auto pos = static_cast<size_t>(input);
     return pos < origNode->get_input_size() && !ov::util::is_empty_constant_tensor(origNode->input_value(pos));
+}
+
+bool hasGroupQueryAttentionQuerySeqLens(const std::shared_ptr<const ov::op::internal::GroupQueryAttention>& origNode) {
+    return GQA_QUERY_SEQLENS_INPUT_IDX.has_value() &&
+           hasGroupQueryAttentionInput(
+                   origNode, static_cast<ov::op::internal::GroupQueryAttentionInputs>(*GQA_QUERY_SEQLENS_INPUT_IDX));
 }
 
 }  // namespace IE

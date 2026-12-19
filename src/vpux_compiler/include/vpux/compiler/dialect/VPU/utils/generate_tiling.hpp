@@ -48,6 +48,7 @@ mlir::Value reifyTile(VPU::TilingBuilderOpInterface origOp, const TileInfo& outp
                       Logger log);
 mlir::LogicalResult applyTileStrategy(VPU::TilingBuilderOpInterface origOp, const OutputTiling& tiles,
                                       mlir::RewriterBase& rewriter, Logger log);
+void normalizeRetainedTileCoordinates(mlir::Operation* funcOp, bool enableSCFTiling);
 mlir::Operation* getParentComputeOp(mlir::Operation* op);
 bool prefetchTilingConditionSatisfied(mlir::Operation* op, Logger log);
 bool pipeliningTilingOfSWConditionSatisfied(mlir::Operation* op, const std::unique_ptr<VPU::LayerVPUNNCost>& layerCost,

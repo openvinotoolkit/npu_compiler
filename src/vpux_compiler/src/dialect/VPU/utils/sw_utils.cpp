@@ -183,6 +183,9 @@ DistributionMode vpux::VPU::getSWInputTensorDistributionMode(VPU::DynamicDequant
     // Scale and Zp of DynamicDequantizeOp may need broadcast
     // Broadcast dim can't be segmented.
     auto isTileAtBroadCastAxis = [&](vpux::Dim tileAxis) {
+        if (dynamicDequantizeOp.isTransposedZp(operand)) {
+            tileAxis = swapActChannelAndHeight(tileAxis);
+        }
         const auto inputShape = inputType.getShape();
         return (operand == dynamicDequantizeOp.getZp() || operand == dynamicDequantizeOp.getScale()) &&
                (inputShape[tileAxis] == 1);
@@ -1223,6 +1226,16 @@ SmallVector<int64_t> vpux::VPU::getSWInputTensorNumTiles(VPU::DynamicDequantizeO
         return {1, 1, 1, 1};
     }
 
+    if (dynamicDequantizeOp.isTransposedZp(operand)) {
+        const auto outputAxis = strategy == VPU::MultiClusterStrategy::SplitOverKernel   ? Dims4D::Act::C
+                                : strategy == VPU::MultiClusterStrategy::SplitOverHeight ? Dims4D::Act::H
+                                                                                         : Dims4D::Act::W;
+        const auto axis = swapActChannelAndHeight(outputAxis);
+        SmallVector<int64_t> tiles{1, 1, 1, 1};
+        tiles[axis.ind()] = std::min(numClustersAvailableForCompilation, inputType.getShape()[axis]);
+        return tiles;
+    }
+
     switch (strategy) {
     case VPU::MultiClusterStrategy::Clustering:
         return {1, 1, 1, 1};
@@ -1366,8 +1379,6 @@ SmallVector<int64_t> vpux::VPU::getSWInputTensorNumTiles(VPU::GroupQuantCorrecti
                                                          int64_t numClustersAvailableForCompilation,
                                                          VPU::MultiClusterStrategy strategy, mlir::Value operand) {
     switch (strategy) {
-    case VPU::MultiClusterStrategy::SplitOverBatch:
-        return SmallVector<int64_t>{numClustersAvailableForCompilation, 1, 1, 1};
     case VPU::MultiClusterStrategy::SplitOverKernel: {
         if (gqcOp.getActIn() == operand) {
             return SmallVector<int64_t>{1, 1, 1, 1};
@@ -2063,6 +2074,22 @@ std::optional<SmallVector<int64_t>> getSWEltwiseAlignment(mlir::Operation* op, S
 
 std::optional<SmallVector<int64_t>> getSubbyteAlignmentForSwEltwiseOp(mlir::Operation* op, ShapeRef divisors,
                                                                       vpux::NDTypeInterface outputType) {
+    if (auto dequant = mlir::dyn_cast<VPU::DynamicDequantizeOp>(op); dequant != nullptr && dequant.getTransposeZp()) {
+        SmallVector<int64_t> alignment(divisors.size(), 1);
+        for (auto dim : irange(divisors.size())) {
+            const auto outputDim = Dim(dim);
+            if (divisors[outputDim] == 1) {
+                continue;
+            }
+            for (auto operand : op->getOperands()) {
+                const auto operandDim =
+                        dequant.isTransposedZp(operand) ? swapActChannelAndHeight(outputDim) : outputDim;
+                alignment[dim] = std::lcm(alignment[dim], getByteAddressableTileAlignment(operand, operandDim));
+            }
+        }
+        return alignment;
+    }
+
     if (!op->hasTrait<VPU::EltwiseOp>()) {
         return std::nullopt;
     }

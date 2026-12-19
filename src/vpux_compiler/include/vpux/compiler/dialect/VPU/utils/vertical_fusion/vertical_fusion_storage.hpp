@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace vpux {
 namespace VPU {
@@ -49,7 +50,9 @@ public:
 
     // insert new element in container, in case there is already
     // info for object and tile, max element is chosen based on comparator
-    void insert(VFKey key, size_t tile, const VFValue& src);
+    // returns the stored value; references remain valid across insertions
+    const VFValue& insert(VFKey key, size_t tile, const VFValue& src);
+    const VFValue& insert(VFKey key, size_t tile, VFValue&& src);
 
     // get information about object for exact tile
     std::optional<VFValue> get(VFKey key, size_t tile);
@@ -90,14 +93,26 @@ void vpux::VPU::VFContainer<VFKey, VFValue, Compare>::merge(const VFContainer<VF
 }
 
 template <class VFKey, class VFValue, class Compare>
-void vpux::VPU::VFContainer<VFKey, VFValue, Compare>::insert(VFKey key, size_t tile, const VFValue& src) {
+const VFValue& vpux::VPU::VFContainer<VFKey, VFValue, Compare>::insert(VFKey key, size_t tile, const VFValue& src) {
     auto& tileContainer = vfContainer[key];
-    auto foundTileItem = tileContainer.find(tile);
-    if (foundTileItem == tileContainer.end()) {
-        tileContainer.insert({tile, src});
-    } else {
-        foundTileItem->second = std::max(foundTileItem->second, src, vfComparator);
+    auto [item, inserted] = tileContainer.try_emplace(tile, src);
+    if (!inserted && vfComparator(item->second, src)) {
+        item->second = src;
     }
+    return item->second;
+}
+
+template <class VFKey, class VFValue, class Compare>
+const VFValue& vpux::VPU::VFContainer<VFKey, VFValue, Compare>::insert(VFKey key, size_t tile, VFValue&& src) {
+    auto& tileContainer = vfContainer[key];
+    auto item = tileContainer.find(tile);
+    if (item == tileContainer.end()) {
+        return tileContainer.try_emplace(tile, std::move(src)).first->second;
+    }
+    if (vfComparator(item->second, src)) {
+        item->second = std::move(src);
+    }
+    return item->second;
 }
 
 template <class VFKey, class VFValue, class Compare>

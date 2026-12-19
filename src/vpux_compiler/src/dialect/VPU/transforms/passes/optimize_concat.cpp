@@ -9,10 +9,12 @@
 #include "vpux/compiler/dialect/VPU/IR/ops/specialized.hpp"
 #include "vpux/compiler/dialect/VPU/transforms/passes.hpp"
 #include "vpux/compiler/dialect/VPU/utils/concat_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/const/ops.hpp"
 #include "vpux/compiler/dialect/const/utils/utils.hpp"
 #include "vpux/compiler/utils/rewriter.hpp"
 
+#include <llvm/ADT/DenseSet.h>
 #include <mlir/Dialect/Affine/IR/AffineOps.h>
 #include <mlir/Dialect/Affine/Utils.h>
 #include <mlir/Dialect/SCF/IR/SCF.h>
@@ -37,8 +39,12 @@ namespace {
 
 class EliminateConcat final : public mlir::OpRewritePattern<VPU::ConcatOp> {
 public:
-    EliminateConcat(mlir::MLIRContext* ctx, Logger log, bool optimizeOnlyOuterConcat)
-            : mlir::OpRewritePattern<VPU::ConcatOp>(ctx), _log(log), _optimizeOnlyOuterConcat(optimizeOnlyOuterConcat) {
+    EliminateConcat(mlir::MLIRContext* ctx, Logger log, bool optimizeOnlyOuterConcat,
+                    llvm::DenseSet<mlir::Attribute>& invalidatedTilingLoops)
+            : mlir::OpRewritePattern<VPU::ConcatOp>(ctx),
+              _log(log),
+              _optimizeOnlyOuterConcat(optimizeOnlyOuterConcat),
+              _invalidatedTilingLoops(invalidatedTilingLoops) {
         setDebugName("EliminateConcat");
     }
 
@@ -47,6 +53,7 @@ public:
 private:
     Logger _log;
     bool _optimizeOnlyOuterConcat;
+    llvm::DenseSet<mlir::Attribute>& _invalidatedTilingLoops;
 };
 
 mlir::LogicalResult EliminateConcat::matchAndRewrite(VPU::ConcatOp origOp, mlir::PatternRewriter& rewriter) const {
@@ -133,6 +140,20 @@ mlir::LogicalResult EliminateConcat::matchAndRewrite(VPU::ConcatOp origOp, mlir:
         auto origSlice = keyValue.first;
         const auto sliceOffset = keyValue.second.first;
         auto sliceInput = keyValue.second.second;
+
+        // Bypassing the concat allows producer and consumer tiles to interleave, so the original
+        // standalone tiling groups no longer describe contiguous execution. Record IDs only after a match succeeds.
+        const auto invalidateTilingLoop = [&](mlir::Operation* op) {
+            if (op != nullptr) {
+                if (auto loopIndex = op->getAttr(TILING_LOOP_INDEX_ATTR_NAME)) {
+                    _invalidatedTilingLoops.insert(loopIndex);
+                }
+            }
+        };
+        invalidateTilingLoop(sliceInput.getDefiningOp());
+        for (auto* user : origSlice->getUsers()) {
+            invalidateTilingLoop(user);
+        }
 
         rewriter.setInsertionPoint(origSlice);
         if (permuteCastOp != nullptr) {
@@ -730,14 +751,30 @@ void OptimizeConcatPass::safeRunOnFunc() {
     auto func = getOperation();
     auto& ctx = getContext();
 
+    llvm::DenseSet<mlir::Attribute> invalidatedTilingLoops;
     mlir::RewritePatternSet patterns(&ctx);
-    patterns.insert<EliminateConcat>(&ctx, _log, _optimizeOnlyOuterConcat);
+    patterns.insert<EliminateConcat>(&ctx, _log, _optimizeOnlyOuterConcat, invalidatedTilingLoops);
     patterns.insert<EliminateSameSiblingConcat>(&ctx, _log);
     patterns.insert<FuseMultipleConcatOpsAroundGatherDMA>(&ctx, _log);
     patterns.insert<AbsorbConcatIntoForOpAroundGatherDMA>(&ctx, _log);
 
     if (mlir::failed(mlir::applyPatternsGreedily(func, std::move(patterns), vpux::getDefaultGreedyRewriteConfig()))) {
         signalPassFailure();
+        return;
+    }
+    // Concat bypass allows producer and consumer tiles to interleave.
+    // Clear the standalone tiling loop ID from all operations sharing a recorded ID,
+    // including operations not directly changed by the concat bypass; retain coordinates when a VF ID remains.
+    // Leave other tiling groups and VF loop/tile IDs unchanged.
+    if (!invalidatedTilingLoops.empty()) {
+        func.walk([&](mlir::Operation* op) {
+            if (invalidatedTilingLoops.contains(op->getAttr(TILING_LOOP_INDEX_ATTR_NAME))) {
+                op->removeAttr(TILING_LOOP_INDEX_ATTR_NAME);
+                if (!op->hasAttr(VF_LOOP_INDEX_ATTR_NAME)) {
+                    op->removeAttr(LOOP_TILE_COORD);
+                }
+            }
+        });
     }
 }
 

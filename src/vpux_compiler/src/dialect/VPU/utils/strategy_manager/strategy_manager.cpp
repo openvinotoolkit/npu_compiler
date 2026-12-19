@@ -312,20 +312,6 @@ void StrategyManager::assignMultiClusterStrategy(bool enableMultiClusterForSWLay
                         return;
                     }
 
-                    if (auto groupQuantCorrectionOp =
-                                mlir::dyn_cast<VPU::GroupQuantCorrectionOp>(origOp.getOperation())) {
-                        auto outputType =
-                                mlir::cast<vpux::NDTypeInterface>(groupQuantCorrectionOp.getOutput().getType());
-                        auto outputChannels = outputType.getShape()[Dims4D::Act::C];
-                        // Makes compatible with DPU MatMul in case of VF
-                        if (outputChannels > VPU::NCEInvariant::VPU_DIMENSION_LIMIT &&
-                            groupQuantCorrectionOp.isOperationSplitOverKernelCompatible(
-                                    /*outputShape=*/ShapeRef(), /*offset=*/ShapeRef(), /*axis=*/ShapeRef())) {
-                            setLayerStrategy(VPU::MultiClusterStrategy::SplitOverKernel, origOp.getOperation());
-                            return;
-                        }
-                    }
-
                     // Non 4D Tensor or Tensor with larger batch size cannot be tiled properly.
                     // [E90039]MC support for Non 4D Tensor.
                     std::optional<VPU::MultiClusterStrategy> bestStrategy;
@@ -481,12 +467,7 @@ void StrategyManager::assignMultiClusterStrategy(bool enableMultiClusterForSWLay
                 .Case<NCEMatMulOp>([&](NCEMatMulOp origOp) {
                     // Choose SOK for MatMuls with GroupQuantCorrection users to increase VF opportunities.
                     // Otherwise choose SOG. TODO: Choose based on cost after E#126102
-                    auto outputType = mlir::cast<vpux::NDTypeInterface>(origOp.getOutput().getType());
-                    auto outputChannels = outputType.getShape()[DimsGroups5D::Act::C];
-                    // Choose SOK for MatMuls with GroupQuantCorrection users to increase VF opportunities.
-                    // Otherwise choose SOG. TODO: Choose based on cost after E#126102
-                    if (outputChannels > VPU::NCEInvariant::VPU_DIMENSION_LIMIT &&
-                        hasGroupQuantCorrectionUser(origOp.getOperation()) &&
+                    if (hasGroupQuantCorrectionUser(origOp.getOperation()) &&
                         origOp.isOperationSplitOverKernelCompatible(/*outputShape=*/ShapeRef(),
                                                                     /*offset=*/ShapeRef(),
                                                                     /*axis=*/ShapeRef())) {
@@ -512,6 +493,7 @@ void StrategyManager::assignMultiClusterStrategy(bool enableMultiClusterForSWLay
     };
 
     _func.walk(callback);
+    _costModel.printCostCacheStatistics("greedy MC assignment");
 }
 
 void StrategyManager::optimizeMulticlusterStrategy() {

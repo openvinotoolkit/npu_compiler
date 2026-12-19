@@ -41,6 +41,8 @@ struct TilingContextOptions {
             : type(type), enableSCFTiling(enableSCFTiling) {};
 };
 
+bool usesSCFTiling(mlir::Operation* operation, bool enableSCFTiling);
+
 // create and configure tiling context
 TilingContext createTilingContext(mlir::Operation* operation, const TilingContextOptions& options);
 }  // namespace VPU

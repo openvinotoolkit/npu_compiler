@@ -1014,3 +1014,71 @@ func.func @StridedTensorQuantSubViewPermuteDynamicNonZero(%arg0: memref<1x2x256x
 
     return %arg1 : memref<256x4351x1x1x!qElemTypeDynamic, {order = #NHWC}, @DDR>
 }
+
+// -----
+
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
+!SegmentedBuffer = !VPUIP.DistributedBuffer<
+    1x16x92x16xf16, #NHWC, @CMX_NN, {
+    mode = "SEGMENTED",
+    num_tiles = [1, 1, 3, 1],
+    num_clusters = 3 : i64,
+    uniform_distributed_segments,
+    compute_shapes = [[1, 16, 32, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+    compute_offsets = [[0, 0, 0, 0], [0, 0, 32, 0], [0, 0, 62, 0]],
+    memory_shapes = [[1, 16, 32, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+    memory_offsets = [[0, 0, 0, 0], [0, 0, 32, 0], [0, 0, 62, 0]]
+}>
+
+!SliceBuffer = !VPUIP.DistributedBuffer<
+    1x16x91x16xf16, {order = #NHWC, strides = [23552, 1, 256, 16]}, @CMX_NN, {
+    mode = "SEGMENTED",
+    num_tiles = [1, 1, 3, 1],
+    num_clusters = 3 : i64,
+    uniform_distributed_segments,
+    compute_shapes = [[1, 16, 31, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+    compute_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]],
+    memory_shapes = [[1, 16, 31, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+    memory_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]]
+}>
+
+!OverlappedBuffer = !VPUIP.DistributedBuffer<
+    1x16x91x16xf16, #NHWC, @CMX_NN, {
+    mode = "OVERLAPPED",
+    num_tiles = [1, 1, 3, 1],
+    num_clusters = 3 : i64,
+    uniform_distributed_segments,
+    compute_shapes = [[1, 16, 31, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+    compute_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]],
+    memory_shapes = [[1, 16, 31, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+    memory_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]]
+}>
+
+// The SubView with H offset 1 starts at local row 1 in cluster 0 and at local row 0 in clusters 1 and 2.
+// With per_cluster_offsets the shared byte offset is dropped and perClusterBufferOffset holds the per-cluster start
+// (subview offset + output memory offset - input memory offset): [0, 0, 1, 0], [0, 0, 0, 0], [0, 0, 0, 0].
+// Without it, the SubView byte offset of cluster 0 is shared by all clusters.
+
+// CHECK-LABEL: @SubViewSegmentedPerClusterOffsets
+func.func @SubViewSegmentedPerClusterOffsets() -> (!OverlappedBuffer, !OverlappedBuffer) {
+    %0 = VPURT.DeclareBuffer <CMX_NN> <2048> -> !SegmentedBuffer
+    %1 = VPURT.DeclareBuffer <CMX_NN> <100000> -> !OverlappedBuffer
+    %2 = VPURT.DeclareBuffer <CMX_NN> <200000> -> !OverlappedBuffer
+    %3 = VPUIP.SubView %0 [0, 0, 1, 0] [1, 16, 91, 16] {
+            explicit_output_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]],
+            explicit_output_shapes = [[1, 16, 31, 16], [1, 16, 30, 16], [1, 16, 30, 16]],
+            per_cluster_offsets} : !SegmentedBuffer to !SliceBuffer
+    %4 = VPUIP.NNDMA inputs(%3 : !SliceBuffer) outputs(%1 : !OverlappedBuffer) -> !OverlappedBuffer
+    %5 = VPUIP.SubView %0 [0, 0, 1, 0] [1, 16, 91, 16] {
+            explicit_output_offsets = [[0, 0, 0, 0], [0, 0, 31, 0], [0, 0, 61, 0]],
+            explicit_output_shapes = [[1, 16, 31, 16], [1, 16, 30, 16], [1, 16, 30, 16]]} : !SegmentedBuffer to !SliceBuffer
+    %6 = VPUIP.NNDMA inputs(%5 : !SliceBuffer) outputs(%2 : !OverlappedBuffer) -> !OverlappedBuffer
+    return %4, %6 : !OverlappedBuffer, !OverlappedBuffer
+
+    // CHECK-NOT:   VPUIP.SubView
+    // CHECK:       [[PER_CLUSTER:%.+]] = VPURT.DeclareBuffer <CMX_NN> <2048> {perClusterBufferOffset = {{\[\[0, 0, 1, 0\], \[0, 0, 0, 0\], \[0, 0, 0, 0\]\]}}}
+    // CHECK:       VPUIP.NNDMA inputs([[PER_CLUSTER]]
+    // CHECK:       [[SHARED:%.+]] = VPURT.DeclareBuffer <CMX_NN> <2560> -> !VPUIP.DistributedBuffer
+    // CHECK:       VPUIP.NNDMA inputs([[SHARED]]
+}

@@ -1012,7 +1012,8 @@ double getAnalyticalSpillingCostForSegmented(vpux::NDTypeInterface tensorType,
                                              double ddrBandwidth, int64_t numDMAPorts) {
     SmallVector<Shape> perClusterMemShapes{};
     if (distribution.getMemoryShapes().size() == 0) {
-        auto optionalPerClusterMemoryShapes = VPU::getPerClusterMemoryShapes(tensorType.getShape(), distribution);
+        auto optionalPerClusterMemoryShapes =
+                VPU::getPerClusterMemoryShapes(tensorType.getContext(), tensorType.getShape(), distribution);
         VPUX_THROW_UNLESS(optionalPerClusterMemoryShapes.has_value(),
                           "Cannot get per cluster memory shapes. Shape {0}, Unsupported distribution: {1}",
                           tensorType.getShape(), distribution);

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <cmath>
+
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "vpu_ov2_layer_test.hpp"
 
@@ -138,9 +140,125 @@ TEST_P(FuseNormalizeL2RMSTest, NPU6010_HW) {
     run(Platform::NPU6010);
 }
 
+// Exercise reciprocals that become subnormal when NormalizeL2 is lowered to f16 RMS.
+// Cover the generic kernel, including PSU_SWA hidden width 5120.
+enum class RMSRangeInput { MIXED, ORDINARY, BELOW_THRESHOLD, ABOVE_THRESHOLD };
+using RMSRangeRows = std::tuple<size_t, RMSRangeInput>;
+using NormalizeL2RMSRangeParams = std::tuple<size_t, bool, ov::op::EpsMode, RMSRangeRows, bool>;
+
+class FuseNormalizeL2RMSRangeTest :
+        public VpuOv2LayerTest,
+        public testing::WithParamInterface<NormalizeL2RMSRangeParams> {
+public:
+    static std::string getTestCaseName(testing::TestParamInfo<NormalizeL2RMSRangeParams> obj) {
+        const auto [width, runtimeGamma, epsMode, rowsAndInput, tinyEpsilon] = obj.param;
+        const auto [rows, inputKind] = rowsAndInput;
+        std::ostringstream result;
+        result << "TestKind" << ov::test::utils::testKind(__FILE__) << "_";
+        result << "Width=" << width << "_RuntimeGamma=" << runtimeGamma
+               << "_EpsMode=" << (epsMode == ov::op::EpsMode::ADD ? "ADD" : "MAX") << "_Rows=" << rows
+               << "_InputKind=" << static_cast<int>(inputKind) << "_TinyEpsilon=" << tinyEpsilon;
+        return result.str();
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& shapes) override {
+        inputs.clear();
+        const auto& parameters = function->get_parameters();
+        const auto width = shapes[0].back();
+        const auto inputKind = std::get<1>(std::get<3>(GetParam()));
+        ov::Tensor data(ov::element::f32, shapes[0]);
+        auto* values = data.data<float>();
+        for (size_t i = 0; i < data.get_size(); ++i) {
+            const auto rowKind = (i / width) % 3;
+            // Vary ordinary rows and interleave underflow and zero rows.
+            float magnitude = 0.5f + 0.125f * ((i * 7 + i / width) % 13);
+            if (inputKind == RMSRangeInput::MIXED) {
+                magnitude = rowKind == 0 ? magnitude : (rowKind == 1 ? 8192.0f : 0.0f);
+            } else if (inputKind == RMSRangeInput::BELOW_THRESHOLD || inputKind == RMSRangeInput::ABOVE_THRESHOLD) {
+                const float factor = inputKind == RMSRangeInput::BELOW_THRESHOLD ? 0.99f : 1.01f;
+                magnitude = factor * 16384.0f / std::sqrt(static_cast<float>(width));
+            }
+            values[i] = (i % 2 == 0 ? magnitude : -magnitude);
+        }
+        inputs.insert({parameters[0], data});
+        if (parameters.size() == 2) {
+            ov::Tensor gamma(ov::element::f32, shapes[1]);
+            auto* gammaValues = gamma.data<float>();
+            for (size_t i = 0; i < gamma.get_size(); ++i) {
+                gammaValues[i] = 2.0f + 0.25f * (i % 3);
+            }
+            inputs.insert({parameters[1], gamma});
+        }
+    }
+
+    void SetUp() override {
+        const auto [width, runtimeGamma, epsMode, rowsAndInput, tinyEpsilon] = GetParam();
+        const ov::Shape shape{1, 1, std::get<0>(rowsAndInput), width};
+        const ov::Shape gammaShape{width};
+        inType = ov::element::f32;
+        outType = ov::element::f16;
+        std::vector<ov::Shape> shapes{shape};
+        if (runtimeGamma) {
+            shapes.push_back(gammaShape);
+        }
+        init_input_shapes(ov::test::static_shapes_to_test_representation(shapes));
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        data->set_layout(ov::Layout{"NCHW"});
+        ov::ParameterVector parameters{data};
+        std::shared_ptr<ov::Node> gamma;
+        if (runtimeGamma) {
+            auto gammaParameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, gammaShape);
+            parameters.push_back(gammaParameter);
+            gamma = gammaParameter;
+        } else {
+            std::vector<float> values(width);
+            for (size_t i = 0; i < width; ++i) {
+                values[i] = 2.0f + 0.25f * (i % 3);
+            }
+            gamma = ov::op::v0::Constant::create(ov::element::f32, gammaShape, values);
+        }
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+        // PSU_SWA epsilon covers underflow; tiny epsilon exercises reciprocals above the f16 range on zero rows.
+        const float epsilon = tinyEpsilon ? 0x1p-34f : 0x1p-23f;
+        auto normalized = std::make_shared<ov::op::v0::NormalizeL2>(data, axes, epsilon, epsMode);
+        auto scaled = std::make_shared<ov::op::v1::Multiply>(normalized, gamma);
+        auto converted = std::make_shared<ov::op::v0::Convert>(scaled, ov::element::f16);
+        function = std::make_shared<ov::Model>(ov::OutputVector{converted}, parameters, "NormalizeL2RMSRange");
+        // All-zero output from a flushed reciprocal must fail, including width 5120.
+        abs_threshold = 0.001f;
+        rel_threshold = 0.01f;
+    }
+};
+
+TEST_P(FuseNormalizeL2RMSRangeTest, NPU4000_HW) {
+    setDefaultHardwareMode();
+    run(Platform::NPU4000);
+}
+
+TEST_P(FuseNormalizeL2RMSRangeTest, NPU5010_HW) {
+    setDefaultHardwareMode();
+    run(Platform::NPU5010);
+}
+
+TEST_P(FuseNormalizeL2RMSRangeTest, NPU5020_HW) {
+    setDefaultHardwareMode();
+    setBatchCompilerMode("unroll");
+    run(Platform::NPU5020);
+}
+
 namespace {
 const std::vector<ov::element::Type> l2_input_precisions = {ov::element::f32};
 const std::vector<ov::op::EpsMode> eps_modes = {ov::op::EpsMode::ADD, ov::op::EpsMode::MAX};
+
+INSTANTIATE_TEST_SUITE_P(smoke_FuseNormalizeL2RMSRange, FuseNormalizeL2RMSRangeTest,
+                         ::testing::Combine(::testing::Values(size_t{17}, size_t{2048}, size_t{5120}),
+                                            ::testing::Bool(), ::testing::ValuesIn(eps_modes),
+                                            ::testing::Values(RMSRangeRows{9, RMSRangeInput::MIXED},
+                                                              RMSRangeRows{1, RMSRangeInput::ORDINARY},
+                                                              RMSRangeRows{1, RMSRangeInput::BELOW_THRESHOLD},
+                                                              RMSRangeRows{1, RMSRangeInput::ABOVE_THRESHOLD}),
+                                            ::testing::Bool()),
+                         FuseNormalizeL2RMSRangeTest::getTestCaseName);
 
 const IODescriptions<ov::Shape> l2_input_shapes_basic = {IODescription<ov::Shape>{{1, 1, 1, 256}, {"NCHW"}}};
 const IODescriptions<ov::Shape> l2_input_shapes = {{{64}, {"C"}},        {{128}, {"C"}},     {{256}, {"C"}},

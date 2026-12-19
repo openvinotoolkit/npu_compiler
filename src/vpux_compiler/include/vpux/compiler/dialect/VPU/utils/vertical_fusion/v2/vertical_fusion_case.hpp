@@ -78,7 +78,7 @@ public:
     /*
      Check if VF case has been initialized with scheduling
     */
-    bool isInitialized();
+    bool isInitialized() const;
 
     /*
      Get VF config
@@ -89,6 +89,11 @@ public:
      Get selected VF scheduling scenario
     */
     std::optional<VFScenario> getScenario() const;
+
+    /*
+     Check whether the selected scheduling implements IVFPipelinedScheduling, not just whether the config is eligible
+    */
+    bool isPipelinedScenario() const;
 
     /*
      Generate VF tiling

@@ -6,7 +6,7 @@
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vf_pattern_matcher.hpp"
 
 #include "vpux/compiler/dialect/VPU/utils/cost_model/layer_vpunn_cost.hpp"
-#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/patterns/dynamic_dequant_conv_vf_pattern.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/patterns/dynamic_dequant_conv_accumulation_vf_pattern.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/patterns/sdpa_matmul_vf_pattern.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/patterns/sdpa_vf_pattern.hpp"
 
@@ -50,7 +50,7 @@ VPU::VerticalFusionOp VFPattern::getUniqUser(VPU::VerticalFusionOp vfOp) const {
 }
 
 VPU::VFPatternMatcher::VFPatternMatcher(VFMergeCostMode costMode, Logger log): _costMode(costMode), _log(log) {
-    addPattern(std::make_unique<DynamicDequantConvVFPattern>());
+    addPattern(std::make_unique<DynamicDequantConvAccumulationVFPattern>());
     addPattern(std::make_unique<SDPAMatMulVFPattern>());
     addPattern(std::make_unique<SDPAVFPattern>());
 }

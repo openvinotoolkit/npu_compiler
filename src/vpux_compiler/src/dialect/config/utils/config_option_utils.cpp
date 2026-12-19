@@ -29,6 +29,11 @@ mlir::func::FuncOp config::getOwningFuncOp(mlir::Operation* operation) {
     return func;
 }
 
+// Optimization Level
+int64_t config::getOptimizationLevel(mlir::Operation* op) {
+    return config::getConstraint<int64_t>(op, OPTIMIZATION_LEVEL);
+}
+
 // Adaptive Stripping
 bool config::hasEnableAdaptiveStripping(mlir::ModuleOp module) {
     return config::tryGetBoolPassOption(module, ENABLE_ADAPTIVE_STRIPPING).value_or(false);

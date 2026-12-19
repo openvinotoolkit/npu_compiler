@@ -1534,14 +1534,15 @@ mlir::LogicalResult AttentionOpConverter<AttentionOp>::matchAndRewrite(
         auto seqLenKReshape = reshapeTo4D(origOp.getSeqLenK(), "reshape_seqLenK");
         auto kScaleReshape = reshapeTo4D(origOp.getKScale(), "reshape_kScale");
         auto vScaleReshape = reshapeTo4D(origOp.getVScale(), "reshape_vScale");
+        auto querySeqLenReshape = reshapeTo4D(origOp.getQuerySeqLen(), "reshape_querySeqLen");
         auto pastKReshape = reshapeTo4D(origOp.getPastK(), "reshape_pastK");
         auto pastVReshape = reshapeTo4D(origOp.getPastV(), "reshape_pastV");
 
         auto newAttentionOp = AttentionOp::create(
                 rewriter, origOp->getLoc(), inQReshape, inKReshape, inVReshape, pastKReshape, pastVReshape, maskReshape,
                 scaleReshape, sinkReshape, biasReshape, seqLenKReshape, kScaleReshape, vScaleReshape,
-                origOp.getPadSizeSAttr(), origOp.getLocalWindowSizeAttr(), origOp.getSmoothSoftmaxAttr(),
-                origOp.getSlidingWindowCacheAttr(), origOp.getVTransposedAttr());
+                querySeqLenReshape, origOp.getPadSizeSAttr(), origOp.getLocalWindowSizeAttr(),
+                origOp.getSmoothSoftmaxAttr(), origOp.getSlidingWindowCacheAttr(), origOp.getVTransposedAttr());
 
         SmallVector<mlir::Value> newResults{reshapeBack(newAttentionOp.getOutput(), origOp.getOutput(), "reshape_out")};
         if (newAttentionOp.getPresentK() != nullptr) {
@@ -4398,6 +4399,12 @@ void ConvertShapeTo4DPass::safeRunOnFunc() {
         if (op.getPastV()) {
             const auto pastVRank = mlir::cast<vpux::NDTypeInterface>(op.getPastV().getType()).getRank();
             if (pastVRank != TARGET_TENSOR_DIM) {
+                return false;
+            }
+        }
+        if (op.getQuerySeqLen()) {
+            const auto querySeqLenRank = mlir::cast<vpux::NDTypeInterface>(op.getQuerySeqLen().getType()).getRank();
+            if (querySeqLenRank != TARGET_TENSOR_DIM) {
                 return false;
             }
         }

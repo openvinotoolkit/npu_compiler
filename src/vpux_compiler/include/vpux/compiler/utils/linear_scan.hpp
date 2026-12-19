@@ -53,6 +53,7 @@ template <class LiveRange, class Handler>
 class LinearScan final {
 public:
     using Direction = Partitioner::Direction;
+    using Range = Partitioner::Range;
     using LiveRangeVector = SmallVector<LiveRange>;
     using LiveRangeIter = typename LiveRangeVector::iterator;
     using ReservedAddressAndSizeVector = ArrayRef<std::pair<vpux::AddressType, vpux::AddressType>>;
@@ -91,6 +92,27 @@ public:
     /// @return true if all ranges allocated successfully, false otherwise and no changes are made
     template <class LiveRanges>
     bool alloc(const LiveRanges& newLiveRanges, bool allowSpills = true, Direction dir = Direction::Up) {
+        return allocInRange(newLiveRanges, _partitioner.wholeRange(), allowSpills, dir);
+    }
+
+    /// Allocate memory for new live ranges inside the given address window only.
+    /// Every allocated range satisfies window.begin <= addr && addr + size <= window.end.
+    /// Used to steer buffers into a dedicated part of the memory, e.g. a bank of a
+    /// double-buffered pool. Only the portion of each free gap which falls inside the
+    /// window is usable, and only ranges overlapping the window are considered for
+    /// spilling - spilling outside of it would not free any usable space.
+    /// A fixed-allocation live range whose predefined address lies outside the window
+    /// makes the whole allocation fail.
+    /// @param newLiveRanges Collection of live ranges to allocate memory for
+    /// @param window Address window [begin, end) the new ranges must be placed in
+    /// @param allowSpills If true, allows spilling of existing ranges when space is insufficient; if false, allocation
+    /// fails when out of space
+    /// @param dir Allocation direction: Direction::Up allocates from low to high addresses, Direction::Down from high
+    /// to low
+    /// @return true if all ranges allocated successfully, false otherwise and no changes are made
+    template <class LiveRanges>
+    bool allocInRange(const LiveRanges& newLiveRanges, Range window, bool allowSpills = true,
+                      Direction dir = Direction::Up) {
         AllocationGuard guard(_partitioner);
         SmallVector<std::pair<LiveRange, AddressType>> pendingAllocations;
 
@@ -100,7 +122,7 @@ public:
                 continue;
             }
 
-            if (!allocFixedRange(newRange, allowSpills, guard)) {
+            if (!allocFixedRange(newRange, window, allowSpills, guard)) {
                 return false;
             }
 
@@ -115,7 +137,7 @@ public:
             }
 
             AddressType addr = InvalidAddress;
-            if (!allocDynamicRange(newRange, allowSpills, dir, guard, addr)) {
+            if (!allocDynamicRange(newRange, window, allowSpills, dir, guard, addr)) {
                 return false;
             }
 
@@ -195,6 +217,22 @@ public:
     template <class LiveRanges>
     bool allocWithExcludedRegion(ReservedAddressAndSizeVector excludedRanges, const LiveRanges& newLiveRanges,
                                  bool allowSpills = true, Direction dir = Direction::Up) {
+        return allocInRangeWithExcludedRegion(excludedRanges, newLiveRanges, _partitioner.wholeRange(), allowSpills,
+                                              dir);
+    }
+
+    /// Allocates live ranges inside the given address window while excluding certain memory regions.
+    /// Combines allocInRange() and allocWithExcludedRegion(): the new ranges are placed inside
+    /// the window, avoiding the temporarily excluded regions.
+    /// @param excludedRanges Vector of (address, size) pairs to temporarily exclude
+    /// @param newLiveRanges Collection of live ranges to allocate
+    /// @param window Address window [begin, end) the new ranges must be placed in
+    /// @param allowSpills If true, allows spilling of existing ranges
+    /// @param dir Allocation direction (Up or Down)
+    /// @return true if all ranges allocated successfully, false otherwise and no changes are made
+    template <class LiveRanges>
+    bool allocInRangeWithExcludedRegion(ReservedAddressAndSizeVector excludedRanges, const LiveRanges& newLiveRanges,
+                                        Range window, bool allowSpills = true, Direction dir = Direction::Up) {
         SmallVector<std::pair<vpux::AddressType, vpux::AddressType>> tempAlloc;
 
         for (const auto& [rangeAddr, rangeSize] : excludedRanges) {
@@ -202,7 +240,7 @@ public:
             tempAlloc.push_back({rangeAddr, rangeSize});
         }
 
-        bool allocSuccess = alloc(newLiveRanges, allowSpills, dir);
+        bool allocSuccess = allocInRange(newLiveRanges, window, allowSpills, dir);
 
         for (const auto& [address, size] : tempAlloc) {
             _partitioner.free(address, size);
@@ -294,6 +332,11 @@ public:
         return alloc<std::initializer_list<LiveRange>>(newLiveRanges, allowSpills, dir);
     }
 
+    bool allocInRange(std::initializer_list<LiveRange> newLiveRanges, Range window, bool allowSpills = true,
+                      Direction dir = Direction::Up) {
+        return allocInRange<std::initializer_list<LiveRange>>(newLiveRanges, window, allowSpills, dir);
+    }
+
     vpux::AddressType allocWithReservedSpace(std::initializer_list<LiveRange> newLiveRanges,
                                              vpux::AddressType reservedSpaceSize, vpux::AddressType baseAlignment,
                                              bool allowSpills = true, Direction dir = Direction::Up) {
@@ -306,6 +349,13 @@ public:
                                  Direction dir = Direction::Up) {
         return allocWithExcludedRegion<std::initializer_list<LiveRange>>(excludedRanges, newLiveRanges, allowSpills,
                                                                          dir);
+    }
+
+    bool allocInRangeWithExcludedRegion(ReservedAddressAndSizeVector excludedRanges,
+                                        std::initializer_list<LiveRange> newLiveRanges, Range window,
+                                        bool allowSpills = true, Direction dir = Direction::Up) {
+        return allocInRangeWithExcludedRegion<std::initializer_list<LiveRange>>(excludedRanges, newLiveRanges, window,
+                                                                                allowSpills, dir);
     }
 
     bool canAlloc(std::initializer_list<LiveRange> newLiveRanges, Direction dir = Direction::Up) {
@@ -499,15 +549,21 @@ private:
 
     /// Allocates a live range at a fixed address with optional spilling.
     /// @param newRange The live range to allocate (must be fixed allocation)
+    /// @param window Address window the range must fall into; allocation fails if it does not
     /// @param allowSpills If true, allows spilling of conflicting ranges
     /// @param guard AllocationGuard to track this allocation
     /// @return true if allocation successful, false otherwise
-    bool allocFixedRange(const LiveRange& newRange, bool allowSpills, AllocationGuard& guard) {
+    bool allocFixedRange(const LiveRange& newRange, Range window, bool allowSpills, AllocationGuard& guard) {
         assert(_handler.isFixedAlloc(newRange));
 
         const auto newRangeAddr = _handler.getAddress(newRange);
         const auto newRangeSize = _handler.getSize(newRange);
         assert(newRangeAddr != InvalidAddress);
+
+        // The address is chosen by the client, so it can only be accepted or rejected
+        if (newRangeAddr < window.begin || (newRangeAddr + newRangeSize) > window.end) {
+            return false;
+        }
 
         const auto canAlloc = [this, newRangeAddr, newRangeSize]() {
             for (const auto& prevRange : _liveRanges) {
@@ -533,7 +589,7 @@ private:
                 return false;
             }
 
-            const auto spillCandidate = getSpillCandidate();
+            const auto spillCandidate = getSpillCandidate(window);
 
             if (!spillCandidate.has_value()) {
                 return false;
@@ -554,13 +610,14 @@ private:
 
     /// Allocates a live range at a dynamic address with optional spilling.
     /// @param newRange The live range to allocate (must not be fixed allocation)
+    /// @param window Address window [begin, end) the range is placed in
     /// @param allowSpills If true, allows spilling of conflicting ranges
     /// @param dir Allocation direction (Up or Down)
     /// @param guard AllocationGuard to track this allocation
     /// @param outAddr [out] The allocated address if successful
     /// @return true if allocation successful, false otherwise
-    bool allocDynamicRange(const LiveRange& newRange, bool allowSpills, Direction dir, AllocationGuard& guard,
-                           AddressType& outAddr) {
+    bool allocDynamicRange(const LiveRange& newRange, Range window, bool allowSpills, Direction dir,
+                           AllocationGuard& guard, AddressType& outAddr) {
         assert(!_handler.isFixedAlloc(newRange));
 
         const auto newRangeSize = _handler.getSize(newRange);
@@ -571,7 +628,7 @@ private:
         LiveRangeVector spillCandidates;
 
         for (;;) {
-            newRangeAddr = _partitioner.alloc(newRangeSize, newRangeAlignment, dir);
+            newRangeAddr = _partitioner.allocInRange(newRangeSize, window, newRangeAlignment, dir);
 
             if (newRangeAddr != InvalidAddress) {
                 break;
@@ -581,7 +638,7 @@ private:
                 return false;
             }
 
-            const auto spillCandidate = getSpillCandidate();
+            const auto spillCandidate = getSpillCandidate(window);
 
             if (!spillCandidate.has_value()) {
                 return false;
@@ -617,13 +674,27 @@ private:
         _liveRanges.pop_back();
     }
 
-    /// Find and remove the live range with lowest spill weight.
+    /// Find and remove the live range with lowest spill weight among the ones which
+    /// overlap the given window. Ranges outside of it are skipped - freeing them would
+    /// not make any space available inside the window.
+    /// @param window Address window the candidate must overlap
     /// @return Selected spill candidate, or std::nullopt if none available
-    std::optional<LiveRange> getSpillCandidate() {
-        const auto it = std::min_element(_liveRanges.begin(), _liveRanges.end(),
-                                         [this](const LiveRange& r1, const LiveRange& r2) {
-                                             return _handler.getSpillWeight(r1) < _handler.getSpillWeight(r2);
-                                         });
+    std::optional<LiveRange> getSpillCandidate(Range window) {
+        const auto overlapsWindow = [this, window](const LiveRange& range) {
+            const auto addr = _handler.getAddress(range);
+            const auto size = _handler.getSize(range);
+            return addr < window.end && (addr + size) > window.begin;
+        };
+
+        auto it = _liveRanges.end();
+        for (auto candidateIt = _liveRanges.begin(); candidateIt != _liveRanges.end(); ++candidateIt) {
+            if (!overlapsWindow(*candidateIt)) {
+                continue;
+            }
+            if (it == _liveRanges.end() || _handler.getSpillWeight(*candidateIt) < _handler.getSpillWeight(*it)) {
+                it = candidateIt;
+            }
+        }
 
         if (it == _liveRanges.end()) {
             return std::nullopt;

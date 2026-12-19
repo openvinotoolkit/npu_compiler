@@ -67,6 +67,11 @@ public:
                                mlir::Operation* excludedOperation = nullptr) const;
 
     /*
+      Calculate the size of partial results of reduction-tiled outputs which stay in CMX across all tiles
+    */
+    Byte getReductionAccumulatorSize(VFConfig& config, const TilingOperationStorage::UPtr& tilingInfo) const;
+
+    /*
       Check if the VF can support shared weights
     */
     virtual bool isSharedWeightsSupported(VFConfig& config) const;

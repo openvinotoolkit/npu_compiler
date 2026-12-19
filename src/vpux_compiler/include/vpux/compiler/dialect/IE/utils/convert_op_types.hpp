@@ -25,15 +25,18 @@ void setupConvertPrecision(mlir::TypeConverter& typeConverter, FuncRef<mlir::Typ
 // by the caller.
 using PreserveArgTypeCb = std::function<mlir::Type(mlir::func::FuncOp, unsigned)>;
 using PreserveOperandCb = std::function<bool(mlir::Operation*, unsigned)>;
+using PreserveResultTypeCb = std::function<mlir::Type(mlir::Operation*, unsigned)>;
 
 mlir::LogicalResult runConvertPrecision(mlir::ModuleOp module, mlir::TypeConverter& typeConverter,
                                         mlir::ConversionTarget& target, Logger& log,
                                         PreserveArgTypeCb getPreserveArgType = nullptr,
-                                        PreserveOperandCb shouldPreserveOperand = nullptr);
+                                        PreserveOperandCb shouldPreserveOperand = nullptr,
+                                        PreserveResultTypeCb getPreserveResultType = nullptr);
 mlir::LogicalResult runConvertOpTypes(mlir::ModuleOp module, mlir::TypeConverter& typeConverter,
                                       mlir::ConversionTarget& target, Logger& log,
                                       PreserveArgTypeCb getPreserveArgType = nullptr,
-                                      PreserveOperandCb shouldPreserveOperand = nullptr);
+                                      PreserveOperandCb shouldPreserveOperand = nullptr,
+                                      PreserveResultTypeCb getPreserveResultType = nullptr);
 
 }  // namespace IE
 }  // namespace vpux

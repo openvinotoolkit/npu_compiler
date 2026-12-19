@@ -23,6 +23,7 @@
 #include "vpux/compiler/dialect/VPU/utils/nce_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/se_roll_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/sparsity_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/tiling_algorithm/tiling_context.hpp"
 #include "vpux/compiler/dialect/VPUIP/interfaces/dpu_tiler.hpp"
 #include "vpux/compiler/dialect/VPUIP/utils/utils.hpp"
 #include "vpux/compiler/dialect/config/IR/utils.hpp"
@@ -33,6 +34,8 @@
 #include "vpux/utils/core/error.hpp"
 #include "vpux/utils/core/numeric.hpp"
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/TypeSwitch.h>
 #include <mlir/IR/IRMapping.h>
 
@@ -40,6 +43,128 @@
 
 namespace vpux {
 namespace VPU {
+
+namespace {
+
+// Repeated tiling of the same axis needs a unique index for each (existing index, new index) pair.
+// Existing refers to earlier tiling stages; new refers to the current tiling stage, not a different axis.
+// Cantor pairing avoids needing the new tile count: (2, 0), (2, 1), (2, 2) map to 3, 7, 12.
+// These indices are grouping labels, not offsets or execution order. Gaps are allowed:
+// the tiling loop builder groups equal coordinates and keeps first-appearance order in the IR.
+int64_t combineNestedTileIndices(int64_t existingIndex, int64_t newIndex) {
+    const auto sum = checked_cast<uint64_t>(existingIndex) + checked_cast<uint64_t>(newIndex);
+    VPUX_THROW_WHEN(sum > checked_cast<uint64_t>(std::numeric_limits<int64_t>::max() / (sum + 1)),
+                    "Nested tile coordinate is too large to flatten");
+    const auto combined = sum * (sum + 1) / 2 + checked_cast<uint64_t>(newIndex);
+    VPUX_THROW_WHEN(combined > checked_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+                    "Nested tile coordinate is too large to flatten");
+    return checked_cast<int64_t>(combined);
+}
+
+// Preserve coordinates from earlier tiling stages when tiling again within the same loop group.
+// Keep distinct axes separately: existing {C: 2} and new {H: 1} produce {C: 2, H: 1}.
+// For repeated axes, use Cantor pairing: existing C index 2 and new C index 1 produce C label 7, not 2 + 1.
+// Store the resulting axis/index pairs in increasing axis order.
+TileCoordinate composeTileCoordinates(TileCoordinateAttr existingCoordinate, TileCoordinate newCoordinate) {
+    if (existingCoordinate == nullptr) {
+        return newCoordinate;
+    }
+
+    const auto existingAxes = existingCoordinate.getAs<mlir::DenseI64ArrayAttr>("axes");
+    const auto existingIndices = existingCoordinate.getAs<mlir::DenseI64ArrayAttr>("indices");
+    VPUX_THROW_UNLESS(
+            existingAxes != nullptr && existingIndices != nullptr && existingAxes.size() == existingIndices.size(),
+            "Malformed existing tile coordinate");
+
+    TileCoordinate result;
+    for (const auto [axis, index] : llvm::zip_equal(existingAxes.asArrayRef(), existingIndices.asArrayRef())) {
+        result.values.emplace_back(Dim(axis), index);
+    }
+    for (const auto& [axis, index] : newCoordinate.values) {
+        const auto existingAxis = llvm::find_if(result.values, [tileAxis = axis](const auto& value) {
+            return value.first == tileAxis;
+        });
+        if (existingAxis == result.values.end()) {
+            result.values.emplace_back(axis, index);
+        } else {
+            existingAxis->second = combineNestedTileIndices(existingAxis->second, index);
+        }
+    }
+    llvm::sort(result.values, [](const auto& lhs, const auto& rhs) {
+        return lhs.first.ind() < rhs.first.ind();
+    });
+    return result;
+}
+
+}  // namespace
+
+// Operations with the same tiling loop ID must use the same rule for numbering tiles.
+// For example, splitting C tile 0 into two tiles gives labels 0 and 2 using Cantor pairing.
+// Another operation in that loop may still have C label 2 and no further tiling on C.
+// Without this update, the loop builder would treat both operations labeled 2 as computing the same tile.
+// Pair the unchanged operation's old label with 0: (2, 0) becomes 3, so the labels no longer match.
+void normalizeRetainedTileCoordinates(mlir::Operation* funcOp, bool enableSCFTiling) {
+    llvm::DenseMap<mlir::Attribute, llvm::SmallDenseSet<int64_t>> nestedAxesByLoop;
+    // First, find which axes will be split again by general tiling in each tiling loop.
+    // SCF tiling does not pair tile labels, so SCF operations do not add axes here.
+    // Read all tiling strategies before the tiling rewrite removes them.
+    funcOp->walk([&](VPU::TilingBuilderOpInterface op) {
+        const auto loopIndex = op->getAttr(TILING_LOOP_INDEX_ATTR_NAME);
+        const auto coordinate = getLoopAttributes(op).loopTileCoord;
+        const auto strategyAttr = op->getAttrOfType<mlir::ArrayAttr>(tilingStrategy);
+        if (loopIndex == nullptr || coordinate == nullptr || strategyAttr == nullptr ||
+            op->hasAttr(VF_LOOP_INDEX_ATTR_NAME) || usesSCFTiling(op.getOperation(), enableSCFTiling)) {
+            return;
+        }
+        const auto strategy = parseIntArrayAttr<int64_t>(strategyAttr);
+        const auto axes = coordinate.getAs<mlir::DenseI64ArrayAttr>("axes");
+        VPUX_THROW_UNLESS(axes != nullptr, "Malformed existing tile coordinate");
+        for (const auto axis : axes.asArrayRef()) {
+            VPUX_THROW_UNLESS(axis >= 0 && checked_cast<size_t>(axis) < strategy.size(),
+                              "Tile coordinate axis is outside the tiling strategy");
+            if (strategy[axis] > 1) {
+                nestedAxesByLoop[loopIndex].insert(axis);
+            }
+        }
+    });
+
+    if (nestedAxesByLoop.empty()) {
+        return;
+    }
+
+    // Next, update operations in those loops that do not split an affected axis.
+    // This includes SCF operations, operations with no tiling strategy, all tile counts equal to 1,
+    // or tiling only on other axes.
+    // Pair each affected axis's old label with 0; leave other axes and VF operations unchanged.
+    // General-tiling operations that split an affected axis keep the old label here; the rewrite pairs it with each new
+    // index.
+    funcOp->walk([&](mlir::Operation* op) {
+        const auto loop = nestedAxesByLoop.find(op->getAttr(TILING_LOOP_INDEX_ATTR_NAME));
+        const auto coordinate = getLoopAttributes(op).loopTileCoord;
+        if (loop == nestedAxesByLoop.end() || coordinate == nullptr || op->hasAttr(VF_LOOP_INDEX_ATTR_NAME)) {
+            return;
+        }
+        const auto strategyAttr = op->getAttrOfType<mlir::ArrayAttr>(tilingStrategy);
+        const auto strategy =
+                strategyAttr == nullptr ? SmallVector<int64_t>{} : parseIntArrayAttr<int64_t>(strategyAttr);
+        const auto usesGeneralTiling = strategyAttr != nullptr && mlir::isa<VPU::TilingBuilderOpInterface>(op) &&
+                                       !usesSCFTiling(op, enableSCFTiling);
+        const auto axes = coordinate.getAs<mlir::DenseI64ArrayAttr>("axes");
+        VPUX_THROW_UNLESS(axes != nullptr, "Malformed existing tile coordinate");
+        TileCoordinate unsplitCoordinate;
+        for (const auto axis : axes.asArrayRef()) {
+            const auto splitsAxis = usesGeneralTiling && axis >= 0 && checked_cast<size_t>(axis) < strategy.size() &&
+                                    strategy[axis] > 1;
+            if (loop->second.contains(axis) && !splitsAxis) {
+                unsplitCoordinate.values.emplace_back(Dim(axis), 0);
+            }
+        }
+        if (!unsplitCoordinate.values.empty()) {
+            op->setAttr(LOOP_TILE_COORD,
+                        getTileCoordinateAttr(op->getContext(), composeTileCoordinates(coordinate, unsplitCoordinate)));
+        }
+    });
+}
 
 mlir::FailureOr<OutputTiling> getLayerTilingStrategy(VPU::TilingBuilderOpInterface origOp, bool enablePrefetchTiling,
                                                      TilingMode& mode, Logger log) {
@@ -187,6 +312,7 @@ mlir::LogicalResult applyTileStrategy(VPU::TilingBuilderOpInterface origOp, cons
     auto resultTileValues = SmallVector<SmallVector<mlir::Value>>(results.size());
     auto resultTileOffsets = SmallVector<SmallVector<Shape>>(results.size());
     const auto tileCoordinates = getTileCoordinates(tiles);
+    const auto existingTileCoordinate = getLoopAttributes(origOp).loopTileCoord;
     for (const auto& [tileIndex, mainOutputTile] : tiles | indexed) {
         auto tiledResults = reifyTiles(origOp, mainOutputTile, rewriter, log);
         const auto outputTiling = origOp.getOutputTiling(mainOutputTile, log);
@@ -212,8 +338,9 @@ mlir::LogicalResult applyTileStrategy(VPU::TilingBuilderOpInterface origOp, cons
                 auto* tiledOp = tiledResult.getDefiningOp();
                 copyLoopAttributes(origOp, tiledOp);
                 if (tiledOp->hasAttr(TILING_LOOP_INDEX_ATTR_NAME) || tiledOp->hasAttr(VF_LOOP_INDEX_ATTR_NAME)) {
-                    tiledOp->setAttr(LOOP_TILE_COORD,
-                                     getTileCoordinateAttr(origOp->getContext(), tileCoordinates[tileIndex]));
+                    const auto tileCoordinate =
+                            composeTileCoordinates(existingTileCoordinate, tileCoordinates[tileIndex]);
+                    tiledOp->setAttr(LOOP_TILE_COORD, getTileCoordinateAttr(origOp->getContext(), tileCoordinate));
                 }
             }
 

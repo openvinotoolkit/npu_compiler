@@ -52,8 +52,9 @@ protected:
     }
 
     OpAllocationInfo computeOp(size_t opIdx, const SmallVector<mlir::Value>& inBufs,
-                               const SmallVector<mlir::Value>& outBufs) {
-        VPURT::TaskQueueType qt{config::ExecutorKind::DPU, 0};
+                               const SmallVector<mlir::Value>& outBufs,
+                               config::ExecutorKind executor = config::ExecutorKind::DPU) {
+        VPURT::TaskQueueType qt{executor, 0};
         return OpAllocationInfo(opIdx, qt, inBufs, outBufs, AllocationType::COMPUTE);
     }
 
@@ -67,6 +68,13 @@ protected:
                              const SmallVector<mlir::Value>& outBufs) {
         VPURT::TaskQueueType qt{config::ExecutorKind::DMA_NN, 0};
         return OpAllocationInfo(opIdx, qt, inBufs, outBufs, AllocationType::DATA_OUT);
+    }
+
+    // CMX-to-CMX copy: runs on a DMA queue like DATA_IN/DATA_OUT, but feeds a compute op.
+    OpAllocationInfo dataUpdate(size_t opIdx, const SmallVector<mlir::Value>& inBufs,
+                                const SmallVector<mlir::Value>& outBufs) {
+        VPURT::TaskQueueType qt{config::ExecutorKind::DMA_NN, 0};
+        return OpAllocationInfo(opIdx, qt, inBufs, outBufs, AllocationType::DATA_UPDATE);
     }
 
     ComputeRegion makeVfRegion(std::vector<LoopBody> bodies) {
@@ -419,6 +427,9 @@ TEST_F(MLIR_VFAllocateLinear, PersistentThatCrowdsVolatilePeakDowngradesToTempor
     EXPECT_EQ(result.spilledBuffers.front(), in);
     EXPECT_EQ(result.sharedExternalBuffers.count(weightA), 1u);
     EXPECT_EQ(result.sharedExternalBuffers.count(in), 0u);
+    EXPECT_EQ(result.stats.persistentCandidates, 4u);
+    EXPECT_EQ(result.stats.persistentInitiallyAdmitted, 2u);
+    EXPECT_EQ(result.stats.persistentRetained, 1u);
 
     // Retroactive alloc of `in` at its original persistent slot (persistentFloor
     // before eviction = 8704 - 6656 = 2048) is spliced into op0's schedule
@@ -1290,6 +1301,9 @@ TEST_F(MLIR_VFAllocateLinear, PrefetchOfNextComputeInputsAvoidsCurrentComputeRan
     ASSERT_TRUE(result.feasible);
     ASSERT_EQ(result.iterationSchedule.size(), 7u);
     EXPECT_TRUE(result.spilledBuffers.empty());
+    EXPECT_EQ(result.stats.intraIterPrefetchCandidates, 2u);
+    EXPECT_EQ(result.stats.intraIterPrefetched, 2u);
+    EXPECT_EQ(result.stats.intraIterPrefetchCancelled, 0u);
 
     const auto in0aRange = getBufferAssignedRange(result, classifier, in0a);
     const auto in0bRange = getBufferAssignedRange(result, classifier, in0b);
@@ -1326,6 +1340,8 @@ TEST_F(MLIR_VFAllocateLinear, PrefetchOfNextComputeInputsAvoidsCurrentComputeRan
     VfSchedStrategyDescriptor noPrefetchParams;
     const auto noPrefetch = VfAllocateLinear(region, classifier, memoryLimit, noPrefetchParams).performAllocation();
     ASSERT_TRUE(noPrefetch.feasible);
+    EXPECT_EQ(noPrefetch.stats.intraIterPrefetchCandidates, 0u);
+    EXPECT_EQ(noPrefetch.stats.intraIterPrefetched, 0u);
     const auto refIn0aRange = getBufferAssignedRange(noPrefetch, classifier, in0a);
     const auto refIn0cRange = getBufferAssignedRange(noPrefetch, classifier, in0c);
     ASSERT_TRUE(refIn0aRange.has_value());
@@ -1424,6 +1440,9 @@ TEST_F(MLIR_VFAllocateLinear, PartialPrefetchWhenNotAllNextComputeInputsFit) {
     ASSERT_TRUE(result.feasible);
     ASSERT_EQ(result.iterationSchedule.size(), 7u);
     EXPECT_TRUE(result.spilledBuffers.empty());
+    EXPECT_EQ(result.stats.intraIterPrefetchCandidates, 2u);
+    EXPECT_EQ(result.stats.intraIterPrefetched, 1u);
+    EXPECT_EQ(result.stats.intraIterPrefetchCancelled, 0u);
 
     const auto in0aRange = getBufferAssignedRange(result, classifier, in0a);
     const auto in0bRange = getBufferAssignedRange(result, classifier, in0b);
@@ -1509,6 +1528,9 @@ TEST_F(MLIR_VFAllocateLinear, PendingPrefetchIsCancelledBeforeSpillingLiveBuffer
     // picked as one.
     ASSERT_EQ(result.spilledBuffers.size(), 1u);
     EXPECT_EQ(result.spilledBuffers.front(), mid0);
+    EXPECT_EQ(result.stats.intraIterPrefetchCandidates, 2u);
+    EXPECT_EQ(result.stats.intraIterPrefetched, 0u);
+    EXPECT_EQ(result.stats.intraIterPrefetchCancelled, 1u);
 
     // Both buffers end up allocated at their own DATA_IN positions: in0c because
     // it never fit next to OP2's buffers, in0d because its prefetch was cancelled.
@@ -1516,4 +1538,802 @@ TEST_F(MLIR_VFAllocateLinear, PendingPrefetchIsCancelledBeforeSpillingLiveBuffer
     EXPECT_EQ(getBufferAllocEntryPos(result, in0d), std::optional<size_t>(4u));
 
     EXPECT_LE(result.peakUsedBytes, memoryLimit);
+}
+
+// ---------------------------------------------------------------------------
+// SeparateDpuAndShvDoubleBuffering: the volatile space is split into two pools
+// per executor. New input working sets alternate pools; output-only consumers
+// stay in the same allocation epoch.
+//
+// Template body (sizes in bytes):
+//   op0 DATA_IN            -> dmaIn(256)
+//   op1 DPU  dmaIn         -> dpuOut(512)     DPU op #0 -> DPU pool 0 (dmaIn + dpuOut)
+//   op2 SHV  dpuOut        -> shvOut(1024)    SHV op #0 -> SHV pool 0 (shvOut only,
+//                                                         dpuOut stays in DPU pool 0)
+//   op3 SHV  shvOut        -> shvOut2(64)     same SHV epoch (shvOut + shvOut2)
+//   op4 DATA_OUT shvOut2   -> {}
+//
+// Unused pools are laid out after the two active pools.
+// ---------------------------------------------------------------------------
+TEST_F(MLIR_VFAllocateLinear, SeparateDpuShvDoubleBufferingPlacesBuffersInPingPongPools) {
+    auto dmaSource = createBuffer(2048);
+
+    auto makeBody = [&](size_t baseOpIdx, SmallVector<mlir::Value>& bufs) {
+        auto dmaIn = createBuffer(256);
+        auto dpuOut = createBuffer(512);
+        auto shvOut = createBuffer(1024);
+        auto shvOut2 = createBuffer(64);
+        bufs = {dmaIn, dpuOut, shvOut, shvOut2};
+
+        return LoopBody{dataIn(baseOpIdx + 0, {dmaSource}, {dmaIn}),
+                        computeOp(baseOpIdx + 1, {dmaIn}, {dpuOut}, config::ExecutorKind::DPU),
+                        computeOp(baseOpIdx + 2, {dpuOut}, {shvOut}, config::ExecutorKind::SHAVE_ACT),
+                        computeOp(baseOpIdx + 3, {shvOut}, {shvOut2}, config::ExecutorKind::SHAVE_ACT),
+                        dataOut(baseOpIdx + 4, {shvOut2}, {})};
+    };
+
+    SmallVector<mlir::Value> body0Bufs;
+    SmallVector<mlir::Value> body1Bufs;
+    auto region = makeVfRegion({makeBody(0, body0Bufs), makeBody(5, body1Bufs)});
+
+    const AddressType memoryLimit = 16384;
+    const auto classifier = classifyVFRegion(region, memoryLimit);
+    ASSERT_TRUE(classifier.classifierSupportedRegion);
+    // Pool sizes the allocator derives the pool layout from.
+    ASSERT_EQ(classifier.largestDpuOpLocalBytes, 768u);   // dmaIn(256) + dpuOut(512)
+    ASSERT_EQ(classifier.largestShvOpLocalBytes, 1088u);  // shvOut(1024) + shvOut2(64)
+
+    VfSchedStrategyDescriptor params;
+    params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+
+    const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+    ASSERT_TRUE(result.feasible);
+
+    const auto dpuPool = classifier.largestDpuOpLocalBytes;
+    const auto shvPool = classifier.largestShvOpLocalBytes;
+    const std::pair<AddressType, AddressType> dpuPool0{0, dpuPool};
+    const std::pair<AddressType, AddressType> shvPool0{dpuPool, dpuPool + shvPool};
+
+    // The reported peak is the real high-water mark of the pooled area; the unused
+    // DPU pool 1 sits on top and is never reached.
+    AddressType highWater = 0;
+    for (const auto& entry : result.iterationSchedule) {
+        for (const auto& [buffer, offset] : entry.allocations) {
+            const auto& rec = classifier.buffers[classifier.valueToRecord.at(buffer)];
+            highWater = std::max(highWater, offset + rec.size);
+        }
+    }
+    EXPECT_EQ(result.peakUsedBytes, result.persistentReservedBytes + highWater);
+    EXPECT_LE(result.peakUsedBytes, result.persistentReservedBytes + dpuPool + 2 * shvPool);
+
+    auto expectInPool = [&](mlir::Value buf, std::pair<AddressType, AddressType> pool, llvm::StringRef poolName) {
+        const auto range = getBufferAssignedRange(result, classifier, buf);
+        ASSERT_TRUE(range.has_value()) << "buffer has no allocation entry (expected in " << poolName.str() << ")";
+        EXPECT_GE(range->first, pool.first) << "buffer starts below " << poolName.str();
+        EXPECT_LE(range->second, pool.second) << "buffer ends above " << poolName.str();
+    };
+
+    // dmaIn is produced by a DMA, so it follows the first compute op using it (DPU #0).
+    expectInPool(body0Bufs[0], dpuPool0, "DPU pool 0");
+    // dpuOut is consumed by the SHV op but keeps the pool it was produced in.
+    expectInPool(body0Bufs[1], dpuPool0, "DPU pool 0");
+    expectInPool(body0Bufs[2], shvPool0, "SHV pool 0");
+    expectInPool(body0Bufs[3], shvPool0, "SHV pool 0");
+
+    // The input and output of the second SHV op are live together.
+    const auto shvOutRange = getBufferAssignedRange(result, classifier, body0Bufs[2]);
+    const auto shvOut2Range = getBufferAssignedRange(result, classifier, body0Bufs[3]);
+    ASSERT_TRUE(shvOutRange.has_value() && shvOut2Range.has_value());
+    EXPECT_FALSE(rangesOverlap(*shvOutRange, *shvOut2Range));
+}
+
+// Four pools plus the persistent zone must fit the memory limit, otherwise the strategy
+// is rejected instead of falling back to a single-pooled layout.
+TEST_F(MLIR_VFAllocateLinear, SeparateDpuShvDoubleBufferingInfeasibleWhenPoolsExceedMemoryLimit) {
+    auto dmaSource = createBuffer(2048);
+
+    auto makeBody = [&](size_t baseOpIdx) {
+        auto dmaIn = createBuffer(256);
+        auto dpuOut = createBuffer(512);
+        auto shvOut = createBuffer(1024);
+
+        return LoopBody{dataIn(baseOpIdx + 0, {dmaSource}, {dmaIn}),
+                        computeOp(baseOpIdx + 1, {dmaIn}, {dpuOut}, config::ExecutorKind::DPU),
+                        computeOp(baseOpIdx + 2, {dpuOut}, {shvOut}, config::ExecutorKind::SHAVE_ACT),
+                        dataOut(baseOpIdx + 3, {shvOut}, {})};
+    };
+
+    auto region = makeVfRegion({makeBody(0), makeBody(4)});
+
+    // Pools need 2*768 + 2*1024 = 3584 bytes, more than the limit below.
+    const AddressType memoryLimit = 3072;
+    const auto classifier = classifyVFRegion(region, memoryLimit);
+    ASSERT_TRUE(classifier.classifierSupportedRegion);
+
+    VfSchedStrategyDescriptor params;
+    params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+
+    const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+    EXPECT_FALSE(result.feasible);
+    EXPECT_TRUE(result.iterationSchedule.empty());
+
+    // The same region is schedulable without the per-executor pools.
+    VfSchedStrategyDescriptor minimalParams;
+    const auto minimalResult = VfAllocateLinear(region, classifier, memoryLimit, minimalParams).performAllocation();
+    EXPECT_TRUE(minimalResult.feasible);
+}
+
+// ---------------------------------------------------------------------------
+// SeparateDpuAndShvDoubleBuffering with a DATA_UPDATE in the chain:
+//
+//   DATA_IN -> bufX -> DATA_UPDATE -> bufY -> DPU -> dpuOut -> SHV -> shvOut
+//
+// A DATA_UPDATE copies inside CMX on a DMA queue, so bufX is touched by DMAs only and no
+// DPU/SHAVE op would claim it. setupExecutorPools() follows the data flow to the first
+// compute op the copy feeds - the DPU here - and treats the copy as a task of that
+// executor: bufX and bufY go to a DPU pool. The dependent DPU output must not
+// obstruct the next iteration's ingress while the copy output is still live.
+// ---------------------------------------------------------------------------
+TEST_F(MLIR_VFAllocateLinear, SeparateDpuShvDoubleBufferingAssignsDataUpdateBuffersToFedExecutorPool) {
+    auto dmaSource = createBuffer(2048);
+
+    auto makeBody = [&](size_t baseOpIdx, SmallVector<mlir::Value>& bufs) {
+        auto bufX = createBuffer(256);
+        auto bufY = createBuffer(256);
+        auto dpuOut = createBuffer(512);
+        auto shvOut = createBuffer(1024);
+        bufs = {bufX, bufY, dpuOut, shvOut};
+
+        return LoopBody{dataIn(baseOpIdx + 0, {dmaSource}, {bufX}), dataUpdate(baseOpIdx + 1, {bufX}, {bufY}),
+                        computeOp(baseOpIdx + 2, {bufY}, {dpuOut}, config::ExecutorKind::DPU),
+                        computeOp(baseOpIdx + 3, {dpuOut}, {shvOut}, config::ExecutorKind::SHAVE_ACT),
+                        dataOut(baseOpIdx + 4, {shvOut}, {})};
+    };
+
+    SmallVector<mlir::Value> body0Bufs;
+    SmallVector<mlir::Value> body1Bufs;
+    auto region = makeVfRegion({makeBody(0, body0Bufs), makeBody(5, body1Bufs)});
+
+    const AddressType memoryLimit = 16384;
+    const auto classifier = classifyVFRegion(region, memoryLimit);
+    ASSERT_TRUE(classifier.classifierSupportedRegion);
+    // The copy runs on a DMA queue, so neither pool size accounts for bufX.
+    ASSERT_EQ(classifier.largestDpuOpLocalBytes, 768u);   // bufY(256) + dpuOut(512)
+    ASSERT_EQ(classifier.largestShvOpLocalBytes, 1024u);  // shvOut(1024)
+
+    VfSchedStrategyDescriptor params;
+    params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+
+    const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+    ASSERT_TRUE(result.feasible);
+
+    // Pool of `executor` the buffer was placed in, if any.
+    const auto poolOf = [&](config::ExecutorKind executor, mlir::Value buffer) -> std::optional<size_t> {
+        const auto range = getBufferAssignedRange(result, classifier, buffer);
+        if (!range.has_value()) {
+            return std::nullopt;
+        }
+        const auto poolsIt = result.executorKindToPoolRanges.find(executor);
+        if (poolsIt == result.executorKindToPoolRanges.end()) {
+            return std::nullopt;
+        }
+        for (size_t pool = 0; pool < poolsIt->second.size(); ++pool) {
+            if (range->first >= poolsIt->second[pool].begin && range->second <= poolsIt->second[pool].end) {
+                return pool;
+            }
+        }
+        return std::nullopt;
+    };
+
+    // The DMA-only buffer and the copy's output share the DPU pool the copy took.
+    const auto bufXPool = poolOf(config::ExecutorKind::DPU, body0Bufs[0]);
+    ASSERT_TRUE(bufXPool.has_value()) << "bufX was not placed in a DPU pool";
+    EXPECT_EQ(poolOf(config::ExecutorKind::DPU, body0Bufs[1]), bufXPool);
+
+    // The copy's live output plus the next ingress leave no room for this result.
+    EXPECT_FALSE(poolOf(config::ExecutorKind::DPU, body0Bufs[2]).has_value());
+    EXPECT_FALSE(poolOf(config::ExecutorKind::SHAVE_ACT, body0Bufs[2]).has_value());
+    EXPECT_TRUE(result.spilledBuffers.empty());
+
+    // The SHAVE stage is unaffected and keeps using its own pools.
+    EXPECT_TRUE(poolOf(config::ExecutorKind::SHAVE_ACT, body0Bufs[3]).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// A DATA_UPDATE copy whose input plus output is larger than the footprint of the compute
+// op it feeds:
+//
+//   DATA_IN -> bufX(1024) -> DATA_UPDATE -> bufY(1024) -> DPU -> bufZ(256) -> SHV
+//
+// Both copy buffers must stay resident, but need not share a pool. Keeping bufY
+// outside the ingress pools allows the next load to reuse bufX's storage while
+// the compute consumes bufY. Its bytes must not also inflate both input pools.
+// ---------------------------------------------------------------------------
+TEST_F(MLIR_VFAllocateLinear, SeparateDpuShvDoubleBufferingSizesPoolForOversizedDataUpdateCopy) {
+    auto makeBody = [&](size_t baseOpIdx, SmallVector<mlir::Value>& bufs) {
+        auto bufX = createBuffer(1024);
+        auto bufY = createBuffer(1024);
+        auto bufZ = createBuffer(256);
+        auto shvOut = createBuffer(512);
+        bufs = {bufX, bufY, bufZ, shvOut};
+
+        return LoopBody{dataIn(baseOpIdx + 0, {}, {bufX}), dataUpdate(baseOpIdx + 1, {bufX}, {bufY}),
+                        computeOp(baseOpIdx + 2, {bufY}, {bufZ}, config::ExecutorKind::DPU),
+                        computeOp(baseOpIdx + 3, {bufZ}, {shvOut}, config::ExecutorKind::SHAVE_ACT),
+                        dataOut(baseOpIdx + 4, {shvOut}, {})};
+    };
+
+    SmallVector<mlir::Value> body0Bufs;
+    SmallVector<mlir::Value> body1Bufs;
+    auto region = makeVfRegion({makeBody(0, body0Bufs), makeBody(5, body1Bufs)});
+
+    const AddressType memoryLimit = 16384;
+    const auto classifier = classifyVFRegion(region, memoryLimit);
+    ASSERT_TRUE(classifier.classifierSupportedRegion);
+    // The copy, not the DPU op (bufY + bufZ = 1280), sizes the DPU pool.
+    EXPECT_EQ(classifier.largestDpuOpLocalBytes, 2048u);  // bufX(1024) + bufY(1024)
+    EXPECT_EQ(classifier.largestShvOpLocalBytes, 512u);   // shvOut(512), bufZ is DPU-owned
+
+    VfSchedStrategyDescriptor params;
+    params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+
+    const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+    ASSERT_TRUE(result.feasible);
+
+    // The copy source and destination remain disjoint without spilling.
+    const auto bufXRange = getBufferAssignedRange(result, classifier, body0Bufs[0]);
+    const auto bufYRange = getBufferAssignedRange(result, classifier, body0Bufs[1]);
+    ASSERT_TRUE(bufXRange.has_value());
+    ASSERT_TRUE(bufYRange.has_value());
+    EXPECT_FALSE(rangesOverlap(*bufXRange, *bufYRange));
+
+    const auto dpuPoolsIt = result.executorKindToPoolRanges.find(config::ExecutorKind::DPU);
+    ASSERT_NE(dpuPoolsIt, result.executorKindToPoolRanges.end());
+    EXPECT_TRUE(result.spilledBuffers.empty());
+    EXPECT_TRUE(llvm::any_of(dpuPoolsIt->second, [&](const auto& pool) {
+        return bufXRange->first >= pool.begin && bufXRange->second <= pool.end;
+    }));
+    ASSERT_TRUE(result.executorKindToPoolRanges.contains(config::ExecutorKind::UNKNOWN));
+    for (const auto& [executor, pools] : result.executorKindToPoolRanges) {
+        for (const auto& pool : pools) {
+            if (executor == config::ExecutorKind::UNKNOWN) {
+                EXPECT_GE(bufYRange->first, pool.begin);
+                EXPECT_LE(bufYRange->second, pool.end);
+            } else {
+                EXPECT_FALSE(rangesOverlap(*bufYRange, {pool.begin, pool.end}));
+            }
+        }
+    }
+    for (const auto& pool : dpuPoolsIt->second) {
+        EXPECT_EQ(pool.end - pool.begin, 1024u);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A DATA_UPDATE copy belongs to the same pool group as the compute op it feeds:
+//
+//   slice k: DATA_IN -> bufX -> DATA_UPDATE -> small -> COMPUTE(small, big) -> out
+//            DATA_IN -> big ------------------------------^
+//
+// The copy claims no new input buffer, so it must not continue the pool of the previous
+// slice (whose compute op still reads its buffers) while its consumer alternates to the
+// other pool. Otherwise slice k+1's small buffer lands over slice k's big input, and the
+// DMA filling it cannot start until slice k's compute finishes, stalling the executor.
+// Checked for a single-iteration region (several slices in one loop body) and for both
+// executors a DATA_UPDATE can feed.
+// ---------------------------------------------------------------------------
+TEST_F(MLIR_VFAllocateLinear, SeparateDpuShvDoubleBufferingKeepsDataUpdateWithConsumerPool) {
+    constexpr size_t numSlices = 3;
+    for (const auto executor : {config::ExecutorKind::DPU, config::ExecutorKind::SHAVE_ACT}) {
+        const auto otherExecutor =
+                executor == config::ExecutorKind::DPU ? config::ExecutorKind::SHAVE_ACT : config::ExecutorKind::DPU;
+        SmallVector<mlir::Value> smallBufs;
+        SmallVector<mlir::Value> bigBufs;
+        LoopBody body;
+        size_t opIdx = 0;
+        for (size_t slice = 0; slice < numSlices; ++slice) {
+            auto bufX = createBuffer(256);
+            auto small = createBuffer(256);
+            auto big = createBuffer(2048);
+            auto out = createBuffer(256);
+            auto otherOut = createBuffer(256);
+            smallBufs.push_back(small);
+            bigBufs.push_back(big);
+            body.push_back(dataIn(opIdx++, {}, {bufX}));
+            body.push_back(dataUpdate(opIdx++, {bufX}, {small}));
+            body.push_back(dataIn(opIdx++, {}, {big}));
+            body.push_back(computeOp(opIdx++, {small, big}, {out}, executor));
+            // A consumer on the other executor makes the region mixed DPU + SHAVE.
+            body.push_back(computeOp(opIdx++, {out}, {otherOut}, otherExecutor));
+            body.push_back(dataOut(opIdx++, {otherOut}, {}));
+        }
+        auto region = makeVfRegion({body});
+
+        const AddressType memoryLimit = 65536;
+        const auto classifier = classifyVFRegion(region, memoryLimit);
+        ASSERT_TRUE(classifier.classifierSupportedRegion);
+
+        VfSchedStrategyDescriptor params;
+        params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+
+        const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+        ASSERT_TRUE(result.feasible);
+
+        const auto poolsIt = result.executorKindToPoolRanges.find(executor);
+        ASSERT_NE(poolsIt, result.executorKindToPoolRanges.end());
+        const auto poolOf = [&](mlir::Value buffer) -> std::optional<size_t> {
+            const auto range = getBufferAssignedRange(result, classifier, buffer);
+            if (!range.has_value()) {
+                return std::nullopt;
+            }
+            for (size_t pool = 0; pool < poolsIt->second.size(); ++pool) {
+                if (range->first >= poolsIt->second[pool].begin && range->second <= poolsIt->second[pool].end) {
+                    return pool;
+                }
+            }
+            return std::nullopt;
+        };
+
+        for (size_t slice = 0; slice < numSlices; ++slice) {
+            const auto smallPool = poolOf(smallBufs[slice]);
+            const auto bigPool = poolOf(bigBufs[slice]);
+            ASSERT_TRUE(smallPool.has_value()) << "small buffer of slice " << slice << " is not in a pool";
+            ASSERT_TRUE(bigPool.has_value()) << "big buffer of slice " << slice << " is not in a pool";
+            // The copy output and the other input of its consumer share the group's pool.
+            EXPECT_EQ(smallPool, bigPool) << "slice " << slice;
+            if (slice + 1 < numSlices) {
+                // The next slice uses the other pool, so its loads do not overwrite this slice's inputs.
+                EXPECT_NE(poolOf(smallBufs[slice + 1]), bigPool) << "slice " << slice + 1;
+                EXPECT_NE(poolOf(bigBufs[slice + 1]), bigPool) << "slice " << slice + 1;
+                const auto smallNext = getBufferAssignedRange(result, classifier, smallBufs[slice + 1]);
+                const auto bigCur = getBufferAssignedRange(result, classifier, bigBufs[slice]);
+                ASSERT_TRUE(smallNext.has_value() && bigCur.has_value());
+                EXPECT_FALSE(rangesOverlap(*smallNext, *bigCur)) << "slice " << slice + 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Same as above, but the DATA_UPDATE copy reads a buffer produced outside the loop
+// (e.g. a normalization scale computed before it), shared by every slice:
+//
+//   extSrc (pre-loop) -> DATA_UPDATE -> small -> COMPUTE(small, big) -> out -> other executor
+//                                                 DATA_IN -> big -----^
+//
+// The copy then claims no input buffer, only its output. Without grouping, every copy
+// after the first continued the pool of the previous slice's group, while its consumer
+// alternated to the other pool: slice k+1's small buffer was placed over the big
+// input slice k's compute still reads, and its DMA had to wait for that compute to end.
+// ---------------------------------------------------------------------------
+TEST_F(MLIR_VFAllocateLinear, SeparateDpuShvDoubleBufferingKeepsPreLoopSourceDataUpdateWithConsumerPool) {
+    constexpr size_t numSlices = 4;
+    for (const auto executor : {config::ExecutorKind::DPU, config::ExecutorKind::SHAVE_ACT}) {
+        const auto otherExecutor =
+                executor == config::ExecutorKind::DPU ? config::ExecutorKind::SHAVE_ACT : config::ExecutorKind::DPU;
+        auto extSrc = createBuffer(256);
+        SmallVector<mlir::Value> smallBufs;
+        SmallVector<mlir::Value> bigBufs;
+        LoopBody body;
+        size_t opIdx = 0;
+        for (size_t slice = 0; slice < numSlices; ++slice) {
+            auto small = createBuffer(256);
+            auto big = createBuffer(2048);
+            auto out = createBuffer(256);
+            auto otherOut = createBuffer(256);
+            smallBufs.push_back(small);
+            bigBufs.push_back(big);
+            body.push_back(dataUpdate(opIdx++, {extSrc}, {small}));
+            body.push_back(dataIn(opIdx++, {}, {big}));
+            body.push_back(computeOp(opIdx++, {small, big}, {out}, executor));
+            body.push_back(computeOp(opIdx++, {out}, {otherOut}, otherExecutor));
+            body.push_back(dataOut(opIdx++, {otherOut}, {}));
+        }
+        auto region = makeVfRegion({body});
+
+        const AddressType memoryLimit = 65536;
+        const auto classifier = classifyVFRegion(region, memoryLimit);
+        ASSERT_TRUE(classifier.classifierSupportedRegion);
+
+        VfSchedStrategyDescriptor params;
+        params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+
+        const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+        ASSERT_TRUE(result.feasible);
+
+        const auto poolsIt = result.executorKindToPoolRanges.find(executor);
+        ASSERT_NE(poolsIt, result.executorKindToPoolRanges.end());
+        const auto poolOf = [&](mlir::Value buffer) -> std::optional<size_t> {
+            const auto range = getBufferAssignedRange(result, classifier, buffer);
+            if (!range.has_value()) {
+                return std::nullopt;
+            }
+            for (size_t pool = 0; pool < poolsIt->second.size(); ++pool) {
+                if (range->first >= poolsIt->second[pool].begin && range->second <= poolsIt->second[pool].end) {
+                    return pool;
+                }
+            }
+            return std::nullopt;
+        };
+
+        for (size_t slice = 0; slice < numSlices; ++slice) {
+            const auto smallPool = poolOf(smallBufs[slice]);
+            const auto bigPool = poolOf(bigBufs[slice]);
+            ASSERT_TRUE(smallPool.has_value()) << "small buffer of slice " << slice << " is not in a pool";
+            ASSERT_TRUE(bigPool.has_value()) << "big buffer of slice " << slice << " is not in a pool";
+            EXPECT_EQ(smallPool, bigPool) << "slice " << slice;
+            if (slice + 1 < numSlices) {
+                EXPECT_NE(poolOf(smallBufs[slice + 1]), bigPool) << "slice " << slice + 1;
+                EXPECT_NE(poolOf(bigBufs[slice + 1]), bigPool) << "slice " << slice + 1;
+                const auto smallNext = getBufferAssignedRange(result, classifier, smallBufs[slice + 1]);
+                const auto bigCur = getBufferAssignedRange(result, classifier, bigBufs[slice]);
+                ASSERT_TRUE(smallNext.has_value() && bigCur.has_value());
+                EXPECT_FALSE(rangesOverlap(*smallNext, *bigCur)) << "slice " << slice + 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DATA_UPDATE copies are grouped with the compute op that actually consumes them, not with the next
+// compute op on the same executor. Independent copies with interleaved positions:
+//
+//   extA -> COPY -> a ----|
+//   extB -> COPY -> b ----+-> DPU/SHV1(a, A) -> o1 ----|
+//   DATA_IN -> A ---------|   DPU/SHV2(b, B) -> o2 ----+-> other executor(o1, o2)
+//   DATA_IN -> B
+//
+// must form two groups {COPY a, op1} and {COPY b, op2}. Grouping by executor would put both copies in
+// the first op's group and leave b in a different pool than its consumer's new input B.
+// ---------------------------------------------------------------------------
+TEST_F(MLIR_VFAllocateLinear, SeparateDpuShvDoubleBufferingGroupsInterleavedDataUpdateCopiesByConsumer) {
+    for (const auto executor : {config::ExecutorKind::DPU, config::ExecutorKind::SHAVE_ACT}) {
+        const auto otherExecutor =
+                executor == config::ExecutorKind::DPU ? config::ExecutorKind::SHAVE_ACT : config::ExecutorKind::DPU;
+        auto extA = createBuffer(256);
+        auto extB = createBuffer(256);
+        auto a = createBuffer(256);
+        auto b = createBuffer(256);
+        auto bigA = createBuffer(2048);
+        auto bigB = createBuffer(2048);
+        auto o1 = createBuffer(256);
+        auto o2 = createBuffer(256);
+        auto out = createBuffer(256);
+
+        LoopBody body{dataUpdate(0, {extA}, {a}),
+                      dataUpdate(1, {extB}, {b}),
+                      dataIn(2, {}, {bigA}),
+                      dataIn(3, {}, {bigB}),
+                      computeOp(4, {a, bigA}, {o1}, executor),
+                      computeOp(5, {b, bigB}, {o2}, executor),
+                      computeOp(6, {o1, o2}, {out}, otherExecutor),
+                      dataOut(7, {out}, {})};
+        auto region = makeVfRegion({body});
+
+        const AddressType memoryLimit = 65536;
+        const auto classifier = classifyVFRegion(region, memoryLimit);
+        ASSERT_TRUE(classifier.classifierSupportedRegion);
+
+        VfSchedStrategyDescriptor params;
+        params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+
+        const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+        ASSERT_TRUE(result.feasible);
+
+        const auto poolsIt = result.executorKindToPoolRanges.find(executor);
+        ASSERT_NE(poolsIt, result.executorKindToPoolRanges.end());
+        const auto poolOf = [&](mlir::Value buffer) -> std::optional<size_t> {
+            const auto range = getBufferAssignedRange(result, classifier, buffer);
+            if (!range.has_value()) {
+                return std::nullopt;
+            }
+            for (size_t pool = 0; pool < poolsIt->second.size(); ++pool) {
+                if (range->first >= poolsIt->second[pool].begin && range->second <= poolsIt->second[pool].end) {
+                    return pool;
+                }
+            }
+            return std::nullopt;
+        };
+
+        ASSERT_TRUE(poolOf(a).has_value());
+        ASSERT_TRUE(poolOf(b).has_value());
+        // Each copy output shares the pool of its own consumer's input.
+        EXPECT_EQ(poolOf(a), poolOf(bigA));
+        EXPECT_EQ(poolOf(b), poolOf(bigB));
+        // The two groups use different pools.
+        EXPECT_NE(poolOf(a), poolOf(b));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A chain of DATA_UPDATE copies feeding a compute op, where the destination of the first copy is also read by
+// a late op of the other executor. That value outlives its pool instance and is promoted to carry-over, so the
+// head of the group owns no pool-local buffer and is skipped by the pool assignment:
+//
+//   extSrc -> COPY1 -> c1 -> COPY2 -> c2 -> DPU/SHV(c2, big) -> out -> other executor
+//                      |     DATA_IN -> big -----^
+//                      +----------------------------------------> late other executor op
+//
+// The group must keep sharing one pool assignment, opened by the first member that is not skipped (COPY2).
+// Previously the group metadata was tied to the skipped head, so the consumer opened a separate assignment and
+// moved to the other pool than its own copy destination.
+// ---------------------------------------------------------------------------
+TEST_F(MLIR_VFAllocateLinear, SeparateDpuShvDoubleBufferingKeepsChainedDataUpdateGroupWhenHeadIsPromoted) {
+    constexpr size_t numSlices = 4;
+    for (const auto executor : {config::ExecutorKind::DPU, config::ExecutorKind::SHAVE_ACT}) {
+        const auto otherExecutor =
+                executor == config::ExecutorKind::DPU ? config::ExecutorKind::SHAVE_ACT : config::ExecutorKind::DPU;
+        auto extSrc = createBuffer(256);
+        SmallVector<mlir::Value> firstCopyBufs;
+        SmallVector<mlir::Value> secondCopyBufs;
+        SmallVector<mlir::Value> bigBufs;
+        LoopBody body;
+        size_t opIdx = 0;
+        for (size_t slice = 0; slice < numSlices; ++slice) {
+            auto c1 = createBuffer(256);
+            auto c2 = createBuffer(256);
+            auto big = createBuffer(2048);
+            auto out = createBuffer(256);
+            auto otherOut = createBuffer(256);
+            firstCopyBufs.push_back(c1);
+            secondCopyBufs.push_back(c2);
+            bigBufs.push_back(big);
+            body.push_back(dataUpdate(opIdx++, {extSrc}, {c1}));
+            body.push_back(dataUpdate(opIdx++, {c1}, {c2}));
+            body.push_back(dataIn(opIdx++, {}, {big}));
+            body.push_back(computeOp(opIdx++, {c2, big}, {out}, executor));
+            body.push_back(computeOp(opIdx++, {out}, {otherOut}, otherExecutor));
+            body.push_back(dataOut(opIdx++, {otherOut}, {}));
+        }
+        // c1 of every slice is read at the very end, so it outlives its pool instance.
+        auto lateOut = createBuffer(256);
+        body.push_back(computeOp(opIdx++, SmallVector<mlir::Value>(firstCopyBufs.begin(), firstCopyBufs.end()),
+                                 {lateOut}, otherExecutor));
+        body.push_back(dataOut(opIdx++, {lateOut}, {}));
+        auto region = makeVfRegion({body});
+
+        const AddressType memoryLimit = 65536;
+        const auto classifier = classifyVFRegion(region, memoryLimit);
+        ASSERT_TRUE(classifier.classifierSupportedRegion);
+
+        VfSchedStrategyDescriptor params;
+        params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+
+        const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+        ASSERT_TRUE(result.feasible);
+
+        const auto poolsIt = result.executorKindToPoolRanges.find(executor);
+        ASSERT_NE(poolsIt, result.executorKindToPoolRanges.end());
+        const auto poolOf = [&](mlir::Value buffer) -> std::optional<size_t> {
+            const auto range = getBufferAssignedRange(result, classifier, buffer);
+            if (!range.has_value()) {
+                return std::nullopt;
+            }
+            for (size_t pool = 0; pool < poolsIt->second.size(); ++pool) {
+                if (range->first >= poolsIt->second[pool].begin && range->second <= poolsIt->second[pool].end) {
+                    return pool;
+                }
+            }
+            return std::nullopt;
+        };
+
+        for (size_t slice = 0; slice < numSlices; ++slice) {
+            if (slice + 2 < numSlices) {
+                // The pool of this slice is reused later while the first copy destination is still read, so it
+                // is promoted: it is not in a compute pool of the executor and the group head is skipped.
+                EXPECT_FALSE(poolOf(firstCopyBufs[slice]).has_value()) << "slice " << slice;
+            }
+            const auto copyPool = poolOf(secondCopyBufs[slice]);
+            const auto bigPool = poolOf(bigBufs[slice]);
+            ASSERT_TRUE(copyPool.has_value()) << "second copy buffer of slice " << slice << " is not in a pool";
+            ASSERT_TRUE(bigPool.has_value()) << "big buffer of slice " << slice << " is not in a pool";
+            EXPECT_EQ(copyPool, bigPool) << "slice " << slice;
+            if (slice + 1 < numSlices) {
+                EXPECT_NE(poolOf(secondCopyBufs[slice + 1]), bigPool) << "slice " << slice + 1;
+            }
+        }
+    }
+}
+
+TEST_F(MLIR_VFAllocateLinear, SeparatePoolsKeepValuesSpanningPoolReuseInCarryOverPools) {
+    for (const auto executor : {config::ExecutorKind::DPU, config::ExecutorKind::SHAVE_ACT}) {
+        const auto consumer =
+                executor == config::ExecutorKind::DPU ? config::ExecutorKind::SHAVE_ACT : config::ExecutorKind::DPU;
+        auto makeBody = [&](size_t base, SmallVector<mlir::Value>& buffers) {
+            auto input0 = createBuffer(256);
+            auto input1 = createBuffer(256);
+            auto input2 = createBuffer(256);
+            auto carry = createBuffer(64);
+            auto temporary = createBuffer(64);
+            auto last = createBuffer(64);
+            auto output = createBuffer(64);
+            buffers = {carry, temporary};
+            return LoopBody{dataIn(base, {}, {input0}),
+                            computeOp(base + 1, {input0}, {carry}, executor),
+                            dataIn(base + 2, {}, {input1}),
+                            computeOp(base + 3, {input1}, {temporary}, executor),
+                            dataOut(base + 4, {temporary}, {}),
+                            dataIn(base + 5, {}, {input2}),
+                            computeOp(base + 6, {input2}, {last}, executor),
+                            computeOp(base + 7, {carry, last}, {output}, consumer),
+                            dataOut(base + 8, {output}, {})};
+        };
+        SmallVector<mlir::Value> buffers0;
+        SmallVector<mlir::Value> buffers1;
+        auto region = makeVfRegion({makeBody(0, buffers0), makeBody(9, buffers1)});
+        constexpr AddressType memoryLimit = 1024;
+        const auto classifier = classifyVFRegion(region, memoryLimit);
+        ASSERT_TRUE(classifier.classifierSupportedRegion);
+        VfSchedStrategyDescriptor params;
+        params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+        const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+        ASSERT_TRUE(result.feasible);
+        EXPECT_TRUE(result.spilledBuffers.empty());
+        const auto carryRange = getBufferAssignedRange(result, classifier, buffers0[0]);
+        const auto temporaryRange = getBufferAssignedRange(result, classifier, buffers0[1]);
+        ASSERT_TRUE(carryRange.has_value());
+        ASSERT_TRUE(temporaryRange.has_value());
+        ASSERT_TRUE(result.executorKindToPoolRanges.contains(config::ExecutorKind::UNKNOWN));
+        for (const auto& [kind, pools] : result.executorKindToPoolRanges) {
+            for (const auto& pool : pools) {
+                if (kind == config::ExecutorKind::UNKNOWN) {
+                    EXPECT_GE(carryRange->first, pool.begin);
+                    EXPECT_LE(carryRange->second, pool.end);
+                } else {
+                    EXPECT_FALSE(rangesOverlap(*carryRange, {pool.begin, pool.end}));
+                }
+            }
+        }
+        const auto& pools = result.executorKindToPoolRanges.at(executor);
+        EXPECT_TRUE(llvm::any_of(pools, [&](const auto& pool) {
+            return temporaryRange->first >= pool.begin && temporaryRange->second <= pool.end;
+        }));
+    }
+}
+
+TEST_F(MLIR_VFAllocateLinear, SeparatePoolsPreserveInputPrefetchAcrossOutputOnlyStagesAndIterationBoundary) {
+    for (const auto executor : {config::ExecutorKind::DPU, config::ExecutorKind::SHAVE_ACT}) {
+        const auto other =
+                executor == config::ExecutorKind::DPU ? config::ExecutorKind::SHAVE_ACT : config::ExecutorKind::DPU;
+        auto makeBody = [&](size_t base, SmallVector<mlir::Value>& inputs, SmallVector<mlir::Value>& intermediates,
+                            SmallVector<mlir::Value>& outputs) {
+            auto otherInput = createBuffer(64);
+            auto otherOutput = createBuffer(64);
+            LoopBody body{dataIn(base, {}, {otherInput}), computeOp(base + 1, {otherInput}, {otherOutput}, other),
+                          dataOut(base + 2, {otherOutput}, {})};
+            for (size_t stage = 0; stage < 3; ++stage) {
+                auto input = createBuffer(256);
+                auto intermediate = createBuffer(64);
+                auto output = createBuffer(64);
+                inputs.push_back(input);
+                intermediates.push_back(intermediate);
+                outputs.push_back(output);
+                const auto pos = base + body.size();
+                body.push_back(dataIn(pos, {}, {input}));
+                body.push_back(computeOp(pos + 1, {input}, {intermediate}, executor));
+                body.push_back(computeOp(pos + 2, {intermediate}, {output}, executor));
+                body.push_back(dataOut(pos + 3, {output}, {}));
+            }
+            return body;
+        };
+        SmallVector<mlir::Value> inputs0, intermediates0, outputs0;
+        SmallVector<mlir::Value> inputs1, intermediates1, outputs1;
+        auto region = makeVfRegion(
+                {makeBody(0, inputs0, intermediates0, outputs0), makeBody(15, inputs1, intermediates1, outputs1)});
+        constexpr AddressType memoryLimit = 1024;
+        const auto classifier = classifyVFRegion(region, memoryLimit);
+        ASSERT_TRUE(classifier.classifierSupportedRegion);
+        VfSchedStrategyDescriptor params;
+        params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+        params.intraIterFetch = VfSchedStrategyDescriptor::IntraIterFetch::ENABLED;
+        const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+        ASSERT_TRUE(result.feasible);
+        EXPECT_TRUE(result.spilledBuffers.empty());
+        ASSERT_LE(result.peakUsedBytes, memoryLimit);
+        const auto& pools = result.executorKindToPoolRanges.at(executor);
+        ASSERT_EQ(pools.size(), 2u);
+        ASSERT_TRUE(result.executorKindToPoolRanges.contains(config::ExecutorKind::UNKNOWN));
+        std::optional<std::pair<AddressType, AddressType>> firstOutput;
+        for (size_t stage = 0; stage < inputs0.size(); ++stage) {
+            const auto input = getBufferAssignedRange(result, classifier, inputs0[stage]);
+            const auto intermediate = getBufferAssignedRange(result, classifier, intermediates0[stage]);
+            const auto output = getBufferAssignedRange(result, classifier, outputs0[stage]);
+            ASSERT_TRUE(input.has_value());
+            ASSERT_TRUE(intermediate.has_value());
+            ASSERT_TRUE(output.has_value());
+            const auto& pool = pools[stage % pools.size()];
+            EXPECT_GE(input->first, pool.begin);
+            EXPECT_LE(input->second, pool.end);
+            EXPECT_GE(intermediate->first, pool.begin);
+            EXPECT_LE(intermediate->second, pool.end);
+            for (const auto& [kind, executorPools] : result.executorKindToPoolRanges) {
+                for (const auto& executorPool : executorPools) {
+                    if (kind == config::ExecutorKind::UNKNOWN) {
+                        EXPECT_GE(output->first, executorPool.begin);
+                        EXPECT_LE(output->second, executorPool.end);
+                    } else {
+                        EXPECT_FALSE(rangesOverlap(*output, {executorPool.begin, executorPool.end}));
+                    }
+                }
+            }
+            if (!firstOutput.has_value()) {
+                firstOutput = output;
+            } else {
+                EXPECT_EQ(output, firstOutput);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// With per-executor pools a failed allocation can only be satisfied by freeing space in the
+// pool the buffer is pinned to, so spill victims have to come from that pool.
+//
+// Executor pools are sized from live bytes, so one only runs out of room through
+// fragmentation. SHAVE ops, in program order:
+//
+//   Z : z1(320) -> z2(320)            pool X, z2 stays live until its DATA_OUT
+//   S1: a(64), b(64), c(64) -> v(256) pool Y: a@0 b@64 c@128 v@192
+//   S2: a -> d(256)                   pool Y
+//   DATA_OUT v, c, z2, d
+//
+// Both pools are 640 bytes (Z has the largest footprint). When S2 runs b is gone and a, c, v
+// are live, so 256 bytes are free - but as a 64 byte hole and a 192 byte tail, and d(256)
+// needs them contiguous. z2 (320) is the largest live temporary, yet it sits in pool X:
+// spilling it frees nothing usable and only adds DDR traffic. v is the right victim.
+// ---------------------------------------------------------------------------
+TEST_F(MLIR_VFAllocateLinear, SeparateDpuShvDoubleBufferingSpillsOnlyFromFailedBuffersBank) {
+    struct BodyBuffers {
+        mlir::Value z1, z2, v, d;
+    };
+    auto makeBody = [&](size_t base, BodyBuffers& bufs) {
+        auto z1 = createBuffer(320);
+        auto z2 = createBuffer(320);
+        auto a = createBuffer(64);
+        auto b = createBuffer(64);
+        auto c = createBuffer(64);
+        auto v = createBuffer(256);
+        auto d = createBuffer(256);
+        auto dpuIn = createBuffer(64);
+        auto dpuOut = createBuffer(64);
+        bufs = {z1, z2, v, d};
+
+        return LoopBody{dataIn(base + 0, {}, {z1}),
+                        computeOp(base + 1, {z1}, {z2}, config::ExecutorKind::SHAVE_ACT),
+                        dataIn(base + 2, {}, {a}),
+                        dataIn(base + 3, {}, {b}),
+                        dataIn(base + 4, {}, {c}),
+                        computeOp(base + 5, {a, b, c}, {v}, config::ExecutorKind::SHAVE_ACT),
+                        computeOp(base + 6, {a}, {d}, config::ExecutorKind::SHAVE_ACT),
+                        dataOut(base + 7, {v}, {}),
+                        dataOut(base + 8, {c}, {}),
+                        dataOut(base + 9, {z2}, {}),
+                        dataOut(base + 10, {d}, {}),
+                        dataIn(base + 11, {}, {dpuIn}),
+                        computeOp(base + 12, {dpuIn}, {dpuOut}, config::ExecutorKind::DPU),
+                        dataOut(base + 13, {dpuOut}, {})};
+    };
+
+    BodyBuffers body0Bufs;
+    BodyBuffers body1Bufs;
+    auto region = makeVfRegion({makeBody(0, body0Bufs), makeBody(14, body1Bufs)});
+
+    const AddressType memoryLimit = 16384;
+    const auto classifier = classifyVFRegion(region, memoryLimit);
+    ASSERT_TRUE(classifier.classifierSupportedRegion);
+
+    VfSchedStrategyDescriptor params;
+    params.separateDpuAndShvDoubleBuffering = VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED;
+
+    const auto result = VfAllocateLinear(region, classifier, memoryLimit, params).performAllocation();
+    ASSERT_TRUE(result.feasible);
+
+    const auto isSpilled = [&](mlir::Value buffer) {
+        return llvm::is_contained(result.spilledBuffers, buffer);
+    };
+
+    // d does not fit pool Y, whose free bytes are split into two holes: v is what gets spilled ...
+    EXPECT_TRUE(isSpilled(body0Bufs.v));
+    // ... and z2, the largest temporary but in the other pool, is left alone.
+    EXPECT_FALSE(isSpilled(body0Bufs.z2)) << "a buffer of another pool was spilled although it frees no usable space";
 }

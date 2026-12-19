@@ -16,6 +16,7 @@
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_config.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vertical_fusion_algorithm.hpp"
+#include "vpux/compiler/dialect/config/IR/resources.hpp"
 #include "vpux/compiler/utils/attributes.hpp"
 
 #include <algorithm>
@@ -157,8 +158,8 @@ bool DynamicDequantConvVFPattern::alignConvStrategyWithDequant(VPU::VerticalFusi
                                                                VPU::VerticalFusionOp convVF, Logger log) const {
     auto* dequantOp = getSingleInnerOp(dequantVF);
     auto dequantClusteredOp = mlir::dyn_cast_or_null<VPU::ClusteredOpInterface>(dequantOp);
-    if (dequantClusteredOp == nullptr || !isSplitOverKernel(dequantClusteredOp)) {
-        return true;
+    if (dequantClusteredOp == nullptr) {
+        return false;
     }
 
     auto convOp = getTrailingConvOp(convVF);
@@ -168,6 +169,13 @@ bool DynamicDequantConvVFPattern::alignConvStrategyWithDequant(VPU::VerticalFusi
 
     auto convClusteredOp = mlir::dyn_cast<VPU::ClusteredOpInterface>(convOp.getOperation());
     if (convClusteredOp == nullptr) {
+        return false;
+    }
+    const auto numTiles = config::getTileExecutor(convOp->getParentOfType<mlir::ModuleOp>()).getCount();
+    if (numTiles == 1) {
+        return true;
+    }
+    if (!isSplitOverKernel(dequantClusteredOp)) {
         return false;
     }
     if (isSplitOverKernel(convClusteredOp)) {
@@ -322,9 +330,9 @@ std::optional<SmallVector<VPU::VerticalFusionOp>> DynamicDequantConvVFPattern::g
 }
 
 std::optional<VPU::VF::v2::VFCase> DynamicDequantConvVFPattern::buildVFCase(
-        VPU::VerticalFusionOp mergedOp, ArrayRef<VPU::VerticalFusionOp> matchedOps,
-        const std::unique_ptr<VPU::LayerVPUNNCost>& costFunction, VFMergeCostMode costMode, Logger log) const {
-    VPU::VF::v2::VFCacheAnalysis cache(mergedOp.getOperation());
+        VPU::VerticalFusionOp mergedOp, ArrayRef<VPU::VerticalFusionOp> matchedOps, VF::v2::VFCacheAnalysis& cache,
+        const std::unique_ptr<VPU::LayerVPUNNCost>& costFunction, VFMergeCostMode costMode, bool isConvStrategyChanged,
+        Logger log) const {
     VPU::VF::v2::VFConfig vfConfig(mergedOp, cache, /*enableVFPipelining=*/true, /*firstVFNeedsTiling=*/true,
                                    /*secondVFNeedsTiling=*/true);
     auto convVFOp = matchedOps.back();
@@ -335,6 +343,8 @@ std::optional<VPU::VF::v2::VFCase> DynamicDequantConvVFPattern::buildVFCase(
     if (dequantOp == nullptr || convOp == nullptr) {
         return std::nullopt;
     }
+
+    vfConfig.setMemoryCalculation(vfConfig.getOperationsForTiling());
 
     auto split = VPU::VF::v2::getVFTilingSplit(tiling);
     const auto convChannelTiles = tiling[Dims4D::Act::C.ind()];
@@ -361,13 +371,60 @@ std::optional<VPU::VF::v2::VFCase> DynamicDequantConvVFPattern::buildVFCase(
         return hasFixedSpatialTiling ? convChannelTiles : maxExistingChannelTiles;
     };
 
-    const auto maxNumCalc = [&vfConfig](Dim dim, const VPU::VF::v2::VFSplit&) {
+    int64_t minChannelSize = 1;
+    int64_t minHeightSize = 1;
+    int64_t minWidthSize = 1;
+    vpux::updateTilingSizeForOpAlignment(convOp, getShape(convOp.getOutput()), minChannelSize, minHeightSize,
+                                         minWidthSize, /*checkWorkloadEfficiency=*/true);
+    const auto numTiles = config::getTileExecutor(convOp->getParentOfType<mlir::ModuleOp>()).getCount();
+    const auto maxChannelTiles =
+            std::max<int64_t>(1, getShape(convOp.getOutput())[Dims4D::Act::C] / (numTiles * minChannelSize));
+    auto standardChannelLimit = std::min(maxChannelTiles, VPU::VF::v2::getTilingLimit(Dims4D::Act::C, vfConfig));
+    auto channelLimit =
+            std::min(maxChannelTiles, VPU::VF::v2::getTilingLimit(Dims4D::Act::C, vfConfig, isConvStrategyChanged));
+    const auto originalStandardChannelLimit = standardChannelLimit;
+    const auto originalChannelLimit = channelLimit;
+
+    if (!isConvStrategyChanged && convChannelTiles > 1) {
+        const auto activationBytes =
+                mlir::cast<vpux::NDTypeInterface>(convOp->getOperand(0).getType()).getTotalAllocSize().count();
+        VPUX_THROW_WHEN(activationBytes == 0, "Activation bytes should not be zero");
+        const auto decodedWeightBytes =
+                mlir::cast<vpux::NDTypeInterface>(dequantOp->getResult(0).getType()).getTotalAllocSize().count();
+        // Bound extra C-tile activation rereads by the decoded-weight DDR write/read eliminated by fusion,
+        // relative to the original Conv tiling.
+        const auto trafficChannelLimit = convChannelTiles + (2 * decodedWeightBytes) / activationBytes;
+        channelLimit = std::min(channelLimit, trafficChannelLimit);
+        standardChannelLimit = std::min(standardChannelLimit, trafficChannelLimit);
+    }
+
+    const auto maxNumCalc = [&](Dim dim, const VPU::VF::v2::VFSplit& candidateSplit) {
+        // Every C slab re-reads the whole activation. Limit splitting for efficient per-cluster SOK workloads.
+        if (dim == Dims4D::Act::C && candidateSplit.size() > 1) {
+            return channelLimit;
+        }
         return VPU::VF::v2::getTilingLimit(dim, vfConfig);
     };
 
     split[Dims4D::Act::C] = std::nullopt;
-    auto vfCase = VPU::VF::v2::findBestVFCaseFromSplits(vfConfig, {split}, minNumCalc, maxNumCalc, costFunction, false,
-                                                        log, mergedOp.getContext(), nullptr, costMode);
+    const auto findVFCase = [&]() {
+        auto candidate = VPU::VF::v2::findBestVFCaseFromSplits(vfConfig, {split}, minNumCalc, maxNumCalc, costFunction,
+                                                               false, log, mergedOp.getContext(), nullptr, costMode);
+        if (!candidate.has_value() && channelLimit < standardChannelLimit) {
+            channelLimit = standardChannelLimit;
+            candidate = VPU::VF::v2::findBestVFCaseFromSplits(vfConfig, {split}, minNumCalc, maxNumCalc, costFunction,
+                                                              false, log, mergedOp.getContext(), nullptr, costMode);
+        }
+        return candidate;
+    };
+    auto vfCase = findVFCase();
+    if (!vfCase.has_value() && standardChannelLimit < originalStandardChannelLimit) {
+        log.trace("No VFCase within traffic-based C tiling limits; retry original limits {0}, {1}",
+                  originalChannelLimit, originalStandardChannelLimit);
+        channelLimit = originalChannelLimit;
+        standardChannelLimit = originalStandardChannelLimit;
+        vfCase = findVFCase();
+    }
     if (!vfCase.has_value()) {
         return std::nullopt;
     }
@@ -384,19 +441,20 @@ std::optional<VPU::VF::v2::VFCase> DynamicDequantConvVFPattern::buildVFCase(
     const auto maxNumTiles = vpux::getMaxNumTiles(vfConfig.getOutputs().front(), /*checkMinimalWidthAndHeight=*/true,
                                                   /*checkWorkloadEfficiency=*/true);
 
-    auto vfSchedulingChecks = VPU::VF::v2::getSchedulingScenarios(vfConfig, log, costMode);
     const auto adjustedMinNumCalc = [&baseTiling](Dim dim, const VPU::VF::v2::VFSplit&) {
         return baseTiling[dim.ind()];
     };
-    const auto adjustedMaxNumCalc = [&maxNumTiles](Dim dim, const VPU::VF::v2::VFSplit&) {
+    const auto adjustedMaxNumCalc = [&](Dim dim, const VPU::VF::v2::VFSplit& candidateSplit) {
+        if (dim == Dims4D::Act::C) {
+            return std::min(maxNumTiles[dim.ind()], maxNumCalc(dim, candidateSplit));
+        }
         return maxNumTiles[dim.ind()];
     };
 
-    const auto filterDynamicDequantConvCMXOverflow = [&, log](Dim dim, const VPU::VF::v2::VFSplit& candidateSplit) {
-        auto candidate = VPU::VF::v2::getVFCaseWithTiling(vfConfig, dim, candidateSplit, adjustedMinNumCalc,
-                                                          adjustedMaxNumCalc, false, log, vfSchedulingChecks);
-        return !candidate.isInitialized() ||
-               !fitsDynamicDequantConvCMX(vfConfig, dequantOp, convOp, candidate.getTilingStorage());
+    // Check the existing candidate before channel adjustment, preserving the original split-filter semantics
+    // without repeating its spatial tiling search.
+    const auto filterDynamicDequantConvCMXOverflow = [&](const VPU::VF::v2::VFCase& candidate) {
+        return !fitsDynamicDequantConvCMX(vfConfig, dequantOp, convOp, candidate.getTilingStorage());
     };
 
     auto adjustedSplit = VPU::VF::v2::getVFTilingSplit(baseTiling);
@@ -404,7 +462,7 @@ std::optional<VPU::VF::v2::VFCase> DynamicDequantConvVFPattern::buildVFCase(
 
     auto fullPrefetchVFCase = VPU::VF::v2::findBestVFCaseFromSplits(
             vfConfig, {std::move(adjustedSplit)}, adjustedMinNumCalc, adjustedMaxNumCalc, costFunction, false, log,
-            mergedOp.getContext(), filterDynamicDequantConvCMXOverflow, costMode);
+            mergedOp.getContext(), nullptr, costMode, filterDynamicDequantConvCMXOverflow);
     if (fullPrefetchVFCase.has_value()) {
         return fullPrefetchVFCase;
     }
@@ -413,6 +471,13 @@ std::optional<VPU::VF::v2::VFCase> DynamicDequantConvVFPattern::buildVFCase(
 
 mlir::FailureOr<VPU::VerticalFusionOp> DynamicDequantConvVFPattern::tryMerge(
         VPU::VerticalFusionOp rootOp, mlir::RewriterBase& rewriter,
+        const std::unique_ptr<VPU::LayerVPUNNCost>& costFunction, VFMergeCostMode costMode, Logger log) const {
+    VF::v2::VFCacheAnalysis cache(rootOp.getOperation());
+    return tryMerge(rootOp, rewriter, cache, costFunction, costMode, log);
+}
+
+mlir::FailureOr<VPU::VerticalFusionOp> DynamicDequantConvVFPattern::tryMerge(
+        VPU::VerticalFusionOp rootOp, mlir::RewriterBase& rewriter, VF::v2::VFCacheAnalysis& cache,
         const std::unique_ptr<VPU::LayerVPUNNCost>& costFunction, VFMergeCostMode costMode, Logger log) const {
     log.trace("DynamicDequantConvVFPattern::tryMerge start root={0}", rootOp->getLoc());
     auto convAlignmentState = getConvAlignmentState(getUniqUser(rootOp));
@@ -438,7 +503,10 @@ mlir::FailureOr<VPU::VerticalFusionOp> DynamicDequantConvVFPattern::tryMerge(
         return mlir::failure();
     }
 
-    auto vfCase = buildVFCase(mergedOp, matchedOps.value(), costFunction, costMode, log);
+    const auto convStrategyChanged =
+            convAlignmentState.has_value() && isSplitOverHeightLike(convAlignmentState->multiClusterStrategy) &&
+            isSplitOverKernel(mlir::cast<VPU::ClusteredOpInterface>(convAlignmentState->convOp.getOperation()));
+    auto vfCase = buildVFCase(mergedOp, matchedOps.value(), cache, costFunction, costMode, convStrategyChanged, log);
     if (!vfCase.has_value()) {
         log.trace("DynamicDequantConvVFPattern::tryMerge buildVFCase failed, skip fusion at {0}", mergedOp->getLoc());
         rewriter.eraseOp(mergedOp);
@@ -449,8 +517,7 @@ mlir::FailureOr<VPU::VerticalFusionOp> DynamicDequantConvVFPattern::tryMerge(
     // Reject SOH-to-SOK alignment when the merged VF can only satisfy the MINIMAL scenario.
     // MINIMAL only proves that tiling is valid; it does not provide the prefetching or pipelining benefit
     // expected to offset the SOK alignment in this pattern.
-    if (convAlignmentState.has_value() && isSplitOverHeightLike(convAlignmentState->multiClusterStrategy) &&
-        isSplitOverKernel(mlir::cast<VPU::ClusteredOpInterface>(convAlignmentState->convOp.getOperation()))) {
+    if (convStrategyChanged) {
         auto vfScenario = vfCase->getScenario();
         if (vfScenario.has_value() && vfScenario.value() == VPU::VFScenario::MINIMAL) {
             log.trace("DynamicDequantConvVFPattern::tryMerge reject fusion at {0}: VF scenario is MINIMAL",

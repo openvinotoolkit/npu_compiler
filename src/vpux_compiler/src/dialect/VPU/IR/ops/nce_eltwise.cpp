@@ -201,9 +201,16 @@ mlir::LogicalResult vpux::VPU::NCEEltwiseOp::inferReturnTypes(mlir::MLIRContext*
 //
 
 bool vpux::VPU::NCEEltwiseOp::checkStrategyCompatibility(VPU::MultiClusterStrategy strategy, size_t) {
+    // SOK in-place eltwise-add is functionally supported, but broad enablement causes multiple CI regressions,
+    // potentially related to multicluster strategy, tiling strategy, vertical fusion, copy optimization, scheduling,
+    // and cost modeling. Temporarily restrict support to eltwise-add operations wrapped in VPU::VerticalFusionOp
+    // to avoid CI regressions.
+    // TODO: E#240793 - Remove this temporary restriction and enable SOK in-place eltwise-add in all valid scenarios.
     if (this->getIsInplace().value_or(false)) {
         return strategy == VPU::MultiClusterStrategy::Clustering ||
-               strategy == VPU::MultiClusterStrategy::SplitOverHeight;
+               strategy == VPU::MultiClusterStrategy::SplitOverHeight ||
+               (strategy == VPU::MultiClusterStrategy::SplitOverKernel &&
+                mlir::isa_and_present<VPU::VerticalFusionOp>(getOperation()->getParentOp()));
     }
 
     const auto outputType = mlir::cast<vpux::NDTypeInterface>(getOutput().getType());

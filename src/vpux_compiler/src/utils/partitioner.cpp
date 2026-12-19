@@ -72,12 +72,18 @@ vpux::Partitioner::Partitioner(AddressType totalSize): _totalSize(totalSize) {
 }
 
 AddressType vpux::Partitioner::alloc(AddressType size, AddressType alignment, Direction dir) {
+    return allocInRange(size, wholeRange(), alignment, dir);
+}
+
+AddressType vpux::Partitioner::allocInRange(AddressType size, Range range, AddressType alignment, Direction dir) {
     assert(size > 0);
     assert(alignment > 0);
+    assert(range.begin < range.end);
+    assert(range.end <= _totalSize);
 
     const PartitionerValidator v(*this);
 
-    return chooseMinimalGap(size, alignment, dir);
+    return chooseMinimalGap(size, alignment, dir, range);
 }
 
 void vpux::Partitioner::allocFixed(AddressType addr, AddressType size) {
@@ -214,33 +220,38 @@ AddressType vpux::Partitioner::maxFreeSize() const {
     });
 }
 
-AddressType vpux::Partitioner::getAddrFromGap(size_t pos, AddressType size, AddressType alignment, Direction dir) {
+AddressType vpux::Partitioner::getAddrFromGap(size_t pos, AddressType size, AddressType alignment, Direction dir,
+                                              Range range) {
     const auto& g = _gaps[pos];
 
-    if (g.size() < size) {
+    // Only the portion of the gap which lies inside the requested range is usable
+    const auto begin = std::max(g.begin, range.begin);
+    const auto end = std::min(g.end, range.end);
+
+    if (begin >= end || (end - begin) < size) {
         return InvalidAddress;
     }
 
     if (dir == Direction::Up) {
-        const auto alignedBegin = alignValUp(g.begin, alignment);
+        const auto alignedBegin = alignValUp(begin, alignment);
 
-        if ((alignedBegin + size) > g.end) {
+        if ((alignedBegin + size) > end) {
             return InvalidAddress;
         }
 
         return alignedBegin;
     } else {
-        auto alignedBegin = alignValUp(g.end - size, alignment);
+        auto alignedBegin = alignValUp(end - size, alignment);
 
-        if ((alignedBegin + size) > g.end) {
-            if (g.begin + alignment > alignedBegin) {
+        if ((alignedBegin + size) > end) {
+            if (begin + alignment > alignedBegin) {
                 return InvalidAddress;
             }
 
             alignedBegin -= alignment;
         }
 
-        if ((alignedBegin + size) > g.end) {
+        if ((alignedBegin + size) > end) {
             return InvalidAddress;
         }
 
@@ -272,57 +283,83 @@ AddressType vpux::Partitioner::useGap(size_t pos, AddressType alignedBegin, Addr
     return alignedBegin;
 }
 
-AddressType vpux::Partitioner::chooseMinimalGap(AddressType size, AddressType alignment, Direction dir) {
+AddressType vpux::Partitioner::chooseMinimalGap(AddressType size, AddressType alignment, Direction dir, Range range) {
     if (_gaps.empty()) {
         return InvalidAddress;
     }
 
-    const auto numGaps = _gaps.size();
+    // Gaps entirely outside of the requested range cannot host the buffer at all.
+    // As gaps are sorted and disjoint, the ones overlapping the range form a
+    // contiguous index interval [firstInd, lastInd].
+    size_t firstInd = 0;
+    size_t lastInd = 0;
+    bool hasOverlap = false;
+    for (size_t i = 0; i < _gaps.size(); ++i) {
+        if (_gaps[i].end <= range.begin) {
+            continue;
+        }
+        if (_gaps[i].begin >= range.end) {
+            break;
+        }
+        if (!hasOverlap) {
+            firstInd = i;
+            hasOverlap = true;
+        }
+        lastInd = i;
+    }
+
+    if (!hasOverlap) {
+        return InvalidAddress;
+    }
+
+    // The last gap in current direction has the lowest priority,
+    // it is checked only if there is no other suitable gap.
+    const auto lowestPriorityInd = (dir == Direction::Up) ? lastInd : firstInd;
 
     int minGapInd = -1;
     auto minGapSize = std::numeric_limits<AddressType>::max();
 
-    // The last gap in current direction has the lowest priority,
-    // it is checked only if there is no other suitable gap.
+    // Gap sizes are compared by their usable (in-range) portion only.
+    const auto usableSize = [&](size_t i) {
+        return std::min(_gaps[i].end, range.end) - std::max(_gaps[i].begin, range.begin);
+    };
+
+    const auto considerGap = [&](size_t i) {
+        if (i == lowestPriorityInd) {
+            return;
+        }
+
+        const auto alignedBegin = getAddrFromGap(i, size, alignment, dir, range);
+        if (alignedBegin == InvalidAddress) {
+            return;
+        }
+
+        const auto gapUsableSize = usableSize(i);
+        if (gapUsableSize < minGapSize) {
+            minGapInd = static_cast<int>(i);
+            minGapSize = gapUsableSize;
+        }
+    };
 
     if (dir == Direction::Up) {
-        for (size_t i = 0; i < numGaps - 1; ++i) {
-            const auto alignedBegin = getAddrFromGap(i, size, alignment, dir);
-            if (alignedBegin != InvalidAddress) {
-                if (_gaps[i].size() < minGapSize) {
-                    minGapInd = static_cast<int>(i);
-                    minGapSize = _gaps[i].size();
-                }
-            }
-        }
-
-        if (minGapInd == -1) {
-            const auto alignedBegin = getAddrFromGap(numGaps - 1, size, alignment, dir);
-            if (alignedBegin != InvalidAddress) {
-                minGapInd = static_cast<int>(numGaps - 1);
-            }
+        for (size_t i = firstInd; i <= lastInd; ++i) {
+            considerGap(i);
         }
     } else {
-        for (size_t i = numGaps - 1; i >= 1; --i) {
-            const auto alignedBegin = getAddrFromGap(i, size, alignment, dir);
-            if (alignedBegin != InvalidAddress) {
-                if (_gaps[i].size() < minGapSize) {
-                    minGapInd = static_cast<int>(i);
-                    minGapSize = _gaps[i].size();
-                }
-            }
+        for (size_t i = lastInd + 1; i-- > firstInd;) {
+            considerGap(i);
         }
+    }
 
-        if (minGapInd == -1) {
-            const auto alignedBegin = getAddrFromGap(0, size, alignment, dir);
-            if (alignedBegin != InvalidAddress) {
-                minGapInd = 0;
-            }
+    if (minGapInd == -1) {
+        const auto alignedBegin = getAddrFromGap(lowestPriorityInd, size, alignment, dir, range);
+        if (alignedBegin != InvalidAddress) {
+            minGapInd = static_cast<int>(lowestPriorityInd);
         }
     }
 
     if (minGapInd != -1) {
-        const auto alignedBegin = getAddrFromGap(static_cast<size_t>(minGapInd), size, alignment, dir);
+        const auto alignedBegin = getAddrFromGap(static_cast<size_t>(minGapInd), size, alignment, dir, range);
         return useGap(static_cast<size_t>(minGapInd), alignedBegin, size);
     }
 

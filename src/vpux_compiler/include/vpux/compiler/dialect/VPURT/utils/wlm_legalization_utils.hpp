@@ -87,4 +87,8 @@ bool verifyBarriersForTaskDescriptorFetch(BarrierInfo& barrierInfo, mlir::func::
 
 bool verifyFetchDmaDependencies(mlir::func::FuncOp func, BarrierInfo& barrierInfo,
                                 ExecutionGroupListMap& executionGroupListMap, vpux::Logger& log);
+
+// Verifies DMAs submitted from SHV tasks. Requires buildTaskQueueTypeMap() and buildWlmTasksDependencies() on
+// barrierInfo
+void verifyShvSubmitDmaGroups(BarrierInfo& barrierInfo, vpux::Logger& log);
 }  // namespace vpux::VPURT

@@ -10,10 +10,12 @@
 #include "vpux/compiler/dialect/VPU/IR/ops/shape_manipulation.hpp"
 #include "vpux/compiler/dialect/VPU/utils/const_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/cost_model/cost_model.hpp"
+#include "vpux/compiler/dialect/VPU/utils/cost_model/layer_vpunn_cost.hpp"
 #include "vpux/compiler/dialect/VPU/utils/generate_tiling.hpp"
 #include "vpux/compiler/dialect/VPU/utils/tile_utils.hpp"
 #include "vpux/compiler/dialect/config/IR/resources.hpp"
 #include "vpux/compiler/dialect/config/IR/utils.hpp"
+#include "vpux/utils/core/scope_exit.hpp"
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/TypeSwitch.h>
@@ -38,6 +40,52 @@ bool hasLargeMulticastedOutputWithMultipleUsers(VPU::ClusteredOpInterface op) {
     return static_cast<double>(outputSize.count()) >
            HK_SWITCH_MAX_OUTPUT_CMX_RATIO * static_cast<double>(cmxSize.count());
 }
+
+// Cost calculations read strategies from IR, so temporarily copy the map's strategies to the operations.
+// Save only attributes that change, then restore them when this scope ends. The map stays unchanged.
+// Make permanent strategy changes after this scope ends, otherwise restoration could undo them.
+class RollbackStrategyScope final {
+public:
+    explicit RollbackStrategyScope(const std::map<VPU::ClusteredOpInterface, VPU::MultiClusterStrategy>& strategies) {
+        _saved.reserve(strategies.size());
+        // If construction fails partway through, undo the changes already made; the destructor will not run.
+        auto restoreOnFailure = llvm::scope_exit([&] {
+            restore();
+        });
+        for (const auto& [op, strategy] : strategies) {
+            auto clusteredOp = op;
+            if (clusteredOp.getMultiClusterStrategy() == strategy) {
+                continue;
+            }
+            _saved.emplace_back(op, op->getAttr(VPU::multiClusterStrategy));
+            clusteredOp.setMultiClusterStrategy(strategy);
+        }
+        // Construction succeeded. Leave the temporary strategies in place; the destructor will restore them.
+        restoreOnFailure.release();
+    }
+
+    ~RollbackStrategyScope() {
+        restore();
+    }
+
+    RollbackStrategyScope(const RollbackStrategyScope&) = delete;
+    RollbackStrategyScope& operator=(const RollbackStrategyScope&) = delete;
+
+private:
+    void restore() {
+        // Each operation appears only once in the map, so attributes can be restored in any order.
+        for (const auto& [op, previous] : _saved) {
+            if (previous != nullptr) {
+                op->setAttr(VPU::multiClusterStrategy, previous);
+            } else {
+                // No attribute existed before this scope.
+                op->removeAttr(VPU::multiClusterStrategy);
+            }
+        }
+    }
+
+    SmallVector<std::pair<VPU::ClusteredOpInterface, mlir::Attribute>> _saved;
+};
 
 }  // namespace
 
@@ -121,47 +169,40 @@ bool SubgraphOptimizer::isValidStrategy(VPU::ClusteredOpInterface clusteredOp, V
     return isCompatibleStrategy(clusteredOp, strategy);
 }
 
+double SubgraphOptimizer::getCandidateCost(VPU::ClusteredOpInterface op, VPU::MultiClusterStrategy strategy) {
+    // Temporarily store the strategy being tested so the map and IR use the same value.
+    const auto insertion = layersWithRollbackStrategy.try_emplace(op, strategy);
+    const auto entry = insertion.first;
+    const auto inserted = insertion.second;
+    const auto previousStrategy = entry->second;
+    // On exit, remove a newly added entry or restore the previously selected strategy.
+    VPUX_SCOPE_EXIT {
+        if (inserted) {
+            static_cast<void>(layersWithRollbackStrategy.erase(entry));
+        } else {
+            entry->second = previousStrategy;
+        }
+    };
+    entry->second = strategy;
+    // Apply the map's strategies to IR. This guard restores IR first; the guard above restores the map next.
+    RollbackStrategyScope rollbackScope(layersWithRollbackStrategy);
+    if (!isValidStrategy(op, strategy)) {
+        return _layerCostModel.COST_MAX;
+    }
+    const auto computeCost = _layerCostModel.getLayerCost(op, strategy);
+    const auto spillingCost = getInputSpillingCostToMultiClusterLayer(op, strategy, _configForFindingRollbackStrategy) +
+                              getOutputSpillingCostToMultiClusterLayer(op, strategy, _configForFindingRollbackStrategy);
+    _log.trace("{0} has compute cost {1} and spilling cost {2}", strategy, computeCost, spillingCost);
+    return computeCost + spillingCost;
+}
+
 /// @brief Return SOK-like strategie with least cost
 /// @details SOK-like strategy may still have input/output spilling in some cases,
 /// So we need to consider spilling costs when rollback
 VPU::MultiClusterStrategy SubgraphOptimizer::getBestInSOKLikeStrategies(VPU::ClusteredOpInterface clusteredOp) {
-    double HKCost = _layerCostModel.COST_MAX;
-
-    if (isValidStrategy(clusteredOp, VPU::MultiClusterStrategy::HKSwitch)) {
-        HKCost = _layerCostModel.getLayerCost(clusteredOp, VPU::MultiClusterStrategy::HKSwitch);
-        _log.trace("HKSwitch has compute cost {0}", HKCost);
-        auto spillingCost = getInputSpillingCostToMultiClusterLayer(clusteredOp, VPU::MultiClusterStrategy::HKSwitch,
-                                                                    _configForFindingRollbackStrategy) +
-                            getOutputSpillingCostToMultiClusterLayer(clusteredOp, VPU::MultiClusterStrategy::HKSwitch,
-                                                                     _configForFindingRollbackStrategy);
-        HKCost += spillingCost;
-        _log.trace("HKSwitch has spilling cost {0}", spillingCost);
-    }
-
-    double SOKCost = _layerCostModel.COST_MAX;
-    if (isValidStrategy(clusteredOp, VPU::MultiClusterStrategy::SplitOverKernel)) {
-        SOKCost = _layerCostModel.getLayerCost(clusteredOp, VPU::MultiClusterStrategy::SplitOverKernel);
-        _log.trace("SplitOverKernel has compute cost {0}", SOKCost);
-        auto spillingCost =
-                getInputSpillingCostToMultiClusterLayer(clusteredOp, VPU::MultiClusterStrategy::SplitOverKernel,
-                                                        _configForFindingRollbackStrategy) +
-                getOutputSpillingCostToMultiClusterLayer(clusteredOp, VPU::MultiClusterStrategy::SplitOverKernel,
-                                                         _configForFindingRollbackStrategy);
-        SOKCost += spillingCost;
-        _log.trace("SplitOverKernel has spilling cost {0}", spillingCost);
-    }
-
-    double clusteringCost = _layerCostModel.COST_MAX;
-    if (isValidStrategy(clusteredOp, VPU::MultiClusterStrategy::Clustering)) {
-        clusteringCost = _layerCostModel.getLayerCost(clusteredOp, VPU::MultiClusterStrategy::Clustering);
-        _log.trace("Clustering has compute cost {0}", clusteringCost);
-        auto spillingCost = getInputSpillingCostToMultiClusterLayer(clusteredOp, VPU::MultiClusterStrategy::Clustering,
-                                                                    _configForFindingRollbackStrategy) +
-                            getOutputSpillingCostToMultiClusterLayer(clusteredOp, VPU::MultiClusterStrategy::Clustering,
-                                                                     _configForFindingRollbackStrategy);
-        clusteringCost += spillingCost;
-        _log.trace("Clustering has spilling cost {0}", spillingCost);
-    }
+    const auto HKCost = getCandidateCost(clusteredOp, VPU::MultiClusterStrategy::HKSwitch);
+    const auto SOKCost = getCandidateCost(clusteredOp, VPU::MultiClusterStrategy::SplitOverKernel);
+    const auto clusteringCost = getCandidateCost(clusteredOp, VPU::MultiClusterStrategy::Clustering);
 
     if ((HKCost < SOKCost) && (HKCost <= clusteringCost)) {
         _log.trace("HKSwitch is selected with cost {0}", HKCost);
@@ -190,47 +231,11 @@ VPU::MultiClusterStrategy SubgraphOptimizer::getBestInSOKLikeStrategies(VPU::Clu
 /// @details SOH-like strategy may still have input/output spilling in some cases,
 /// So we need to consider spilling costs when rollback
 VPU::MultiClusterStrategy SubgraphOptimizer::getBestInSOHLikeStrategies(VPU::ClusteredOpInterface clusteredOp) {
-    double SOHCost = _layerCostModel.COST_MAX;
-    double SOHOverlappedCost = _layerCostModel.COST_MAX;
-    if (isValidStrategy(clusteredOp, VPU::MultiClusterStrategy::SplitOverHeight)) {
-        SOHCost = _layerCostModel.getLayerCost(clusteredOp, VPU::MultiClusterStrategy::SplitOverHeight);
-        _log.trace("SplitOverHeight has compute cost {0}", SOHCost);
-        auto spillingCost =
-                getInputSpillingCostToMultiClusterLayer(clusteredOp, VPU::MultiClusterStrategy::SplitOverHeight,
-                                                        _configForFindingRollbackStrategy) +
-                getOutputSpillingCostToMultiClusterLayer(clusteredOp, VPU::MultiClusterStrategy::SplitOverHeight,
-                                                         _configForFindingRollbackStrategy);
-        SOHCost += spillingCost;
-        _log.trace("SplitOverHeight has spilling cost {0}", spillingCost);
-    }
+    const auto SOHCost = getCandidateCost(clusteredOp, VPU::MultiClusterStrategy::SplitOverHeight);
     // Currently only compressedConv op has SplitOverHeightOverlapped strategy on VPUX37XX
     // For general implementation, we consider both SOH & SOHO.
-    if (isValidStrategy(clusteredOp, VPU::MultiClusterStrategy::SplitOverHeightOverlapped)) {
-        SOHOverlappedCost =
-                _layerCostModel.getLayerCost(clusteredOp, VPU::MultiClusterStrategy::SplitOverHeightOverlapped);
-        _log.trace("SplitOverHeightOverlapped has compute cost {0}", SOHOverlappedCost);
-        auto spillingCost = getInputSpillingCostToMultiClusterLayer(
-                                    clusteredOp, VPU::MultiClusterStrategy::SplitOverHeightOverlapped,
-                                    _configForFindingRollbackStrategy) +
-                            getOutputSpillingCostToMultiClusterLayer(
-                                    clusteredOp, VPU::MultiClusterStrategy::SplitOverHeightOverlapped,
-                                    _configForFindingRollbackStrategy);
-        SOHOverlappedCost += spillingCost;
-        _log.trace("SplitOverHeightOverlapped has spilling cost {0}", spillingCost);
-    }
-
-    double HKCost = _layerCostModel.COST_MAX;
-
-    if (isValidStrategy(clusteredOp, VPU::MultiClusterStrategy::HKSwitch)) {
-        HKCost = _layerCostModel.getLayerCost(clusteredOp, VPU::MultiClusterStrategy::HKSwitch);
-        _log.trace("HKSwitch has compute cost {0}", HKCost);
-        auto spillingCost = getInputSpillingCostToMultiClusterLayer(clusteredOp, VPU::MultiClusterStrategy::HKSwitch,
-                                                                    _configForFindingRollbackStrategy) +
-                            getOutputSpillingCostToMultiClusterLayer(clusteredOp, VPU::MultiClusterStrategy::HKSwitch,
-                                                                     _configForFindingRollbackStrategy);
-        HKCost += spillingCost;
-        _log.trace("HKSwitch has spilling cost {0}", spillingCost);
-    }
+    const auto SOHOverlappedCost = getCandidateCost(clusteredOp, VPU::MultiClusterStrategy::SplitOverHeightOverlapped);
+    const auto HKCost = getCandidateCost(clusteredOp, VPU::MultiClusterStrategy::HKSwitch);
 
     if (SOHCost != _layerCostModel.COST_MAX && SOHOverlappedCost != _layerCostModel.COST_MAX) {
         auto resStrategy = (SOHCost <= SOHOverlappedCost ? VPU::MultiClusterStrategy::SplitOverHeight
@@ -827,6 +832,7 @@ bool SubgraphOptimizer::hasInputSpillingToMultiClusterLayer(VPU::ClusteredOpInte
 bool SubgraphOptimizer::hasInputSpillingToMultiClusterLayer(VPU::ClusteredOpInterface origClusteredOp,
                                                             mlir::Value input, VPU::MultiClusterStrategy origStrategy,
                                                             const SubgraphOptConfig& config) {
+    MultiClusterStrategySetter candidateScope(origClusteredOp, origStrategy);
     if (mlir::isa<mlir::BlockArgument>(input)) {
         return false;
     }
@@ -848,6 +854,7 @@ bool SubgraphOptimizer::hasInputSpillingToMultiClusterLayer(VPU::ClusteredOpInte
         auto parentStrategy = config.useRollbackStrategy
                                       ? getRollbackStrategy(parentClusteredOp)
                                       : _layerCostModel.getMultiClusterStrategyValue(parentClusteredOp);
+        MultiClusterStrategySetter parentScope(parentClusteredOp, parentStrategy);
         if (config.checkConcatRelatedSpilling &&
             hasSpillingRelatedToConcat(parentClusteredOp, parentStrategy, origClusteredOp, origStrategy, config)) {
             return true;
@@ -916,6 +923,25 @@ bool SubgraphOptimizer::hasOutputSpillingToMultiClusterLayer(VPU::ClusteredOpInt
                                                              mlir::Operation* userOp,
                                                              VPU::MultiClusterStrategy origStrategy,
                                                              const SubgraphOptConfig& config) {
+    MultiClusterStrategySetter producerScope(origClusteredOp, origStrategy);
+    // Follow the cast operations between the producer and compute consumer. Producer output-distribution inference
+    // reads the consumer's strategy attribute, so apply the strategy being evaluated before inference.
+    auto* computeUser = userOp;
+    while (mlir::isa_and_nonnull<VPU::QuantizeCastOp, VPU::GroupSparseTensorOp>(computeUser) ||
+           (mlir::isa_and_nonnull<VPU::ShapeCastOp, VPU::DistributedCastOpInterface>(computeUser) &&
+            computeUser->hasOneUse())) {
+        computeUser = firstUserInProgramOrder(computeUser);
+    }
+    // Keep the consumer's rollback strategy (or current strategy when rollback is disabled) installed
+    // throughout the remaining checks.
+    std::unique_ptr<MultiClusterStrategySetter> consumerScope;
+    if (auto consumer = mlir::dyn_cast_or_null<VPU::ClusteredOpInterface>(computeUser)) {
+        if (_layerCostModel.hasMultiClusterStrategy(consumer)) {
+            const auto strategy = config.useRollbackStrategy ? getRollbackStrategy(consumer)
+                                                             : _layerCostModel.getMultiClusterStrategyValue(consumer);
+            consumerScope = std::make_unique<MultiClusterStrategySetter>(consumer, strategy);
+        }
+    }
     auto propagateShapeCast = false;
 
     if (mlir::isa<VPU::QuantizeCastOp, VPU::GroupSparseTensorOp>(userOp)) {
@@ -997,17 +1023,10 @@ bool SubgraphOptimizer::hasOutputSpillingToMultiClusterLayer(VPU::ClusteredOpInt
             return true;
         }
 
-        const auto maybeExistingStrategy = origClusteredOp.getMultiClusterStrategy();
-        origClusteredOp.setMultiClusterStrategy(origStrategy);
         auto userInputWithDistribution =
                 _layerCostModel.getInputWithDistribution(userClusteredOp, origClusteredOp.getOperation(), userStrategy);
         auto origOpCastedOutputWithDistribution =
                 std::make_pair(mlir::cast<mlir::Type>(origOpCastedOutputType), origOpCastedOutputDistribution);
-        if (maybeExistingStrategy.has_value()) {
-            origClusteredOp.setMultiClusterStrategy(maybeExistingStrategy.value());
-        } else {
-            origClusteredOp->removeAttr(VPU::multiClusterStrategy);
-        }
         if (_layerCostModel.hasSpilling(origClusteredOp, origOpCastedOutputWithDistribution,
                                         userInputWithDistribution)) {
             return true;
@@ -1131,6 +1150,8 @@ void SubgraphOptimizer::optimizeStrategyAvoidSpillingOnSubgraph(VPU::ClusteredOp
                                currentOp->getLoc(), rollbackStrategy);
         }
 
+        RollbackStrategyScope neighbourScope(layersWithRollbackStrategy);
+
         // Check if the child layer needs rollback strategy.
         // Iterate users in stable program order so the rollback BFS exploration (and the resulting
         // strategies) does not depend on use-list ordering.
@@ -1235,87 +1256,15 @@ void SubgraphOptimizer::optimizeStrategyAvoidSpillingOnSubgraph(VPU::ClusteredOp
         }
     }
 
-    // Calculate original cost and rollback cost
-    double originalCost = 0;
-    double rollbackCost = 0;
-    llvm::DenseSet<mlir::Operation*> opsWithOutputSpillingCounted;
-    for (auto opWithStrategy : layersWithRollbackStrategy) {
-        auto clusteredTask = opWithStrategy.first;
-        auto newStrategy = opWithStrategy.second;
-        auto oldStrategy = _layerCostModel.getMultiClusterStrategyValue(clusteredTask);
-
-        // compute cost + weights dma cost
-        auto originalBasicCost = _layerCostModel.getLayerCost(clusteredTask, oldStrategy);
-        auto rollbackBasicCost = _layerCostModel.getLayerCost(clusteredTask, newStrategy);
-        // workaround for incorrect strategy rollback when INVALID_COST is caught
-        // it can be remove when INPUT_TOO_BIG issue is solved in E#79152
-        if (originalBasicCost >= VPU::INVALID_COST_BASE) {
-            _log.warning("An INVALID_COST is caught, skip subgraph optimization");
-            return;
-        }
-
-        _log.trace("[Subgraph Optimizer] add original cost {0} for op {1} at {2} with strategy {3}", originalBasicCost,
-                   clusteredTask->getName(), clusteredTask->getLoc(), oldStrategy);
-        _log.trace("[Subgraph Optimizer] add rollback cost {0} for op {1} at {2} with strategy {3}", rollbackBasicCost,
-                   clusteredTask->getName(), clusteredTask->getLoc(), newStrategy);
-
-        originalCost += originalBasicCost;
-        rollbackCost += rollbackBasicCost;
-
-        // input spilling cost is calculated by the output spilling cost of parent
-        SmallVector<mlir::Value> layerInputs;
-        if (auto eltwiseOp = mlir::dyn_cast<VPU::NCEEltwiseOp>(clusteredTask.getOperation())) {
-            layerInputs.push_back(eltwiseOp.getInput1());
-            layerInputs.push_back(eltwiseOp.getInput2());
-        } else if (auto concatOp = mlir::dyn_cast<VPU::ConcatOp>(clusteredTask.getOperation())) {
-            layerInputs = concatOp.getInputs();
-        } else {
-            layerInputs.push_back(clusteredTask->getOperand(0));
-        }
-
-        for (auto input : layerInputs) {
-            auto parent = input.getDefiningOp();
-            if ((parent != nullptr) && (_layerCostModel.hasMultiClusterStrategy(parent)) &&
-                (!opsWithOutputSpillingCounted.contains(parent))) {
-                auto clusteredParent = mlir::dyn_cast<ClusteredOpInterface>(parent);
-                auto parentOldStrategy = _layerCostModel.getMultiClusterStrategyValue(clusteredParent);
-                auto parentNewStrategy = getRollbackStrategy(clusteredParent);
-
-                auto originalInputSpillingCost = getOutputSpillingCostToMultiClusterLayer(
-                        clusteredParent, parentOldStrategy, _configForCalcOrigCost);
-                _log.trace("[Subgraph Optimizer] add original input spilling cost {0} from op {1} at {2} with strategy "
-                           "{3}",
-                           originalInputSpillingCost, parent->getName(), parent->getLoc(), parentOldStrategy);
-                auto rollbackInputSpillingCost = getOutputSpillingCostToMultiClusterLayer(
-                        clusteredParent, parentNewStrategy, _configForCalcRollbackCost);
-                _log.trace("[Subgraph Optimizer] add rollback input spilling cost {0} from op {1} at {2} with strategy "
-                           "{3}",
-                           rollbackInputSpillingCost, parent->getName(), parent->getLoc(), parentNewStrategy);
-
-                originalCost += originalInputSpillingCost;
-                rollbackCost += rollbackInputSpillingCost;
-                opsWithOutputSpillingCounted.insert(parent);
-            }
-        }
-
-        // output spilling cost
-        if (!opsWithOutputSpillingCounted.count(clusteredTask)) {
-            auto originalOutputSpillingCost =
-                    getOutputSpillingCostToMultiClusterLayer(clusteredTask, oldStrategy, _configForCalcOrigCost);
-            auto rollbackOutputSpillingCost =
-                    getOutputSpillingCostToMultiClusterLayer(clusteredTask, newStrategy, _configForCalcRollbackCost);
-            _log.trace("[Subgraph Optimizer] add original output spilling cost {0} for op {1} at {2} with strategy {3}",
-                       originalOutputSpillingCost, clusteredTask->getName(), clusteredTask->getLoc(), oldStrategy);
-            _log.trace("[Subgraph Optimizer] add rollback output spilling cost {0} for op {1} at {2} with strategy {3}",
-                       rollbackOutputSpillingCost, clusteredTask->getName(), clusteredTask->getLoc(), newStrategy);
-
-            originalCost += originalOutputSpillingCost;
-            rollbackCost += rollbackOutputSpillingCost;
-            opsWithOutputSpillingCounted.insert(clusteredTask);
-        }
+    // Evaluate the original graph before installing the complete rollback graph.
+    const auto originalCost = getSubgraphCost(_configForCalcOrigCost);
+    if (!originalCost.has_value()) {
+        _log.warning("An INVALID_COST is caught, skip subgraph optimization");
+        return;
     }
+    const auto rollbackCost = getSubgraphCost(_configForCalcRollbackCost).value();
 
-    if (rollbackCost < originalCost) {
+    if (rollbackCost < originalCost.value()) {
         for (auto& opWithStrategy : layersWithRollbackStrategy) {
             auto clusteredTask = opWithStrategy.first;
             auto newStrategy = opWithStrategy.second;
@@ -1326,7 +1275,7 @@ void SubgraphOptimizer::optimizeStrategyAvoidSpillingOnSubgraph(VPU::ClusteredOp
     } else {
         _log.debug("[Subgraph Optimizer] Rollback unnecessary! Strategies do not change");
     }
-    _log.debug("[Subgraph Optimizer] Rollback cost: {0} , Current cost: {1}", rollbackCost, originalCost);
+    _log.debug("[Subgraph Optimizer] Rollback cost: {0} , Current cost: {1}", rollbackCost, originalCost.value());
 
     // Adjust input NCEPermute strategy to be aligned with current SOC supported NCE
     // clustered op to avoid spilling. Accurate DMA cost model is needed to remove this check.
@@ -1349,6 +1298,73 @@ void SubgraphOptimizer::optimizeStrategyAvoidSpillingOnSubgraph(VPU::ClusteredOp
             inputClusteredPermuteOp.setMultiClusterStrategy(VPU::MultiClusterStrategy::SplitOverHeightOverlapped);
         }
     }
+}
+
+std::optional<double> SubgraphOptimizer::getSubgraphCost(const SubgraphOptConfig& config) {
+    const auto costKind = config.useRollbackStrategy ? "rollback" : "original";
+    std::unique_ptr<RollbackStrategyScope> rollbackScope;
+    if (config.useRollbackStrategy) {
+        rollbackScope = std::make_unique<RollbackStrategyScope>(layersWithRollbackStrategy);
+    }
+    double cost = 0;
+    llvm::DenseSet<mlir::Operation*> opsWithOutputSpillingCounted;
+    // Process operations in IR order, not memory-address order, to keep cost sums and spill counting consistent.
+    SmallVector<VPU::ClusteredOpInterface> rollbackOps(llvm::make_first_range(layersWithRollbackStrategy));
+    llvm::sort(rollbackOps, [](VPU::ClusteredOpInterface lhs, VPU::ClusteredOpInterface rhs) {
+        return lhs->isBeforeInBlock(rhs);
+    });
+    for (auto clusteredTask : rollbackOps) {
+        auto strategy = _layerCostModel.getMultiClusterStrategyValue(clusteredTask);
+
+        // compute cost + weights dma cost
+        auto basicCost = _layerCostModel.getLayerCost(clusteredTask, strategy);
+        // workaround for incorrect strategy rollback when INVALID_COST is caught
+        // it can be remove when INPUT_TOO_BIG issue is solved in E#79152
+        if (!config.useRollbackStrategy && basicCost >= VPU::INVALID_COST_BASE) {
+            return std::nullopt;
+        }
+
+        _log.trace("[Subgraph Optimizer] add {0} cost {1} for op {2} at {3} with strategy {4}", costKind, basicCost,
+                   clusteredTask->getName(), clusteredTask->getLoc(), strategy);
+        cost += basicCost;
+
+        // input spilling cost is calculated by the output spilling cost of parent
+        SmallVector<mlir::Value> layerInputs;
+        if (auto eltwiseOp = mlir::dyn_cast<VPU::NCEEltwiseOp>(clusteredTask.getOperation())) {
+            layerInputs.push_back(eltwiseOp.getInput1());
+            layerInputs.push_back(eltwiseOp.getInput2());
+        } else if (auto concatOp = mlir::dyn_cast<VPU::ConcatOp>(clusteredTask.getOperation())) {
+            layerInputs = concatOp.getInputs();
+        } else {
+            layerInputs.push_back(clusteredTask->getOperand(0));
+        }
+
+        for (auto input : layerInputs) {
+            auto parent = input.getDefiningOp();
+            if ((parent != nullptr) && (_layerCostModel.hasMultiClusterStrategy(parent)) &&
+                (!opsWithOutputSpillingCounted.contains(parent))) {
+                auto clusteredParent = mlir::dyn_cast<ClusteredOpInterface>(parent);
+                auto parentStrategy = _layerCostModel.getMultiClusterStrategyValue(clusteredParent);
+                const auto spillingCost =
+                        getOutputSpillingCostToMultiClusterLayer(clusteredParent, parentStrategy, config);
+                _log.trace("[Subgraph Optimizer] add {0} input spilling cost {1} from op {2} at {3} with strategy {4}",
+                           costKind, spillingCost, parent->getName(), parent->getLoc(), parentStrategy);
+                cost += spillingCost;
+                opsWithOutputSpillingCounted.insert(parent);
+            }
+        }
+
+        // output spilling cost
+        if (!opsWithOutputSpillingCounted.count(clusteredTask)) {
+            const auto spillingCost = getOutputSpillingCostToMultiClusterLayer(clusteredTask, strategy, config);
+            _log.trace("[Subgraph Optimizer] add {0} output spilling cost {1} for op {2} at {3} with strategy {4}",
+                       costKind, spillingCost, clusteredTask->getName(), clusteredTask->getLoc(), strategy);
+            cost += spillingCost;
+            opsWithOutputSpillingCounted.insert(clusteredTask);
+        }
+    }
+
+    return cost;
 }
 
 /*
@@ -1537,6 +1553,7 @@ void SubgraphOptimizer::optimizeStrategyAvoidSpillingOnModel() {
         removeClusteringStrategyAvoidSpillingOnSubgraph(clusteredOp);
     };
     _func.walk<mlir::WalkOrder::PostOrder, mlir::ReverseIterator>(clusteringOptimizationCallBack);
+    _layerCostModel.printCostCacheStatistics("subgraph optimization");
 }
 
 /* Perform those optimizations that are only for single layers or a single producer and its consumer(s)
@@ -1604,4 +1621,5 @@ void SubgraphOptimizer::optimizeStrategyPairsOnModel() {
         removeClusteringStrategyAvoidSpillingOnSubgraph(clusteredOp);
     };
     _func.walk<mlir::WalkOrder::PostOrder, mlir::ReverseIterator>(clusteringOptimizationCallBack);
+    _layerCostModel.printCostCacheStatistics("local optimization");
 }

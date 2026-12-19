@@ -15,10 +15,10 @@
 #include "vpux/compiler/dialect/VPU/utils/tiling_pass_config_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_scheduling_factory.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vf_axis_increment.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vf_cost_strategy_factory.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vf_merge_configuration.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vertical_fusion_utils.hpp"
-#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vf_axis_increment.hpp"
 #include "vpux/compiler/dialect/const/ops.hpp"
 #include "vpux/compiler/utils/attributes.hpp"
 #include "vpux/compiler/utils/infer_output_shape.hpp"
@@ -35,56 +35,80 @@ std::optional<int64_t> findOptimalTilingStrategyInRange(
         int64_t& maxNTiles, std::unique_ptr<IVFAxisIncrement>& axisIncrement, ArrayRef<int64_t> origTilingArray,
         TilingOperationStorage::UPtr& minStorage, TilingOperationStorage::UPtr& maxStorage, VFConfig& config,
         bool enableOutputTileAdjustmentForSW, Logger log) {
-    auto returnFailure = [&minStorage]() -> std::optional<int64_t> {
-        minStorage.reset();
-        return std::nullopt;
-    };
-
     const auto origMaxTile = maxNTiles;
     SmallVector<int64_t> tilingMaxStrategy(origTilingArray.begin(), origTilingArray.end());
     SmallVector<int64_t> tilingArray(origTilingArray.begin(), origTilingArray.end());
 
+    // The upper bound (origMaxTile) was already validated by getOptimalTilingStrategy (via
+    // scheduling->validate on maxStorage) before this helper was called, so it is always a valid
+    // fallback. When no smaller valid tiling is found, return origMaxTile with its validated storage
+    // instead of failing -- otherwise a VF case whose only valid candidate is the upper bound would
+    // be wrongly rejected.
+    auto returnUpperBound = [&minStorage, &maxStorage, origMaxTile]() -> std::optional<int64_t> {
+        minStorage.reset(maxStorage.release());
+        return origMaxTile;
+    };
+
+    std::optional<int64_t> bestValidTiles;
     // Binary search: find minimal valid tiling number within [minNTiles, maxNTiles)
     while (minNTiles < maxNTiles) {
         // Check convergence: if next increment equals max, it is the boundary
         auto nextValueFromMin = minNTiles;
         axisIncrement->increasedValue(nextValueFromMin, maxNTiles);
         if (maxNTiles == nextValueFromMin) {
-            // Use maxStorage if returning origMaxTile, otherwise minStorage already set
-            if (maxNTiles == origMaxTile) {
-                minStorage.reset(maxStorage.release());
+            if (bestValidTiles.has_value()) {
+                return bestValidTiles.value();
             }
-            return maxNTiles;
+            return returnUpperBound();
         }
 
-        // Calculate middle point
-        auto currentNTiles = axisIncrement->getMiddleValue(minNTiles, maxNTiles);
-        if (currentNTiles == minNTiles) {
-            return returnFailure();
+        auto calcValidStrategy = [&]()
+                -> mlir::FailureOr<std::tuple<int64_t, int64_t, std::unique_ptr<vpux::VPU::TilingOperationStorage>>> {
+            mlir::FailureOr<SmallVector<int64_t>> validStrategy = mlir::failure();
+            auto midPoint = maxNTiles;
+            std::unique_ptr<TilingOperationStorage> opStorage;
+            while (mlir::failed(validStrategy)) {
+                if (minNTiles >= maxNTiles) {
+                    return mlir::failure();
+                }
+                // Calculate middle point
+                midPoint = axisIncrement->getMiddleValue(minNTiles, maxNTiles);
+                if (midPoint == minNTiles) {
+                    return mlir::failure();
+                }
+
+                // Get valid tiling strategy for currentNTiles
+                tilingMaxStrategy[dim.ind()] = maxNTiles;
+                tilingArray[dim.ind()] = midPoint;
+
+                opStorage = std::make_unique<TilingOperationStorage>();
+                validStrategy = getMinimalValidTilingStrategyFromRange(config, tilingArray, tilingMaxStrategy, dim,
+                                                                       opStorage, enableOutputTileAdjustmentForSW, log);
+                if (mlir::failed(validStrategy)) {
+                    maxNTiles = midPoint;
+                }
+            }
+            auto currentNTiles = validStrategy.value()[dim.ind()];
+            return std::make_tuple(currentNTiles, midPoint, std::move(opStorage));
+        };
+
+        auto validStrategyResult = calcValidStrategy();
+        if (mlir::failed(validStrategyResult)) {
+            if (bestValidTiles.has_value()) {
+                return bestValidTiles.value();
+            }
+            return returnUpperBound();
         }
-
-        // Get valid tiling strategy for currentNTiles
-        tilingMaxStrategy[dim.ind()] = maxNTiles;
-        tilingArray[dim.ind()] = currentNTiles;
-
-        auto opStorage = std::make_unique<TilingOperationStorage>();
-        auto validStrategy = getMinimalValidTilingStrategyFromRange(config, tilingArray, tilingMaxStrategy, dim,
-                                                                    opStorage, enableOutputTileAdjustmentForSW, log);
-        if (mlir::failed(validStrategy)) {
-            return returnFailure();
-        }
-
-        currentNTiles = validStrategy.value()[dim.ind()];
-
-        // Handle reaching upper bound
-        if (currentNTiles == maxNTiles) {
-            minStorage.reset(opStorage.release());
-            return currentNTiles;
-        }
+        auto [currentNTiles, midPoint, opStorage] = std::move(*validStrategyResult);
 
         // Update search range based on validation result
         if (scheduling->validate(config, opStorage)) {
-            maxNTiles = currentNTiles;
+            if (currentNTiles == maxNTiles) {
+                maxNTiles = midPoint;
+            } else {
+                maxNTiles = currentNTiles;
+            }
+            bestValidTiles = currentNTiles;
             minStorage.reset(opStorage.release());
             log.trace("Valid tiling found: tiles={0}", currentNTiles);
         } else {
@@ -92,8 +116,11 @@ std::optional<int64_t> findOptimalTilingStrategyInRange(
             log.trace("Invalid tiling: tiles={0}, searching higher", currentNTiles);
         }
     }
+    if (bestValidTiles.has_value()) {
+        return bestValidTiles.value();
+    }
 
-    return returnFailure();
+    return returnUpperBound();
 }
 }  // namespace
 
@@ -248,7 +275,6 @@ VPU::VF::v2::VFCase getVFCaseWithTiling(
         if (numTiles.has_value()) {
             mergedCase.setTilingNumber(dim, numTiles.value());
             mergedCase.setScheduling(currentCheck);
-
             if (currentCheck->nextChecks().empty()) {
                 mergedCase.setTilingStorage(std::move(minStorage));
                 return mergedCase;
@@ -274,7 +300,8 @@ std::optional<VFCase> findBestVFCaseFromSplits(VFConfig& config, ArrayRef<VFSpli
                                                const std::function<int64_t(Dim, const VFSplit&)>& maxNumCalc,
                                                const std::unique_ptr<VPU::LayerVPUNNCost>& costFunction,
                                                bool enableOutputTileAdjustmentForSW, Logger log, mlir::MLIRContext* ctx,
-                                               const SplitFilterFn& splitFilter, VFMergeCostMode costMode) {
+                                               const SplitFilterFn& splitFilter, VFMergeCostMode costMode,
+                                               const std::function<bool(const VFCase&)>& candidateFilter) {
     if (splits.empty()) {
         return std::nullopt;
     }
@@ -298,6 +325,10 @@ std::optional<VFCase> findBestVFCaseFromSplits(VFConfig& config, ArrayRef<VFSpli
         auto vfCase = getVFCaseWithTiling(config, dim, splits[splitIndex], minNumCalc, maxNumCalc,
                                           enableOutputTileAdjustmentForSW, log, vfSchedulingChecks);
         if (!vfCase.isInitialized()) {
+            return;
+        }
+
+        if (candidateFilter != nullptr && candidateFilter(vfCase)) {
             return;
         }
 
@@ -409,7 +440,8 @@ VPU::VF::v2::VFSplit getVFSplit(vpux::NDTypeInterface outputType, mlir::Operatio
             auto distribution = VPU::DistributionInfo::getClassFromAttr(
                     mlir::cast<VPU::DistributedTensorType>(outputType).getDistribution());
             if (distribution.getMemoryShapes().empty()) {
-                auto optMemoryShapes = VPU::getPerClusterMemoryShapes(outputShape, distribution);
+                auto optMemoryShapes =
+                        VPU::getPerClusterMemoryShapes(outputType.getContext(), outputShape, distribution);
                 if (optMemoryShapes.has_value()) {
                     outputShape = Shape(optMemoryShapes.value().front());
                 }
@@ -856,7 +888,11 @@ StrategyCost extractBaselineCost(mlir::Operation* operation, ShapeRef tilingDims
         SmallVector<mlir::Operation*> chain;
         const auto isParentOperation = [&](mlir::Operation* clstParent, mlir::Value erlstResult) {
             auto prevOp = clstParent;
-            while (auto prevValue = findProducerValue(prevOp->getOperand(0))) {
+            while (prevOp->getNumOperands() != 0) {
+                auto prevValue = findProducerValue(prevOp->getOperand(0));
+                if (prevValue == nullptr) {
+                    return false;
+                }
                 // producer of previous Op is the same as the output of earliest parent that feeds into current
                 // operation
                 if (prevValue == erlstResult) {

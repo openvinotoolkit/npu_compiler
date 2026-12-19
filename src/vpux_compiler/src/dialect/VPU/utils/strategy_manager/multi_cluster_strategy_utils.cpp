@@ -27,6 +27,7 @@
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/nce_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/op_tiling_cache.hpp"
+#include "vpux/compiler/dialect/VPU/utils/overlap_distribution_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/scheduling/temporal_tiling_driver.hpp"
 #include "vpux/compiler/dialect/VPU/utils/singleton_cache.hpp"
 #include "vpux/compiler/dialect/VPU/utils/sparsity_utils.hpp"
@@ -39,8 +40,8 @@
 #include "vpux/compiler/dialect/const/ops.hpp"
 #include "vpux/compiler/utils/sparsity.hpp"
 #include "vpux/utils/core/numeric.hpp"
-#include "vpux/utils/core/scope_exit.hpp"
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/TypeSwitch.h>
 
@@ -260,6 +261,14 @@ void LayerCostModel::printNNCacheStatistics() const {
     _log.info("[NN Cache statistics]  {0}", _layerCostModel->getDPUPreloadedCacheCounter().printString());
 }
 
+void LayerCostModel::printCostCacheStatistics(StringRef phase) const {
+    _log.debug("[LayerCostModel] cost cache for {0} ({1}): {2} cacheable NCE ops, {3} bypassed NCE ops; "
+               "{4} hits, {5} misses, {6} bypassed queries (dependency search limit {7} ops)",
+               _func->getAttr("sym_name"), phase, _costCache->dependencies.size(), _costCache->uncacheableOps.size(),
+               _costCache->hits, _costCache->misses, _costCache->bypassedQueries,
+               CostCacheStorage::maxLocalContextOperations);
+}
+
 std::pair<mlir::Type, TensorDistributionMap> LayerCostModel::getInputWithDistribution(
         VPU::ClusteredOpInterface origOp, mlir::Operation* parentOp,
         VPU::MultiClusterStrategy specifiedStrategy) const {
@@ -448,6 +457,139 @@ double LayerCostModel::computeSplitEfficiency(VPU::NCEOpInterface nceOp, VPU::Mu
                              calculateMPEVolume(VPU::MPEMode::CUBOID_16x16, perClusterShape)});
 }
 
+std::optional<double> LayerCostModel::CostCacheStorage::findCost(VPU::NCEOpInterface op,
+                                                                 ArrayRef<mlir::Attribute> strategies,
+                                                                 unsigned candidate) const {
+    const auto found = costs.find(op);
+    if (found == costs.end()) {
+        return std::nullopt;
+    }
+    for (const auto& context : found->second) {
+        if (ArrayRef<mlir::Attribute>(context.strategies) != strategies) {
+            continue;
+        }
+        for (const auto& entry : context.candidates) {
+            if (entry.first == candidate) {
+                return entry.second;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void LayerCostModel::CostCacheStorage::cacheCost(VPU::NCEOpInterface op, ArrayRef<mlir::Attribute> strategies,
+                                                 unsigned candidate, double cost) {
+    auto& contexts = costs[op];
+    for (auto& context : contexts) {
+        if (ArrayRef<mlir::Attribute>(context.strategies) == strategies) {
+            for (const auto& entry : context.candidates) {
+                if (entry.first == candidate) {
+                    return;
+                }
+            }
+            context.candidates.emplace_back(candidate, cost);
+            return;
+        }
+    }
+    // Retain two contexts for temporary strategy changes; a third evicts only this op's oldest context.
+    if (contexts.size() == 2) {
+        contexts.erase(contexts.begin());
+    }
+    ContextCosts context;
+    context.strategies.append(strategies.begin(), strategies.end());
+    context.candidates.emplace_back(candidate, cost);
+    contexts.push_back(std::move(context));
+}
+
+// Cache neighbour identities once, then snapshot current strategies without walking the function.
+// Graph topology must remain unchanged for the lifetime of the shared cost cache.
+std::optional<SmallVector<mlir::Attribute, 8>> LayerCostModel::getLocalStrategyContext(VPU::NCEOpInterface nceOp) {
+    if (_costCache->uncacheableOps.contains(nceOp)) {
+        return std::nullopt;
+    }
+    auto found = _costCache->dependencies.find(nceOp);
+    if (found == _costCache->dependencies.end()) {
+        constexpr auto maxLocalContextOperations = CostCacheStorage::maxLocalContextOperations;
+        const auto bypassCache = [&] {
+            _costCache->uncacheableOps.insert(nceOp);
+            return std::nullopt;
+        };
+        std::set<VPU::ClusteredOpInterface> dependencies;
+        auto clusteredOp = mlir::cast<VPU::ClusteredOpInterface>(nceOp.getOperation());
+        // Distribution inference can depend on both input siblings and output consumers.
+        const auto siblings = _siblingsOpsAnalysis.getSiblings(clusteredOp);
+        const auto consumers = _siblingsOpsAnalysis.getConsumers(clusteredOp);
+        dependencies.insert(siblings.begin(), siblings.end());
+        dependencies.insert(consumers.begin(), consumers.end());
+        if (dependencies.size() > maxLocalContextOperations) {
+            return bypassCache();
+        }
+
+        llvm::DenseSet<mlir::Operation*> visited;
+        SmallVector<mlir::Operation*> pending{nceOp.getOperation()};
+        // Shared paths can make each layer search a large part of the graph.
+        // Limit the search and stored dependencies to avoid compilation timeouts and oversized cache entries.
+        while (!pending.empty()) {
+            auto* operation = pending.pop_back_val();
+            if (!visited.insert(operation).second) {
+                continue;
+            }
+            if (visited.size() > maxLocalContextOperations) {
+                // Skip caching instead of saving an incomplete list or all strategies in the function.
+                return bypassCache();
+            }
+            if (auto clustered = mlir::dyn_cast<VPU::ClusteredOpInterface>(operation)) {
+                dependencies.insert(clustered);
+                // Include all Concat paths: CMX passthrough eligibility can change with strategies.
+                const auto localSiblings = getSiblingOps(operation, true);
+                dependencies.insert(localSiblings.begin(), localSiblings.end());
+                if (dependencies.size() > maxLocalContextOperations) {
+                    return bypassCache();
+                }
+            }
+            // Follow views, passthrough paths, and SW/NPU37XX eltwise alignment chains in both directions.
+            // Other compute ops only extend traversal along recursive SOC producer chains.
+            const auto traverse =
+                    operation == nceOp.getOperation() || isPureViewOp(operation) ||
+                    mlir::isa<VPU::ViewLikeOpInterface, VPU::DistributedCastOpInterface, VPU::GroupSparseTensorOp,
+                              VPU::ConcatOp, VPU::CopyOp, VPU::SWOpInterface>(operation) ||
+                    isPassthroughOp(operation) ||
+                    (_arch == config::ArchKind::NPU37XX && mlir::isa<VPU::NCEEltwiseOp>(operation));
+            if (!traverse) {
+                if (mlir::isa<VPU::NCEDepthConvolutionOp, VPU::NCEMaxPoolOp, VPU::NCEAveragePoolOp>(operation)) {
+                    if (auto* producer = operation->getOperand(0).getDefiningOp()) {
+                        pending.push_back(producer);
+                    }
+                }
+                continue;
+            }
+            for (auto operand : operation->getOperands()) {
+                if (auto* producer = operand.getDefiningOp()) {
+                    pending.push_back(producer);
+                }
+                for (auto* sibling : operand.getUsers()) {
+                    pending.push_back(sibling);
+                }
+            }
+            for (auto* consumer : operation->getUsers()) {
+                pending.push_back(consumer);
+            }
+        }
+        // The requested strategy for the queried op is keyed separately from neighbour strategies.
+        dependencies.erase(clusteredOp);
+        SmallVector<VPU::ClusteredOpInterface> ordered(dependencies.begin(), dependencies.end());
+        found = _costCache->dependencies.try_emplace(nceOp, std::move(ordered)).first;
+    }
+
+    // Preserve cached dependency order; null attributes distinguish missing strategies from assigned strategies.
+    SmallVector<mlir::Attribute, 8> strategies;
+    strategies.reserve(found->second.size());
+    for (auto dependency : found->second) {
+        strategies.push_back(dependency->getAttr(VPU::multiClusterStrategy));
+    }
+    return strategies;
+}
+
 /// @brief A switcher to select time-cost or efficiency-cost for greedy strategy assignment
 /// @details Time-cost includes an extra input spilling cost to be more accurate
 double LayerCostModel::getNCELayerCost(VPU::NCEOpInterface nceOp, VPU::MultiClusterStrategy strategy,
@@ -456,34 +598,21 @@ double LayerCostModel::getNCELayerCost(VPU::NCEOpInterface nceOp, VPU::MultiClus
         return getEfficiencyCost(nceOp, strategy);
     }
 
-    double basicDPUandDMACost = COST_MAX;
-
-    const auto it = _costCache.find(nceOp);
-    if (it == _costCache.end()) {
-        // Case 1 - Op costs are not found in cache:
-        // 1.Calculate cost value with VPUNN
-        // 2.Create new op costs
-        // 3.Store the new op costs in cost cache
-        basicDPUandDMACost = getDPUandDMATimeCost(nceOp, strategy);
-        SmallVector newOpCosts((getMaxEnumValForMultiClusterStrategy() + 1), COST_MAX);
-        newOpCosts[static_cast<uint64_t>(strategy)] = basicDPUandDMACost;
-        _costCache.insert({nceOp, newOpCosts});
-    } else {
-        auto strategyCostIt = it->second.begin() + static_cast<uint64_t>(strategy);
-        if (strategyCostIt != nullptr && *strategyCostIt != COST_MAX) {
-            // Case 2 - Strategy cost is found in cache:
-            // Retrieve the cost value directly
-            basicDPUandDMACost = *strategyCostIt;
-        } else {
-            // Case 3 - Op costs are found but op strategy cost is not found:
-            // 1.Calculate cost value with VPUNN
-            // 2.Update op strategy cost value in cache
-            basicDPUandDMACost = getDPUandDMATimeCost(nceOp, strategy);
-            *strategyCostIt = basicDPUandDMACost;
-        }
+    const auto strategies = getLocalStrategyContext(nceOp);
+    if (!strategies.has_value()) {
+        ++_costCache->bypassedQueries;
+        return getDPUandDMATimeCost(nceOp, strategy);
+    }
+    const auto candidate = (static_cast<unsigned>(strategy) << 1) | static_cast<unsigned>(isUnderSubgraphOpt());
+    if (const auto cached = _costCache->findCost(nceOp, strategies.value(), candidate)) {
+        ++_costCache->hits;
+        return cached.value();
     }
 
-    return basicDPUandDMACost;
+    ++_costCache->misses;
+    const auto cost = getDPUandDMATimeCost(nceOp, strategy);
+    _costCache->cacheCost(nceOp, strategies.value(), candidate, cost);
+    return cost;
 }
 
 /// @brief Time-cost : return the shave computation time (cycles)
@@ -505,15 +634,7 @@ double LayerCostModel::getSWLayerCost(VPU::SWOpInterface swOp, VPU::MultiCluster
     if (_enableTilingFullSearchSpace) {
         if (auto tilingOp = mlir::dyn_cast<VPU::TilingBuilderOpInterface>(swOp.getOperation())) {
             if (auto clusteredOp = mlir::dyn_cast<VPU::ClusteredOpInterface>(swOp.getOperation())) {
-                const auto origStrategy = clusteredOp.getMultiClusterStrategy();
-                clusteredOp.setMultiClusterStrategy(strategy);
-                VPUX_SCOPE_EXIT {
-                    if (origStrategy.has_value()) {
-                        clusteredOp.setMultiClusterStrategy(*origStrategy);
-                    } else {
-                        clusteredOp->removeAttr(VPU::multiClusterStrategy);
-                    }
-                };
+                MultiClusterStrategySetter strategyScope(clusteredOp.getOperation(), strategy);
 
                 // Scope online profiling to this full-search query.
                 const VPU::ScopedProfilingForAutoHint profilingScope(_layerCostModel->get_cost_model_shared());
@@ -950,17 +1071,8 @@ double LayerCostModel::getDPUandDMATimeCost(VPU::NCEOpInterface nceOp, VPU::Mult
         VPUX_THROW_WHEN(clusteredOp == nullptr, "NCE op {0} at {1} should be a clustered op", nceOp->getName(),
                         nceOp.getLoc());
 
-        // Set customized strategy to the op to get corresponding output tiles when tiling
-        // Save and restore original strategy if needed
-        const auto origStrategy = clusteredOp.getMultiClusterStrategy();
-        clusteredOp.setMultiClusterStrategy(strategy);
-        VPUX_SCOPE_EXIT {
-            if (origStrategy.has_value()) {
-                clusteredOp.setMultiClusterStrategy(*origStrategy);
-            } else {
-                clusteredOp->removeAttr(VPU::multiClusterStrategy);
-            }
-        };
+        // Install the requested strategy while selecting tiles and calculating costs, then restore the original state.
+        MultiClusterStrategySetter strategyScope(clusteredOp.getOperation(), strategy);
 
         if (_enableTilingFullSearchSpace) {
             if (auto tilingOp = mlir::dyn_cast<VPU::TilingBuilderOpInterface>(nceOp.getOperation())) {
@@ -1110,14 +1222,10 @@ LayerCostModel::getDistributionsWithStrategy(VPU::ClusteredOpInterface parentOp,
     // e.g., Conv (SOK) -> SW (SOK), the output of the Conv would be SEGMENTED
     // Conv (SOK) -> SW (Clustering), the output of the Conv would be DUPLICATED|SEGMENTED
     // The DistributedType is decided by the ops multiCluster strategy attributes
-    auto greedyStrategyParentOp = getMultiClusterStrategyValue(parentOp);
-    auto greedyStrategyUserOp = getMultiClusterStrategyValue(userOp);
-    parentOp.setMultiClusterStrategy(parentStrategy);
-    userOp.setMultiClusterStrategy(userStrategy);
+    MultiClusterStrategySetter parentStrategyScope(parentOp, parentStrategy);
+    MultiClusterStrategySetter userStrategyScope(userOp, userStrategy);
     auto targetOutput = getOutputWithDistribution(parentOp, parentStrategy);
     auto targetInput = getInputWithDistribution(userOp, parentOp, userStrategy);
-    parentOp.setMultiClusterStrategy(greedyStrategyParentOp);
-    userOp.setMultiClusterStrategy(greedyStrategyUserOp);
 
     VPU::DistributionInfo outputDistribution{};
     auto outputType = mlir::isa<VPU::SparseTensorType>(targetOutput.first)
@@ -1679,12 +1787,13 @@ SmallVector<uint32_t> vpux::VPU::getDPUCostForNCEOpPreSplit(
         VPU::NCEOpInterface nceOp, const OutputTiling& outTiles, const VPUIP::WorkloadCostParams& costParams,
         VPUNN::VPUTilingStrategy vpunnTilingStrategy, const std::shared_ptr<VPUNN::VPULayerCostModel>& vpunnCostModel,
         int64_t numDPU, Logger log) {
-    auto& cache = VPU::getGlobalOpTilingCache();
+    auto& cache = VPU::getOpTilingCache(nceOp->getContext());
     std::optional<llvm::hash_code> opHash = std::nullopt;
     const auto useCache = cache.isCacheSupported();
     if (useCache) {
         auto mcStrategyAttr = VPU::MultiClusterStrategyAttr::get(nceOp->getContext(), costParams.layerStrategy);
-        opHash = cache.calculateOpHash(nceOp.getOperation(), std::nullopt, outTiles, mcStrategyAttr);
+        opHash = cache.calculatePreSplitOpDPUCostHash(nceOp.getOperation(), outTiles, mcStrategyAttr,
+                                                      vpunnTilingStrategy, numDPU);
         auto cachedCost = cache.getOpDpuCost(opHash.value());
         if (cachedCost.has_value()) {
             return cachedCost.value();
@@ -1729,8 +1838,9 @@ SmallVector<uint32_t> vpux::VPU::getDPUCostForNCEOpPreSplit(
 
     // Exclude multiClusterStrategy from hash code for VPUNN statistic
     // to make sure that one operation's hash code won't be changed by temporal multiClusterStrategy attribute
-    const auto opHashWoStrategy = VPU::getGlobalOpTilingCache().calculateOpHashIncludingTilingExcludingAttr(
-            nceOp, multiClusterStrategy, std::nullopt, outTiles);
+    const auto opHashWoStrategy =
+            VPU::getOpTilingCache(nceOp->getContext())
+                    .calculateOpHashIncludingTilingExcludingAttr(nceOp, multiClusterStrategy, std::nullopt, outTiles);
     auto getVPUNNLayersCostFromCache = [&](const std::vector<VPUNN::DPULayer>& vpunnLayers,
                                            VPUNN::LayerSplitInfo& layerSplitInfo) {
         if (!useCache) {
@@ -1740,7 +1850,7 @@ SmallVector<uint32_t> vpux::VPU::getDPUCostForNCEOpPreSplit(
                                                    static_cast<size_t>(opHashWoStrategy), vpunnTilingStrategy),
                     log);
         }
-        auto hash = cache.calculateVPUNNLayersHash(vpunnLayers);
+        auto hash = cache.calculateVPUNNLayersHash(vpunnLayers, vpunnTilingStrategy, numDPU);
         auto cachedCost = cache.getVPUNNLayerCost(hash);
         if (cachedCost.has_value()) {
             return cachedCost.value();
@@ -1910,12 +2020,12 @@ SmallVector<uint32_t> vpux::VPU::getDPUCostForNCEOp(VPU::NCEOpInterface nceOp, V
         return SmallVector<uint32_t>(outTiles.size(), 1);
     }
 
-    auto& cache = VPU::getGlobalOpTilingCache();
+    auto& cache = VPU::getOpTilingCache(nceOp->getContext());
     std::optional<llvm::hash_code> opHash = std::nullopt;
     const auto useCache = cache.isCacheSupported();
     if (useCache) {
         auto mcStrategyAttr = VPU::MultiClusterStrategyAttr::get(nceOp->getContext(), mcStrategy);
-        opHash = cache.calculateOpHash(nceOp.getOperation(), std::nullopt, outTiles, mcStrategyAttr);
+        opHash = cache.calculateOpDPUCostHash(nceOp.getOperation(), outTiles, mcStrategyAttr, vpunnStrategy);
         auto cachedCost = cache.getOpDpuCost(opHash.value());
         if (cachedCost.has_value()) {
             return cachedCost.value();

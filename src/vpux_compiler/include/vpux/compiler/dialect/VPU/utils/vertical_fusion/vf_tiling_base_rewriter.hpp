@@ -9,6 +9,7 @@
 #include "vpux/compiler/dialect/VPU/utils/cost_model/layer_vpunn_cost.hpp"
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vertical_fusion_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vf_tiling_strategy.hpp"
 #include "vpux/compiler/utils/attributes.hpp"
 #include "vpux/compiler/utils/rewriter.hpp"
 
@@ -57,6 +58,9 @@ private:
                            SmallVector<SmallVector<mlir::Value>>& resultTileVals,
                            SmallVector<SmallVector<Shape>>& resultTileOffsets, const TilingFunction& tilingProcedure,
                            VFLoopIndexAttr vfIndexAttr) const;
+    // the operation reused from the previous tile keeps the index of the tile it was created for
+    void setVFLoopAttrsIfMissing(mlir::Operation* operation, VFLoopIndexAttr vfIndexAttr, int64_t index) const;
+
     void applyPipelinedTiling(const int64_t numTiles, VFConfigType& config,
                               SmallVector<SmallVector<mlir::Value>>& resultTileVals,
                               SmallVector<SmallVector<Shape>>& resultTileOffsets, const TilingFunction& tilingProcedure,
@@ -296,6 +300,17 @@ void VerticalFusionTilingRewriterBase<VFConfigType, VFSchedulingFactoryType>::ap
 }
 
 template <typename VFConfigType, typename VFSchedulingFactoryType>
+void VerticalFusionTilingRewriterBase<VFConfigType, VFSchedulingFactoryType>::setVFLoopAttrsIfMissing(
+        mlir::Operation* operation, VFLoopIndexAttr vfIndexAttr, int64_t index) const {
+    if (!operation->hasAttr(VF_LOOP_INDEX_ATTR_NAME)) {
+        operation->setAttr(VF_LOOP_INDEX_ATTR_NAME, vfIndexAttr);
+    }
+    if (!operation->hasAttr(VF_LOOP_TILE_INDEX_ATTR_NAME)) {
+        operation->setAttr(VF_LOOP_TILE_INDEX_ATTR_NAME, VFLoopTileIndexAttr::get(getContext(), index));
+    }
+}
+
+template <typename VFConfigType, typename VFSchedulingFactoryType>
 void VerticalFusionTilingRewriterBase<VFConfigType, VFSchedulingFactoryType>::applyPipelinedTiling(
         const int64_t numTiles, VFConfigType& config, SmallVector<SmallVector<mlir::Value>>& resultTileVals,
         SmallVector<SmallVector<Shape>>& resultTileOffsets, const TilingFunction& tilingProcedure,
@@ -329,9 +344,7 @@ void VerticalFusionTilingRewriterBase<VFConfigType, VFSchedulingFactoryType>::ap
                                     "tilingProcedure returned a non-op-defined value for viewOp at index {0};"
                                     " cannot attach VF loop attrs",
                                     index);
-                    viewProducerOp->setAttr(VF_LOOP_INDEX_ATTR_NAME, vfIndexAttr);
-                    viewProducerOp->setAttr(VF_LOOP_TILE_INDEX_ATTR_NAME,
-                                            VFLoopTileIndexAttr::get(getContext(), index));
+                    setVFLoopAttrsIfMissing(viewProducerOp, vfIndexAttr, index);
                 }
 
                 // currentResult and currentTiles keep result from previous call tilingProcedure
@@ -343,8 +356,7 @@ void VerticalFusionTilingRewriterBase<VFConfigType, VFSchedulingFactoryType>::ap
                                 "tilingProcedure returned a non-op-defined value for operation at index {0};"
                                 " cannot attach VF loop attrs",
                                 index);
-                producerOp->setAttr(VF_LOOP_INDEX_ATTR_NAME, vfIndexAttr);
-                producerOp->setAttr(VF_LOOP_TILE_INDEX_ATTR_NAME, VFLoopTileIndexAttr::get(getContext(), index));
+                setVFLoopAttrsIfMissing(producerOp, vfIndexAttr, index);
 
                 if (llvm::find(config.getOutputs(), operation) != config.getOutputs().end()) {
                     VPUX_THROW_WHEN(currentResults.size() != resultTileVals.size(),
@@ -385,6 +397,9 @@ mlir::LogicalResult VerticalFusionTilingRewriterBase<VFConfigType, VFSchedulingF
 
     auto vfConfig = createVFConfig(vfOp);
 
+    auto tilingImpl = createVFTilingStrategy(vfOp, vfConfig.getOutputs(), tilingStrategy);
+    _log.trace("Use {0} for VF op at {1}", tilingImpl->getName(), vfOp->getLoc());
+
     auto operationStorage = std::make_unique<TilingOperationStorage>();
     auto tilingStorage = restoreTilingStorage(vfConfig, tilingStrategy, operationStorage);
 
@@ -396,7 +411,7 @@ mlir::LogicalResult VerticalFusionTilingRewriterBase<VFConfigType, VFSchedulingF
             const auto outputTiling = operationStorage->getRef(op, index);
             VPUX_THROW_UNLESS(outputTiling.has_value(), "VF output tiling is missing for operation {0}, iteration {1}",
                               op->getLoc(), index);
-            outputTiles.push_back(outputTiling->get().second);
+            outputTiles.push_back(tilingImpl->getLoopCoordinateTile(op, outputTiling->get()));
         }
 
         auto coordinates = getTileCoordinates(outputTiles);
@@ -503,6 +518,7 @@ mlir::LogicalResult VerticalFusionTilingRewriterBase<VFConfigType, VFSchedulingF
             copiedOp->getResult(i).setType(tiledResType);
             mapper.map(op->getResult(i), copiedOp->getResult(i));
         }
+        tilingImpl->onTileCreated(op, copiedOp, currentTiles);
         copiedOp->setAttr(VF_LOOP_INDEX_ATTR_NAME, vfIndexAttr);
         copiedOp->setAttr(VF_LOOP_TILE_INDEX_ATTR_NAME, VFLoopTileIndexAttr::get(getContext(), index));
         copiedOp->setAttr(LOOP_TILE_COORD, getTileCoordinateAttr(getContext(), loopTileCoordinates[op][index]));
@@ -516,15 +532,8 @@ mlir::LogicalResult VerticalFusionTilingRewriterBase<VFConfigType, VFSchedulingF
         applyLinearTiling(tilesLen, vfConfig, resultTileVals, resultTileOffsets, tilingProcedure, vfIndexAttr);
     }
 
-    _log.trace("Replacing VF at {0} with Concat over {1} tiles", vfOp->getLoc(), tilesLen);
-    SmallVector<mlir::Value> replacements;
-    replacements.reserve(vfOp->getNumResults());
-    for (size_t i = 0; i < vfOp->getNumResults(); ++i) {
-        auto concatOp =
-                VPU::ConcatOp::create(rewriter, appendLoc(vfOp.getLoc(), "concat_{0}", i), vfOp->getResult(i).getType(),
-                                      mlir::ValueRange(resultTileVals[i]), ArrayRef(resultTileOffsets[i]));
-        replacements.push_back(concatOp.getResult());
-    }
+    _log.trace("Replacing VF at {0} after {1} tiles", vfOp->getLoc(), tilesLen);
+    const auto replacements = tilingImpl->buildResults(rewriter, vfOp, resultTileVals, resultTileOffsets);
     rewriter.replaceOp(vfOp, replacements);
     return mlir::success();
 }

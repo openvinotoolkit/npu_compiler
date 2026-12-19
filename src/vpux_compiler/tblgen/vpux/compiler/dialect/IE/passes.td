@@ -660,8 +660,8 @@ def FuseAttention : PassBase<"fuse-attention", "vpux::FunctionPass"> {
         improve DPU utilization, and reshapes the output back.
 
         For grouped-query attention, the pass folds the batch and KV-head
-        dimensions into the batch dimension, broadcasts batch-only mask, bias,
-        and sink operands across KV-head groups, and reshapes the output back.
+        dimensions into the batch dimension, broadcasts batch-only mask and bias
+        across KV-head groups, and reshapes the output back.
 
         Also SDPA has a Shave control for DPU execution
 
@@ -1237,6 +1237,12 @@ def ConvertPrecisionToFP : PassBase<"convert-precision-to-fp", "vpux::ModulePass
 
         This pass replaces all FP32 tensors with FP16.
         It updates both function bodies as well as Function signatures.
+
+        Exception: a Multiply of a finite FP32 splat constant exceeding the FP16
+        range by a runtime scale stays in FP32, and its product is converted
+        afterwards. The scale is kept FP32 through shape views (AffineReshape,
+        Reshape, Squeeze, Unsqueeze) and function arguments, including the
+        matching call operands. Tracing stops at any other producer.
     }];
 
     let constructor = "vpux::IE::createConvertPrecisionToFPPass()";
@@ -3628,6 +3634,12 @@ def ConvertToPalletizationLUT: PassBase<"convert-to-pallet-lut", "vpux::Function
         This pass detects quantized types in certain conditions and converts them to a float LUT representation by
         fully subtracting the zero point. Depending on the activation type the LUT quantileType chosen can be either fp16 or fp8.
         This pass is not present in NPU37XX pipeline because palletization is not implemented in NPU37XX.
+
+        Targets using integer LUTs for f16 activations and per-axis integer weights use
+        explicitly signed si8 LUT entries. Unsigned 4-bit per-axis weights are converted
+        only when every zero point is in [0, 7]. Scales, zero points, and weight indices
+        are preserved. If any zero point requires unsigned 4-bit extension, the operation
+        and its Dequantize input remain unchanged. No recentering is performed.
     }];
 
     let constructor = "vpux::IE::createConvertToPalletizationLUT()";
@@ -6756,6 +6768,13 @@ def SwapOperationsWithGatherAndSlice : PassBase<"swap-operations-with-gather-and
         Gather-centric rewrites move operations across a GatherOp so they run on the smaller,
         already-gathered tensor:
         - Two-input eltwise ops (Multiply, Subtract, DynamicDequantize) are moved after Gather.
+                - With enable-loop-allocation=true, a single-use Select with a scalar NUMPY-broadcast
+                    condition and equal static branch shapes is moved after an unbatched Gather by gathering
+                    both branches first. The Gather axis must be constant, preceding dimensions must be one,
+                    and the result must contain at most one tenth of the input elements. Conditions whose rank
+                    exceeds the gathered result rank are excluded to preserve broadcasting semantics.
+                    Without tiling-loop allocation, this rewrite is disabled because allocation changes can
+                    serialize weight prefetches when DPU cycle estimates are zero.
         - Convert is moved after Gather when the swap lowers total data volume, typically when
           Convert enlarges the element size while Gather reduces the element count, so the
           Convert runs on the smaller gathered tensor. Convert is hoisted before Gather
@@ -6784,6 +6803,11 @@ def SwapOperationsWithGatherAndSlice : PassBase<"swap-operations-with-gather-and
     }];
 
     let constructor = "vpux::IE::createSwapOperationsWithGatherAndSlicePass()";
+
+    let options = [
+        Option<"enableLoopAllocation", "enable-loop-allocation", "bool", "false",
+               "Enable Select/Gather reordering with tiling-loop allocation">
+    ];
 
     let dependentDialects = [
         "vpux::IE::IEDialect"
@@ -7045,7 +7069,7 @@ def UseGroupQuantCorrection : PassBase<"use-group-quant-correction", "vpux::Func
     let description = [{
           The pass replaces a dynamic group-wise ui2 weights dequantization chain
           followed by Transpose, AffineReshape, and MatMul with a ui2 MatMul and a
-          GroupQuantCorrection operation with a final ReduceSum.
+          GroupQuantCorrection operation that reduces the corrected groups.
 
           Before:
             quantized weights  dynamic scale  dynamic zero point
@@ -7080,14 +7104,10 @@ def UseGroupQuantCorrection : PassBase<"use-group-quant-correction", "vpux::Func
                                                |
                                                v
                                             Reshape
-                                               |
-                                               v
-                                       ReduceSum(groups)
 
-          GroupQuantCorrection computes the dequantization correction for each
-          output channel within a group: `scale * (matmul - sum(activation) * zero_point)`.
-          ReduceSum accumulates corrected per-group outputs, and the final Reshape
-          restores the original MatMul result shape.
+          GroupQuantCorrection sums `scale * (matmul - sum(activation) * zero_point)`
+          over groups for each output channel, returning [1, OC, 1, 1].
+          The final Reshape restores the original MatMul result shape.
           The pass supports only a group size of 64 and UI2 weights/zp.
     }];
 
@@ -7226,6 +7246,10 @@ def ConvertToMixedPrecision: PassBase<"convert-to-mixed-precision", "vpux::Funct
 
         The `enable-float-in-quant-weights-mixed-mode` option controls whether mixed mode
         for NCE tasks with float input and quantized weights is enabled.
+
+        Integer quantile LUT entries must be explicitly signed, not unsigned or signless,
+        for float-input quantized-weight fusion. Existing asymmetric zero-point eligibility
+        and rescaled quantization approximation checks still apply.
     }];
 
     let constructor = "vpux::IE::createConvertToMixedPrecision()";
@@ -7691,7 +7715,7 @@ def FuseAddToConvBias : PassBase<"fuse-add-to-conv-bias", "vpux::FunctionPass"> 
 
         The rewrite only applies when the target architecture supports a non-constant
         (runtime) weight-table bias for the Convolution
-        (`VPU::getVPUStrategyFactory(...)->useNewWeightTableFormat()`, true) 
+        (`VPU::getVPUStrategyFactory(...)->useNewWeightTableFormat()`, true)
         - on older architectures this predicate is false and the pass is a no-op,
         since the Convolution would otherwise fail to lower to `VPU.NCE.Convolution`
         (see `ConvToNCE` in `convert_IE_to_VPU_NCE.cpp`).

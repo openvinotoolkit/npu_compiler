@@ -52,6 +52,12 @@ protected:
         return OpAllocationInfo(opIdx, queueType, inBuffers, outBuffers, allocationType);
     }
 
+    OpAllocationInfo createComputeOp(size_t opIdx, const SmallVector<mlir::Value>& inBuffers,
+                                     const SmallVector<mlir::Value>& outBuffers, config::ExecutorKind executor) {
+        VPURT::TaskQueueType queueType{executor, 0};
+        return OpAllocationInfo(opIdx, queueType, inBuffers, outBuffers, AllocationType::COMPUTE);
+    }
+
     const BufferRecord& getRecord(const ClassifierVFResult& result, mlir::Value value) const {
         const auto it = result.valueToRecord.find(value);
         if (it == result.valueToRecord.end()) {
@@ -745,4 +751,225 @@ TEST_F(MLIR_ClassifierVF, ExplicitExternalDistinctOutputsAcceptedAndGrouped) {
     ASSERT_EQ(group.iterationValues.size(), 2u);
     EXPECT_EQ(group.iterationValues[0], externalBuf0);
     EXPECT_EQ(group.iterationValues[1], externalBuf1);
+}
+
+TEST_F(MLIR_ClassifierVF, InPlaceOutputIsCountedOnceInComputePeak) {
+    auto schedulingLoop = std::make_unique<SchedulingLoop>();
+    schedulingLoop->type = LoopType::VF;
+
+    auto sourceA = createBuffer(64, /*rawAlign=*/1);
+    auto sourceB = createBuffer(64, /*rawAlign=*/1);
+    auto inPlace0 = createBuffer(64, /*rawAlign=*/1);
+    auto other0 = createBuffer(64, /*rawAlign=*/1);
+    auto inPlace1 = createBuffer(64, /*rawAlign=*/1);
+    auto other1 = createBuffer(64, /*rawAlign=*/1);
+
+    LoopBody iteration0;
+    iteration0.push_back(createOp(/*opIdx=*/0, AllocationType::DATA_IN, {sourceA}, {inPlace0}));
+    iteration0.push_back(createOp(/*opIdx=*/1, AllocationType::DATA_IN, {sourceB}, {other0}));
+    iteration0.push_back(createOp(/*opIdx=*/2, AllocationType::COMPUTE, {inPlace0, other0}, {inPlace0}));
+    iteration0.push_back(createOp(/*opIdx=*/3, AllocationType::DATA_OUT, {inPlace0}, {}));
+
+    LoopBody iteration1;
+    iteration1.push_back(createOp(/*opIdx=*/4, AllocationType::DATA_IN, {sourceA}, {inPlace1}));
+    iteration1.push_back(createOp(/*opIdx=*/5, AllocationType::DATA_IN, {sourceB}, {other1}));
+    iteration1.push_back(createOp(/*opIdx=*/6, AllocationType::COMPUTE, {inPlace1, other1}, {inPlace1}));
+    iteration1.push_back(createOp(/*opIdx=*/7, AllocationType::DATA_OUT, {inPlace1}, {}));
+
+    schedulingLoop->loopBodies = {std::move(iteration0), std::move(iteration1)};
+    ComputeRegion region(std::move(schedulingLoop));
+
+    const auto result = classifyVFRegion(region, /*memoryLimit=*/1024, Logger::global());
+
+    ASSERT_TRUE(result.iterationIdentityHolds);
+    ASSERT_TRUE(result.classifierSupportedRegion);
+    EXPECT_TRUE(getRecord(result, inPlace0).isInPlaceAlias);
+    // Two unique 64-byte records are live. The in-place output is the same record as
+    // the first input and must not inflate the peak to 3 * 64 bytes.
+    EXPECT_EQ(result.loopBodyNoSpillPeakBytes, 2 * 64);
+}
+
+// Largest per-executor op footprint: admitted persistent candidates are kept outside the
+// loop schedule memory space, so they do not contribute to a DPU/SHV op's local footprint.
+TEST_F(MLIR_ClassifierVF, LargestOpLocalBytesPerExecutorSkipsAdmittedPersistents) {
+    auto schedulingLoop = std::make_unique<SchedulingLoop>();
+    schedulingLoop->type = LoopType::VF;
+
+    auto sharedWeights = createBuffer(1024);
+    auto dmaSource = createBuffer(256);
+
+    auto makeBody = [&](size_t baseOpIdx) {
+        auto dmaIn = createBuffer(256);
+        auto mid = createBuffer(512);
+        auto out = createBuffer(128);
+
+        LoopBody body;
+        body.push_back(createOp(baseOpIdx + 0, AllocationType::DATA_IN, {dmaSource}, {dmaIn}));
+        body.push_back(createComputeOp(baseOpIdx + 1, {sharedWeights, dmaIn}, {mid}, config::ExecutorKind::DPU));
+        body.push_back(createComputeOp(baseOpIdx + 2, {mid}, {out}, config::ExecutorKind::SHAVE_ACT));
+        body.push_back(createOp(baseOpIdx + 3, AllocationType::DATA_OUT, {out}, {}));
+        return body;
+    };
+
+    schedulingLoop->loopBodies = {makeBody(0), makeBody(4)};
+    ComputeRegion region(std::move(schedulingLoop));
+
+    const auto result = classifyVFRegion(region, /*memoryLimit=*/8192, Logger::global());
+
+    ASSERT_TRUE(result.classifierSupportedRegion);
+    // Both shared externals fit the persistent budget and are admitted.
+    EXPECT_EQ(result.persistentFitInitial.size(), 2u);
+
+    // DPU op: dmaIn(256) + mid(512); sharedWeights(1024) is an admitted persistent.
+    EXPECT_EQ(result.largestDpuOpLocalBytes, 768u);
+    // SHV op: out(128); mid is owned by the DPU op which produced it.
+    EXPECT_EQ(result.largestShvOpLocalBytes, 128u);
+}
+
+// A persistent candidate which does not fit the persistent budget stays in the loop's own
+// memory space (the allocator downgrades it to TEMPORARY), so it is accounted for.
+TEST_F(MLIR_ClassifierVF, LargestOpLocalBytesPerExecutorCountsRejectedPersistents) {
+    auto schedulingLoop = std::make_unique<SchedulingLoop>();
+    schedulingLoop->type = LoopType::VF;
+
+    auto sharedWeights = createBuffer(1024);
+    auto dmaSource = createBuffer(256);
+
+    auto makeBody = [&](size_t baseOpIdx) {
+        auto dmaIn = createBuffer(256);
+        auto mid = createBuffer(512);
+        auto out = createBuffer(128);
+
+        LoopBody body;
+        body.push_back(createOp(baseOpIdx + 0, AllocationType::DATA_IN, {dmaSource}, {dmaIn}));
+        body.push_back(createComputeOp(baseOpIdx + 1, {sharedWeights, dmaIn}, {mid}, config::ExecutorKind::DPU));
+        body.push_back(createComputeOp(baseOpIdx + 2, {mid}, {out}, config::ExecutorKind::SHAVE_ACT));
+        body.push_back(createOp(baseOpIdx + 3, AllocationType::DATA_OUT, {out}, {}));
+        return body;
+    };
+
+    schedulingLoop->loopBodies = {makeBody(0), makeBody(4)};
+    ComputeRegion region(std::move(schedulingLoop));
+
+    // Temporary peak is 768 bytes, leaving a 256 byte persistent budget: only the small
+    // dmaSource is admitted, sharedWeights is rejected.
+    const auto result = classifyVFRegion(region, /*memoryLimit=*/1024, Logger::global());
+
+    ASSERT_TRUE(result.classifierSupportedRegion);
+    EXPECT_EQ(result.temporaryPeakBytes, 768u);
+    ASSERT_EQ(result.persistentFitInitial.size(), 1u);
+    EXPECT_EQ(result.buffers[result.persistentFitInitial.front()].rootValue, dmaSource);
+
+    // DPU op: rejected sharedWeights(1024) + dmaIn(256) + mid(512).
+    EXPECT_EQ(result.largestDpuOpLocalBytes, 1792u);
+    // SHV op: out(128); mid is owned by the DPU op which produced it.
+    EXPECT_EQ(result.largestShvOpLocalBytes, 128u);
+}
+
+// A buffer used as input and output of the same op occupies one slot, and an executor with
+// no op in the region reports zero.
+TEST_F(MLIR_ClassifierVF, LargestOpLocalBytesCountsInPlaceBufferOnceAndReportsZeroForUnusedExecutor) {
+    auto schedulingLoop = std::make_unique<SchedulingLoop>();
+    schedulingLoop->type = LoopType::VF;
+
+    auto dmaSource = createBuffer(256);
+
+    auto makeBody = [&](size_t baseOpIdx) {
+        auto inPlaceBuf = createBuffer(512);
+
+        LoopBody body;
+        body.push_back(createOp(baseOpIdx + 0, AllocationType::DATA_IN, {dmaSource}, {inPlaceBuf}));
+        body.push_back(createComputeOp(baseOpIdx + 1, {inPlaceBuf}, {inPlaceBuf}, config::ExecutorKind::SHAVE_ACT));
+        body.push_back(createOp(baseOpIdx + 2, AllocationType::DATA_OUT, {inPlaceBuf}, {}));
+        return body;
+    };
+
+    schedulingLoop->loopBodies = {makeBody(0), makeBody(3)};
+    ComputeRegion region(std::move(schedulingLoop));
+
+    const auto result = classifyVFRegion(region, /*memoryLimit=*/8192, Logger::global());
+
+    ASSERT_TRUE(result.classifierSupportedRegion);
+    EXPECT_EQ(result.largestShvOpLocalBytes, 512u);
+    EXPECT_EQ(result.largestDpuOpLocalBytes, 0u);
+}
+
+// A buffer handed from one executor to the other belongs to whichever of them references it
+// first, so it is paid for once. Verified in both orders (DPU first, then SHAVE_ACT first).
+TEST_F(MLIR_ClassifierVF, LargestOpLocalBytesChargesSharedBufferToFirstExecutor) {
+    auto verifySharedBufferOwner = [&](config::ExecutorKind producerKind, config::ExecutorKind consumerKind) {
+        auto schedulingLoop = std::make_unique<SchedulingLoop>();
+        schedulingLoop->type = LoopType::VF;
+
+        auto dmaSource = createBuffer(2048);
+
+        auto makeBody = [&](size_t baseOpIdx) {
+            auto buf0 = createBuffer(256);
+            auto buf1 = createBuffer(128);
+            auto buf2 = createBuffer(512);
+            auto buf3 = createBuffer(64);
+            auto buf4 = createBuffer(1024);
+
+            LoopBody body;
+            body.push_back(createOp(baseOpIdx + 0, AllocationType::DATA_IN, {dmaSource}, {buf0}));
+            body.push_back(createOp(baseOpIdx + 1, AllocationType::DATA_IN, {dmaSource}, {buf1}));
+            body.push_back(createOp(baseOpIdx + 2, AllocationType::DATA_IN, {dmaSource}, {buf3}));
+            // Producer: in(buf0, buf1) -> out(buf2)
+            body.push_back(createComputeOp(baseOpIdx + 3, {buf0, buf1}, {buf2}, producerKind));
+            // Consumer: in(buf2, buf3) -> out(buf4); buf2 crosses the executor boundary.
+            body.push_back(createComputeOp(baseOpIdx + 4, {buf2, buf3}, {buf4}, consumerKind));
+            body.push_back(createOp(baseOpIdx + 5, AllocationType::DATA_OUT, {buf4}, {}));
+            return body;
+        };
+
+        schedulingLoop->loopBodies = {makeBody(0), makeBody(6)};
+        ComputeRegion region(std::move(schedulingLoop));
+
+        const auto result = classifyVFRegion(region, /*memoryLimit=*/16384, Logger::global());
+        ASSERT_TRUE(result.classifierSupportedRegion);
+
+        // Producer op owns the shared buf2: buf0(256) + buf1(128) + buf2(512).
+        const vpux::AddressType expectedProducerBytes = 896;
+        // Consumer op pays only for what it introduces: buf3(64) + buf4(1024).
+        const vpux::AddressType expectedConsumerBytes = 1088;
+
+        const auto dpuIsProducer = producerKind == config::ExecutorKind::DPU;
+        EXPECT_EQ(result.largestDpuOpLocalBytes, dpuIsProducer ? expectedProducerBytes : expectedConsumerBytes);
+        EXPECT_EQ(result.largestShvOpLocalBytes, dpuIsProducer ? expectedConsumerBytes : expectedProducerBytes);
+    };
+
+    verifySharedBufferOwner(config::ExecutorKind::DPU, config::ExecutorKind::SHAVE_ACT);
+    verifySharedBufferOwner(config::ExecutorKind::SHAVE_ACT, config::ExecutorKind::DPU);
+}
+
+// Ownership is per executor, not per op: a buffer shared by two ops of the same executor
+// stays resident in that executor's bank and is counted by both of them.
+TEST_F(MLIR_ClassifierVF, LargestOpLocalBytesCountsSameExecutorSharedBufferInBothOps) {
+    auto schedulingLoop = std::make_unique<SchedulingLoop>();
+    schedulingLoop->type = LoopType::VF;
+
+    auto dmaSource = createBuffer(2048);
+
+    auto makeBody = [&](size_t baseOpIdx) {
+        auto buf0 = createBuffer(128);
+        auto shared = createBuffer(512);
+        auto buf2 = createBuffer(1024);
+
+        LoopBody body;
+        body.push_back(createOp(baseOpIdx + 0, AllocationType::DATA_IN, {dmaSource}, {buf0}));
+        body.push_back(createComputeOp(baseOpIdx + 1, {buf0}, {shared}, config::ExecutorKind::DPU));
+        body.push_back(createComputeOp(baseOpIdx + 2, {shared}, {buf2}, config::ExecutorKind::DPU));
+        body.push_back(createOp(baseOpIdx + 3, AllocationType::DATA_OUT, {buf2}, {}));
+        return body;
+    };
+
+    schedulingLoop->loopBodies = {makeBody(0), makeBody(4)};
+    ComputeRegion region(std::move(schedulingLoop));
+
+    const auto result = classifyVFRegion(region, /*memoryLimit=*/16384, Logger::global());
+
+    ASSERT_TRUE(result.classifierSupportedRegion);
+    // Second DPU op: shared(512) + buf2(1024); the first one is smaller (128 + 512).
+    EXPECT_EQ(result.largestDpuOpLocalBytes, 1536u);
+    EXPECT_EQ(result.largestShvOpLocalBytes, 0u);
 }

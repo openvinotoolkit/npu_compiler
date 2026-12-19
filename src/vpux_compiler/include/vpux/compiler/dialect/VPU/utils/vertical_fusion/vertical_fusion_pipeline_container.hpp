@@ -8,6 +8,7 @@
 #include "vpux/compiler/dialect/VPU/utils/strategy_manager/operation_strategies.hpp"
 #include "vpux/utils/core/small_vector.hpp"
 
+#include <llvm/ADT/DenseMap.h>
 #include <mlir/IR/Location.h>
 #include <mlir/IR/Operation.h>
 #include <optional>
@@ -21,7 +22,8 @@ Constructed based on its cost
 */
 struct TimelineInterval {
     TimelineInterval(StrategyCost begin, StrategyCost end, mlir::Location location, mlir::Operation* operation,
-                     int64_t index, bool isLastInPipeline = false);
+                     int64_t index, bool isLastInPipeline = false,
+                     std::optional<config::ExecutorKind> executor = std::nullopt);
     StrategyCost _mBegin = 0;
     StrategyCost _mEnd = 0;
 
@@ -84,6 +86,22 @@ public:
     bool addOperation(mlir::Operation* operation, int64_t index, const StrategyCost& cost);
     bool addDMA(mlir::Operation* operation, int64_t index, const StrategyCost& cost, const bool isLast = false);
 
+    // add DMA of VF inputs from DDR, it does not depend on previous operations of the same tile
+    // and starts as soon as the DMA engine is free, also for the tile pipelined with the current one
+    bool addPrefetchDMA(mlir::Operation* operation, int64_t index, const StrategyCost& cost);
+
+    // add operation executed by the DMA engine, e.g. SW operation lowered to DMA
+    // independentOfTile - the operation reads only VF inputs and waits only for the DMA engine
+    bool addDMAOperation(mlir::Operation* operation, int64_t index, const StrategyCost& cost, bool independentOfTile);
+
+    // add operation to the order of the timeline without duration, e.g. operation which result is reused from the
+    // previous tile, it does not affect the placement of other operations
+    void addTimelineMarker(mlir::Operation* operation, int64_t index);
+
+    // operations of the tile, including DMA of VF inputs, are not placed earlier than the time,
+    // e.g. the tile waits until previous tiles release CMX for its buffers
+    void setTileStart(int64_t index, StrategyCost time);
+
     // get max cost of operations from the container
     StrategyCost maxCost() const;
 
@@ -96,6 +114,9 @@ public:
     // get index of last interval
     std::optional<int64_t> getLastIntervalIndex() const;
 
+    // get the latest end among the intervals placed for the tile index
+    std::optional<StrategyCost> getLastIntervalEnd(int64_t index) const;
+
     // check if there is possibility to pipeline operation
     bool isPipelineAvailable(int64_t pipelinedIndex, mlir::Operation* operation, StrategyCost cost) const;
 
@@ -105,10 +126,22 @@ public:
 private:
     // insert operation into the timeline
     bool setPlaceInTimeline(mlir::Location location, mlir::Operation* operation, int64_t index,
-                            const StrategyCost& cost, const bool isLast = false);
+                            const StrategyCost& cost, const bool isLast, const bool prefetchWithinTile,
+                            const bool independentOfTile,
+                            std::optional<config::ExecutorKind> executorOverride = std::nullopt);
+
+    // add interval to the timeline and update the end of the tile
+    void appendInterval(StrategyCost begin, StrategyCost end, mlir::Location location, mlir::Operation* operation,
+                        int64_t index, bool isLast, std::optional<config::ExecutorKind> executor);
 
     // timeline intervals
     SmallVector<TimelineInterval> _containerMapper;
+
+    // the latest end of the intervals for each tile index
+    llvm::DenseMap<int64_t, StrategyCost> _tileEnds;
+
+    // the earliest begin of the intervals for each tile index, see setTileStart
+    llvm::DenseMap<int64_t, StrategyCost> _tileStarts;
 
     // last interval in the timeline with biggest end value
     std::optional<TimelineInterval> _lastInterval;

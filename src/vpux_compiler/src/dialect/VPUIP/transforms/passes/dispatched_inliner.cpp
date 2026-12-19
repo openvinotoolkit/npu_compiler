@@ -8,6 +8,9 @@
 #include "vpux/compiler/dialect/VPUIP/transforms/passes.hpp"
 #include "vpux/compiler/dialect/core/interfaces/attr_interfaces.hpp"
 
+#include <mlir/Analysis/CallGraph.h>
+#include <mlir/Transforms/Inliner.h>
+
 namespace vpux::VPUIP {
 #define GEN_PASS_DECL_DISPATCHEDINLINER
 #define GEN_PASS_DEF_DISPATCHEDINLINER
@@ -26,6 +29,10 @@ public:
 
 private:
     void safeRunOnModule() final;
+
+    static mlir::LogicalResult runPipelineHelper(Pass& pass, mlir::OpPassManager& pipeline, mlir::Operation* op) {
+        return mlir::cast<DispatchedInlinerPass>(pass).runPipeline(pipeline, op);
+    }
 };
 
 bool doesIRContainCallOps(mlir::ModuleOp moduleOp) {
@@ -43,9 +50,19 @@ void DispatchedInlinerPass::safeRunOnModule() {
 
     Core::setInlinerDispatchAttr(getOperation(), VPUIP::VPUIPInlinerDispatchAttr::get(&getContext()));
 
-    mlir::PassManager pm(&getContext());
-    pm.addPass(mlir::createInlinerPass());
-    if (mlir::failed(pm.run(getOperation()))) {
+    static_assert(mlir::ModuleOp::hasTrait<mlir::OpTrait::SymbolTable>(), "Inliner only works for symbol tables");
+
+    mlir::InlinerConfig config;
+    // Note: in case of inlining everything, the expectation is that a single
+    // iteration is enough:
+    config.setMaxInliningIterations(1);
+
+    auto& cg = getAnalysis<mlir::CallGraph>();
+    const auto alwaysInline = [](const mlir::Inliner::ResolvedCall&) {
+        return true;
+    };
+    mlir::Inliner inliner(getOperation(), cg, *this, getAnalysisManager(), runPipelineHelper, config, alwaysInline);
+    if (mlir::failed(inliner.doInlining())) {
         signalPassFailure();
     }
 }

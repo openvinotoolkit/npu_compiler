@@ -49,6 +49,12 @@ struct DefaultHWOptions : public VPU::DefaultHWOptionsDialectBase, virtual vpux:
     BoolOption enableLegacyConvSplitOverIC{
             *this, "enable-legacy-conv-split-over-ic",
             llvm::cl::desc("Enable ConvolutionSplitOverInputChannel pass in tiling pipeline"), llvm::cl::init(false)};
+
+    BoolOption enableICStrategyTable{
+            *this, "enable-ic-strategy-table",
+            llvm::cl::desc("Apply IC chunk counts from the precomputed IC strategy table (NPU5010) in the first "
+                           "EnsureNCEOpsSizeRequirements pass"),
+            llvm::cl::init(true)};
 };
 
 //

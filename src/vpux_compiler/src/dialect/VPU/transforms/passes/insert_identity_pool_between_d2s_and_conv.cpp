@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "vpux/compiler/dialect/IE/IR/ops_interfaces.hpp"
 #include "vpux/compiler/dialect/VPU/IR/dialect.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/data_movement.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/dpu.hpp"
@@ -10,6 +11,7 @@
 #include "vpux/compiler/dialect/VPU/utils/ppe_version_config.hpp"
 #include "vpux/compiler/dialect/config/utils/config_option_utils.hpp"
 #include "vpux/compiler/utils/attributes.hpp"
+#include "vpux/compiler/utils/quantization.hpp"
 #include "vpux/compiler/utils/rewriter.hpp"
 
 #include <mlir/Transforms/WalkPatternRewriteDriver.h>
@@ -67,6 +69,15 @@ mlir::LogicalResult InsertIdentityPoolBetweenD2SAndConvRewriter::matchAndRewrite
             /*weight_table_scale=*/nullptr, /*weight_table_bias=*/nullptr, kernelSizeAttr, stridesAttr, padAttr,
             ppeAttr,
             /*mpe_engine=*/nullptr, /*multiClusterStrategy=*/nullptr, inputPaddingAttr, inputPaddingAttr);
+
+    // The PPE of a quantized output adds the zero-point after clamping, which assumes the input zero-point was
+    // already subtracted by the DPU. Pass it through the MPE engine, otherwise the pool is not an identity and
+    // shifts every value by the zero-point.
+    if (auto mpeEngineInterface = mlir::dyn_cast<IE::MPEEngineInfoOpInterface>(avgPoolOp.getOperation())) {
+        const auto activationZp = getPerTensorZeroPointAttr(avgPoolOp.getInput());
+        avgPoolOp.setMpeEngineAttr(mlir::cast<VPU::MPEEngineAttr>(
+                mpeEngineInterface.getMPEEngineWithZP(/*weightZp=*/nullptr, activationZp)));
+    }
 
     rewriter.replaceAllUsesExcept(depthToSpaceOp.getOutput(), avgPoolOp.getOutput(), {avgPoolOp});
     _log.trace("Inserted identity NCE AveragePool between DepthToSpace and Convolution at '{0}'", convOp->getLoc());

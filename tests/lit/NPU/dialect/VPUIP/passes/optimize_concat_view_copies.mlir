@@ -10716,6 +10716,55 @@ func.func @FuseConcatViewThroughNonFlattenReshape(
 // -----
 //
 
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+!Tile = memref<1x1x1x1xf16, @CMX_NN>
+!Slice = memref<1x1x1x1xf16, {order = #NCHW, strides = [2, 1, 1, 1]}, @DDR>
+!Buffer = memref<1x2x1x1xf16, @DDR>
+
+// CHECK-LABEL: func.func @NotFuseConcatCopyToArgument(
+// CHECK-SAME: [[OUTPUT:%[^:]+]]: memref<1x2x1x1xf16, @DDR>
+func.func @NotFuseConcatCopyToArgument(%input: !Tile, %output: !Buffer) -> !Buffer {
+    %buffer = memref.alloc() : !Buffer
+    %left = VPUIP.SubView %buffer [0, 0, 0, 0] [1, 1, 1, 1] : !Buffer to !Slice
+    %right = VPUIP.SubView %buffer [0, 1, 0, 0] [1, 1, 1, 1] : !Buffer to !Slice
+    %copy0 = VPUIP.Copy inputs(%input : !Tile) outputs(%left : !Slice) -> !Slice
+    %copy1 = VPUIP.Copy inputs(%input : !Tile) outputs(%right : !Slice) -> !Slice
+    %concat = VPUIP.ConcatView inputs(%copy0, %copy1 : !Slice, !Slice) outputs(%buffer : !Buffer) -> !Buffer
+    %copy = VPUIP.Copy inputs(%concat : !Buffer) outputs(%output : !Buffer) -> !Buffer
+    %result = VPUIP.ConcatView inputs(%copy : !Buffer) outputs(%output : !Buffer) -> !Buffer
+    return %result : !Buffer
+
+    // CHECK: [[CONCAT:%.+]] = VPUIP.ConcatView
+    // CHECK: [[COPY:%.+]] = VPUIP.Copy inputs([[CONCAT]]
+    // CHECK-SAME: outputs([[OUTPUT]]
+    // CHECK: [[RESULT:%.+]] = VPUIP.ConcatView inputs([[COPY]]
+    // CHECK: return [[RESULT]]
+}
+
+// Return the first concat too, preventing independent removal of its output copy.
+// CHECK-LABEL: func.func @NotFuseConcatCopyToAllocation(
+func.func @NotFuseConcatCopyToAllocation(%input: !Tile) -> (!Buffer, !Buffer) {
+    %buffer = memref.alloc() : !Buffer
+    %left = VPUIP.SubView %buffer [0, 0, 0, 0] [1, 1, 1, 1] : !Buffer to !Slice
+    %right = VPUIP.SubView %buffer [0, 1, 0, 0] [1, 1, 1, 1] : !Buffer to !Slice
+    %copy0 = VPUIP.Copy inputs(%input : !Tile) outputs(%left : !Slice) -> !Slice
+    %copy1 = VPUIP.Copy inputs(%input : !Tile) outputs(%right : !Slice) -> !Slice
+    %concat = VPUIP.ConcatView inputs(%copy0, %copy1 : !Slice, !Slice) outputs(%buffer : !Buffer) -> !Buffer
+    %output = memref.alloc() : !Buffer
+    %copy = VPUIP.Copy inputs(%concat : !Buffer) outputs(%output : !Buffer) -> !Buffer
+    %result = VPUIP.ConcatView inputs(%copy : !Buffer) outputs(%output : !Buffer) -> !Buffer
+    return %result, %concat : !Buffer, !Buffer
+
+    // CHECK: [[CONCAT:%.+]] = VPUIP.ConcatView
+    // CHECK: [[COPY:%.+]] = VPUIP.Copy inputs([[CONCAT]]
+    // CHECK: [[RESULT:%.+]] = VPUIP.ConcatView inputs([[COPY]]
+    // CHECK: return [[RESULT]], [[CONCAT]]
+}
+
+//
+// -----
+//
+
 // Already-propagated PermuteCast pattern: IE::PropagatePermuteCast has absorbed
 // the downstream GenericReshape+PermuteCast into the concat buffer layout.
 // Left branch: BlockArg(NCHW) → PermuteCast(NCHW→NHWC) → Copy into #NHWC DDR alloc.
@@ -11257,4 +11306,103 @@ func.func @NotOptimizeConcatViewCopyForInputStrides() -> !GenericReshapeCaseResu
     // CHECK-SAME{LITERAL}:      memory_offsets = [[0, 0, 0, 0], [0, 0, 12, 0], [0, 0, 24, 0], [0, 0, 36, 0]]}>
     // CHECK:     return [[COPY_TO_CMX]]
 
+}
+
+// -----
+
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
+// A view of a SubView is still a required copy destination.
+// CHECK-LABEL: func.func @KeepConcatCopyToReshapedSubView(
+// CHECK-SAME: [[LEFT:%[^:]+]]: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>,
+// CHECK-SAME: [[RIGHT:%[^:]+]]: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>
+func.func @KeepConcatCopyToReshapedSubView(
+        %left: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>,
+        %right: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>)
+        -> memref<1x16x32x1xf16, {order = #NHWC, strides = [768, 1, 16, 16]}, @DDR> {
+    %buffer = memref.alloc() : memref<1x16x8x4xf16, {order = #NHWC}, @DDR>
+    %left_view = VPUIP.SubView %buffer [0, 0, 0, 0] [1, 16, 4, 4] :
+        memref<1x16x8x4xf16, {order = #NHWC}, @DDR> to memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>
+    %left_copy = VPUIP.Copy inputs(%left : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>)
+        outputs(%left_view : memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>)
+        -> memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>
+    %right_view = VPUIP.SubView %buffer [0, 0, 4, 0] [1, 16, 4, 4] :
+        memref<1x16x8x4xf16, {order = #NHWC}, @DDR> to memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>
+    %right_copy = VPUIP.Copy inputs(%right : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>)
+        outputs(%right_view : memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>)
+        -> memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>
+    %concat = VPUIP.ConcatView inputs(%left_copy, %right_copy :
+        memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>,
+        memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>)
+        outputs(%buffer : memref<1x16x8x4xf16, {order = #NHWC}, @DDR>)
+        -> memref<1x16x8x4xf16, {order = #NHWC}, @DDR>
+    %source = VPUIP.GenericReshape inputs(%concat : memref<1x16x8x4xf16, {order = #NHWC}, @DDR>)
+        -> memref<1x16x32x1xf16, {order = #NHWC}, @DDR>
+    %destination_buffer = memref.alloc() : memref<1x16x12x4xf16, {order = #NHWC}, @DDR>
+    %destination_slice = VPUIP.SubView %destination_buffer [0, 0, 4, 0] [1, 16, 8, 4] :
+        memref<1x16x12x4xf16, {order = #NHWC}, @DDR> to memref<1x16x8x4xf16, {order = #NHWC, strides = [768, 1, 64, 16]}, @DDR>
+    %destination = VPUIP.GenericReshape inputs(%destination_slice :
+        memref<1x16x8x4xf16, {order = #NHWC, strides = [768, 1, 64, 16]}, @DDR>)
+        -> memref<1x16x32x1xf16, {order = #NHWC, strides = [768, 1, 16, 16]}, @DDR>
+    %result = VPUIP.Copy inputs(%source : memref<1x16x32x1xf16, {order = #NHWC}, @DDR>)
+        outputs(%destination : memref<1x16x32x1xf16, {order = #NHWC, strides = [768, 1, 16, 16]}, @DDR>)
+        -> memref<1x16x32x1xf16, {order = #NHWC, strides = [768, 1, 16, 16]}, @DDR>
+    return %result : memref<1x16x32x1xf16, {order = #NHWC, strides = [768, 1, 16, 16]}, @DDR>
+
+    // CHECK: [[CONCAT:%.+]] = VPUIP.ConcatView
+    // CHECK: [[SOURCE:%.+]] = VPUIP.GenericReshape inputs([[CONCAT]]
+    // CHECK: [[DESTINATION_BUFFER:%.+]] = memref.alloc() : memref<1x16x12x4xf16
+    // CHECK: [[DESTINATION_SLICE:%.+]] = VPUIP.SubView [[DESTINATION_BUFFER]] [0, 0, 4, 0] [1, 16, 8, 4]
+    // CHECK: [[DESTINATION:%.+]] = VPUIP.GenericReshape inputs([[DESTINATION_SLICE]]
+    // CHECK: [[RESULT:%.+]] = VPUIP.Copy inputs([[SOURCE]]
+    // CHECK-SAME: outputs([[DESTINATION]]
+    // CHECK: return [[RESULT]]
+}
+
+// -----
+
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
+// A view of a function output buffer is still a required copy destination.
+// CHECK-LABEL: func.func @KeepConcatCopyToReshapedOutputArgument(
+// CHECK-SAME: [[LEFT:%[^:]+]]: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>,
+// CHECK-SAME: [[RIGHT:%[^:]+]]: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>,
+// CHECK-SAME: [[OUT:%[^:]+]]: memref<1x16x8x4xf16, {order = #NHWC}, @DDR>
+func.func @KeepConcatCopyToReshapedOutputArgument(
+        %left: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>,
+        %right: memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>,
+        %out: memref<1x16x8x4xf16, {order = #NHWC}, @DDR>)
+        -> memref<1x16x32x1xf16, {order = #NHWC}, @DDR> {
+    %buffer = memref.alloc() : memref<1x16x8x4xf16, {order = #NHWC}, @DDR>
+    %left_view = VPUIP.SubView %buffer [0, 0, 0, 0] [1, 16, 4, 4] :
+        memref<1x16x8x4xf16, {order = #NHWC}, @DDR> to memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>
+    %left_copy = VPUIP.Copy inputs(%left : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>)
+        outputs(%left_view : memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>)
+        -> memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>
+    %right_view = VPUIP.SubView %buffer [0, 0, 4, 0] [1, 16, 4, 4] :
+        memref<1x16x8x4xf16, {order = #NHWC}, @DDR> to memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>
+    %right_copy = VPUIP.Copy inputs(%right : memref<1x16x4x4xf16, {order = #NHWC}, [@CMX_NN, 0]>)
+        outputs(%right_view : memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>)
+        -> memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>
+    %concat = VPUIP.ConcatView inputs(%left_copy, %right_copy :
+        memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>,
+        memref<1x16x4x4xf16, {order = #NHWC, strides = [512, 1, 64, 16]}, @DDR>)
+        outputs(%buffer : memref<1x16x8x4xf16, {order = #NHWC}, @DDR>)
+        -> memref<1x16x8x4xf16, {order = #NHWC}, @DDR>
+    %source = VPUIP.GenericReshape inputs(%concat : memref<1x16x8x4xf16, {order = #NHWC}, @DDR>)
+        -> memref<1x16x32x1xf16, {order = #NHWC}, @DDR>
+    %destination = VPUIP.GenericReshape inputs(%out :
+        memref<1x16x8x4xf16, {order = #NHWC}, @DDR>)
+        -> memref<1x16x32x1xf16, {order = #NHWC}, @DDR>
+    %result = VPUIP.Copy inputs(%source : memref<1x16x32x1xf16, {order = #NHWC}, @DDR>)
+        outputs(%destination : memref<1x16x32x1xf16, {order = #NHWC}, @DDR>)
+        -> memref<1x16x32x1xf16, {order = #NHWC}, @DDR>
+    return %result : memref<1x16x32x1xf16, {order = #NHWC}, @DDR>
+
+    // CHECK: [[CONCAT:%.+]] = VPUIP.ConcatView
+    // CHECK: [[SOURCE:%.+]] = VPUIP.GenericReshape inputs([[CONCAT]]
+    // CHECK: [[DESTINATION:%.+]] = VPUIP.GenericReshape inputs([[OUT]]
+    // CHECK: [[RESULT:%.+]] = VPUIP.Copy inputs([[SOURCE]]
+    // CHECK-SAME: outputs([[DESTINATION]]
+    // CHECK: return [[RESULT]]
 }

@@ -35,9 +35,13 @@ func.func @SplitQuantNCEConvOverOC(%arg0: tensor<1x32x16x16x!qElemType, {order =
     // CHECK-DAG:        [[WEIGHTS_TABLE_TILE0:%.+]] = const.Declare tensor<18432x1x1x4xsi32> = dense<10> : tensor<36864x1x1x4xsi32>, [#const.SubView<[0, 0, 0, 0], [18432, 1, 1, 4]>]
 
     // CHECK:       [[OUTPUT_TILE0:%.+]] = VPU.NCE.Convolution([[INPUT]], [[FILTER_TILE0]], [[WEIGHTS_TABLE_TILE0]])
+    // CHECK-SAME:          loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 0>}
+    // CHECK-SAME:          tiling_loop_index = 0 : i64
     // CHECK-SAME:          -> tensor<1x18432x16x16x!qElemType1, {order = #NHWC}>
 
     // CHECK:       [[OUTPUT_TILE1:%.+]] = VPU.NCE.Convolution([[INPUT]], [[FILTER_TILE1]], [[WEIGHTS_TABLE_TILE1]])
+    // CHECK-SAME:          loop_tile_coord = {axes = array<i64: 1>, indices = array<i64: 1>}
+    // CHECK-SAME:          tiling_loop_index = 0 : i64
     // CHECK-SAME:          -> tensor<1x18432x16x16x!qElemType1, {order = #NHWC}>
 
     // CHECK:       [[OUTPUT:%.+]] = VPU.Concat([[OUTPUT_TILE0]], [[OUTPUT_TILE1]])

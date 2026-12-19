@@ -104,6 +104,10 @@ def IE_DynamicDequantizeOp :
         Integer element types are accepted via `AnyInteger` in the type constraint;
         the supported bit widths (2/4/8/16) and the input/zp type compatibility
         are enforced by the op verifier.
+
+        With transposeZp, input and scale have shape [1,G,T,64] and
+        [1,G,T,1], while zero points have shape [1,T,G,1]. Zero points
+        remain packed in this order; tiling must exchange their C/H axes.
     }];
 
     let arguments = (ins
@@ -111,7 +115,8 @@ def IE_DynamicDequantizeOp :
         RankedTensorOf<[F16, F32]>:$scale,
         Optional<RankedTensorOf<[AnyInteger, F8E4M3FN, F8E5M2, F4E2M1FN]>>:$zp,
 
-        TypeAttr:$dstElemType
+        TypeAttr:$dstElemType,
+        OptionalAttr<UnitAttr>:$transposeZp
     );
 
     let results = (outs
@@ -119,6 +124,16 @@ def IE_DynamicDequantizeOp :
     );
 
     let hasVerifier = 1;
+    let builders = [
+        OpBuilder<(ins "::mlir::Value":$input, "::mlir::Value":$scale,
+                       "::mlir::Value":$zp, "::mlir::TypeAttr":$dstElemType), [{
+            build($_builder, $_state, input, scale, zp, dstElemType, nullptr);
+        }]>,
+        OpBuilder<(ins "::mlir::Value":$input, "::mlir::Value":$scale,
+                       "::mlir::Value":$zp, "::mlir::Type":$dstElemType), [{
+            build($_builder, $_state, input, scale, zp, ::mlir::TypeAttr::get(dstElemType), nullptr);
+        }]>
+    ];
 }
 
 def IE_DynamicFakeQuantizeOp :

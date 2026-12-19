@@ -245,3 +245,88 @@ TEST(MLIR_PartitionerTests, SimpleCases) {
         ASSERT_EQ(alloc.gaps()[0].end, 10);
     }
 }
+
+TEST(MLIR_PartitionerTests, AllocInRange) {
+    // Buffers land in the requested bank, independently of the other bank's occupancy
+    {
+        Partitioner alloc(1024);
+        const Partitioner::Range bank0{0, 512};
+        const Partitioner::Range bank1{512, 1024};
+
+        const auto addr1 = alloc.allocInRange(16, bank1);
+        ASSERT_EQ(addr1, 512);
+
+        const auto addr2 = alloc.allocInRange(16, bank0);
+        ASSERT_EQ(addr2, 0);
+
+        const auto addr3 = alloc.allocInRange(16, bank1);
+        ASSERT_EQ(addr3, 528);
+
+        alloc.free(addr1, 16);
+        alloc.free(addr2, 16);
+        alloc.free(addr3, 16);
+        ASSERT_EQ(alloc.totalFreeSize(), 1024);
+    }
+
+    // Allocation fails when the buffer does not fit into the range, even though
+    // the memory as a whole has enough free space
+    {
+        Partitioner alloc(1024);
+        ASSERT_EQ(alloc.allocInRange(600, Partitioner::Range{0, 512}), InvalidAddress);
+        ASSERT_EQ(alloc.totalFreeSize(), 1024);
+
+        ASSERT_EQ(alloc.alloc(600), 0);
+    }
+
+    // Alignment is applied inside the range
+    {
+        Partitioner alloc(1024);
+        ASSERT_EQ(alloc.allocInRange(16, Partitioner::Range{500, 600}, 64), 512);
+        // Aligned address exists, but the buffer would cross the range end
+        ASSERT_EQ(alloc.allocInRange(16, Partitioner::Range{600, 620}, 64), InvalidAddress);
+    }
+
+    // Direction::Down places the buffer at the end of the range, not at the end of the memory
+    {
+        Partitioner alloc(1024);
+        ASSERT_EQ(alloc.allocInRange(16, Partitioner::Range{0, 512}, 1, Partitioner::Direction::Down), 496);
+        ASSERT_EQ(alloc.allocInRange(16, Partitioner::Range{0, 512}, 1, Partitioner::Direction::Down), 480);
+    }
+
+    // Only the free portion of the range is usable
+    {
+        Partitioner alloc(1024);
+        alloc.allocFixed(512, 64);
+
+        ASSERT_EQ(alloc.allocInRange(64, Partitioner::Range{512, 1024}), 576);
+
+        // Range fully covered by already allocated memory
+        ASSERT_EQ(alloc.allocInRange(8, Partitioner::Range{520, 560}), InvalidAddress);
+    }
+
+    // Gaps outside of the range are ignored, including for the 'last gap has the
+    // lowest priority' rule - here the only in-range gap is used despite being last
+    {
+        Partitioner alloc(1024);
+        alloc.allocFixed(64, 64);
+        ASSERT_EQ(alloc.gaps().size(), 2);
+
+        ASSERT_EQ(alloc.allocInRange(32, Partitioner::Range{128, 1024}), 128);
+    }
+
+    // Best fit is chosen among the in-range gaps, the last one of them is kept
+    // for the case when no other gap can host the buffer
+    {
+        Partitioner alloc(1024);
+        alloc.allocFixed(16, 16);
+        alloc.allocFixed(64, 32);
+        ASSERT_EQ(alloc.gaps().size(), 3);  // [0, 16), [32, 64), [96, 1024)
+
+        const Partitioner::Range range{0, 96};
+
+        ASSERT_EQ(alloc.allocInRange(8, range), 0);
+        ASSERT_EQ(alloc.allocInRange(8, range), 8);
+        // First gap is exhausted, the deferred one is taken
+        ASSERT_EQ(alloc.allocInRange(8, range), 32);
+    }
+}

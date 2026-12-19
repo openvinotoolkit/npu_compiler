@@ -689,7 +689,11 @@ VPUNN::DPULayer vpux::VPU::getDPULayer(const VPUIP::WorkloadCostParams& params) 
     vpunnLayer.set_weight_sparsity(params.isWeightsSparsityEnabled, params.weightsSparsityRatio);
 
     if (params.weightsDataType.has_value()) {
-        vpunnLayer.weight_type = getVPUNNElementType(params.weightsDataType.value(), params.vpuDevice);
+        const auto weightsType = getVPUNNElementType(params.weightsDataType.value(), params.vpuDevice);
+        // U2 is not supported in NPU40XX cost model, so use U4 to avoid invalid cost
+        vpunnLayer.weight_type = params.arch == config::ArchKind::NPU40XX && weightsType == VPUNN::DataType::UINT2
+                                         ? VPUNN::DataType::UINT4
+                                         : weightsType;
     }
 
     if (params.sepInfo.has_value()) {

@@ -1595,7 +1595,12 @@ def VPUIP_SubViewOp :
         I64ArrayAttr:$static_sizes,
         OptionalAttr<I64ArrayAttr>:$static_strides,
         OptionalAttr<I64ArrayOfArraysAttr>:$explicit_output_shapes,
-        OptionalAttr<I64ArrayOfArraysAttr>:$explicit_output_offsets
+        OptionalAttr<I64ArrayOfArraysAttr>:$explicit_output_offsets,
+        // Set on a SubView of a SEGMENTED buffer along the clustering axis whose static offsets and
+        // explicit_output_offsets describe a slice of the full (global) tensor, so each cluster may start at a
+        // different local offset. Such a SubView is lowered with per-cluster buffer offsets (perClusterBufferOffset)
+        // in ConvertViewOpsToDeclarations instead of the single shared offset from getByteOffset().
+        UnitAttr:$per_cluster_offsets
     );
 
     let results = (outs

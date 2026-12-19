@@ -8,6 +8,7 @@
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/group_query_attention.hpp>
+#include <openvino/op/slice.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/pass/manager.hpp>
 #include <transformations/op_conversions/group_query_attention_decomposition.hpp>
@@ -23,13 +24,27 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <random>
+#include <type_traits>
 
 namespace ov::test {
 
 namespace {
 
 const int32_t SEED = 42;
+
+template <typename Inputs, typename = void>
+struct QuerySeqLensIndex {
+    static constexpr std::optional<size_t> value = std::nullopt;
+};
+template <typename Inputs>
+struct QuerySeqLensIndex<Inputs, std::void_t<decltype(Inputs::QUERY_SEQLENS)>> {
+    static constexpr std::optional<size_t> value = static_cast<size_t>(Inputs::QUERY_SEQLENS);
+};
+// Position of query_seqlens, or nullopt when the OpenVINO build predates the input.
+constexpr std::optional<size_t> kQuerySeqLensInputIdx =
+        QuerySeqLensIndex<ov::op::internal::GroupQueryAttentionInputs>::value;
 
 PRETTY_PARAM(NumHeads, int64_t);
 PRETTY_PARAM(KVNumHeads, int64_t);
@@ -70,25 +85,32 @@ enum class Bias {
 
 PRETTY_PARAM(BiasMode, Bias);
 
+// Valid rows of a right-padded query chunk (query_seqlens); nullopt leaves the input absent, 0 is an idle step.
+PRETTY_PARAM(QuerySeqLen, std::optional<int64_t>);
+
 using GroupQueryAttentionParams =
         std::tuple<NumHeads, KVNumHeads, SeqLen, SeqLenK, HeadSize, MaxSeqLen, DoRotary, KVCacheLen, KVCacheType,
-                   SinkMode, LocalWindowSize, SlidingWindowCache, TransposedVCache, BiasMode>;
+                   SinkMode, LocalWindowSize, SlidingWindowCache, TransposedVCache, BiasMode, QuerySeqLen>;
 
 class GroupQueryAttentionLayerTest :
         public VpuOv2LayerTest,
         public ::testing::WithParamInterface<GroupQueryAttentionParams> {
 protected:
     ov::element::Type kvCacheType_ = ov::element::f32;
+    // Idle step (query_seqlens 0): the attention output is unspecified.
+    bool skipAttention_ = false;
 
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
         inputs.clear();
 
         const auto& [numHeadsParam, kvNumHeadsParam, seqLenParam, seqLenKParam, headSizeParam, maxSeqLenParam,
                      doRotaryParam, kvCacheLenParam, kvCacheType, sinkModeParam, localWindowSizeParam,
-                     slidingWindowCacheParam, transposedVCacheParam, biasModeParam] = GetParam();
+                     slidingWindowCacheParam, transposedVCacheParam, biasModeParam, querySeqLenParam] = GetParam();
         const auto seqLen = static_cast<size_t>(seqLenParam.value());
         const auto seqLenK = static_cast<size_t>(seqLenKParam.value());
         const auto headSize = static_cast<size_t>(headSizeParam.value());
+        const auto validRows =
+                querySeqLenParam.value().has_value() ? static_cast<size_t>(*querySeqLenParam.value()) : seqLen;
 
         const auto& modelInputs = function->inputs();
 
@@ -132,14 +154,13 @@ protected:
                 auto tensor = ov::Tensor(elemType, targetInputStaticShapes[i]);
                 auto data = tensor.data<int32_t>();
                 if (name == "seqlens_k") {
-                    // ONNX GQA convention: seqlens_k = (total tokens after this call) - 1, i.e. the zero-based
-                    // index of the last valid token once the current seqLen tokens are appended to the
-                    // seqLenK already-cached ones. Equals seqLenK for decode (seqLen == 1).
-                    data[0] = static_cast<int32_t>(seqLenK + seqLen - 1);
+                    // ONNX convention: index of the last valid token after appending validRows tokens.
+                    data[0] = static_cast<int32_t>(seqLenK + validRows - 1);
                 } else if (name == "total_sequence_length") {
-                    // Decomposition scatters the new seqLen tokens at [seqlens_k, seqlens_k + seqLen);
-                    // total_sequence_length must cover the whole new range, not just a single new token.
-                    data[0] = static_cast<int32_t>(seqLenK + seqLen);
+                    // Must cover all new tokens [seqlens_k, seqlens_k + validRows).
+                    data[0] = static_cast<int32_t>(seqLenK + validRows);
+                } else if (name == "query_seqlens") {
+                    data[0] = static_cast<int32_t>(validRows);
                 }
                 inputs.insert({input.get_node_shared_ptr(), tensor});
             } else if (elemType == ov::element::i8) {
@@ -183,6 +204,9 @@ protected:
         const auto outNames = std::array<std::string_view, 3>{"attention", "present_key", "present_value"};
 
         for (size_t i = 0; i < expected.size(); i++) {
+            if (i == 0 && skipAttention_) {
+                continue;
+            }
             // Output 0 (attention, f32): tight threshold
             // Outputs 1, 2 (present_key/present_value): relaxed only for an actually quantized (integral, e.g.
             // i8) cache; a plain reduced-precision float cache (e.g. f16) keeps the tight threshold.
@@ -204,7 +228,7 @@ protected:
 
         const auto& [numHeadsParam, kvNumHeadsParam, seqLenParam, seqLenKParam, headSizeParam, maxSeqLenParam,
                      doRotaryParam, kvCacheLenParam, kvCacheTypeParam, sinkModeParam, localWindowSizeParam,
-                     slidingWindowCacheParam, transposedVCacheParam, biasModeParam] = GetParam();
+                     slidingWindowCacheParam, transposedVCacheParam, biasModeParam, querySeqLenParam] = GetParam();
 
         const size_t batchSize = 1;
         const int64_t numHeads = numHeadsParam.value();
@@ -223,6 +247,10 @@ protected:
         const auto slidingWindowCache = slidingWindowCacheParam.value();
         const auto transposedVCache = transposedVCacheParam.value();
         const auto biasMode = biasModeParam.value();
+        const auto querySeqLen = querySeqLenParam.value();
+        if (querySeqLen.has_value() && !kQuerySeqLensInputIdx.has_value()) {
+            GTEST_SKIP() << "OpenVINO build has no GroupQueryAttention query_seqlens input";
+        }
         // A quantized (integral, e.g. i8) cache is handed to the operator as-is: it dequantizes/quantizes it
         // internally. A plain reduced-precision float cache (e.g. f16) needs no such handling.
         const auto quantizedKV = !kvCacheType.is_real();
@@ -269,6 +297,9 @@ protected:
         if (hasSink) {
             inputShapes.push_back({static_cast<size_t>(numHeads)});  // head_sink
         }
+        if (querySeqLen.has_value()) {
+            inputShapes.push_back({1});  // query_seqlens
+        }
 
         init_input_shapes(ov::test::static_shapes_to_test_representation(inputShapes));
 
@@ -295,8 +326,15 @@ protected:
             biasParam = makeParam(computeType, inputShapes[params.size()], "attention_bias");
             params.push_back(biasParam);
         }
+        std::shared_ptr<ov::op::v0::Parameter> sinkParam;
         if (hasSink) {
-            params.push_back(makeParam(computeType, inputShapes.back(), "head_sink"));
+            sinkParam = makeParam(computeType, inputShapes[params.size()], "head_sink");
+            params.push_back(sinkParam);
+        }
+        std::shared_ptr<ov::op::v0::Parameter> querySeqLensParam;
+        if (querySeqLen.has_value()) {
+            querySeqLensParam = makeParam(ov::element::i32, inputShapes[params.size()], "query_seqlens");
+            params.push_back(querySeqLensParam);
         }
 
         const auto vCacheTransposeOrder = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 3, 2});
@@ -344,7 +382,7 @@ protected:
             appendOptional(GQAInput::ATTENTION_BIAS, toComputeType(biasParam));
         }
         if (hasSink) {
-            appendOptional(GQAInput::HEAD_SINK, toComputeType(params.back()));
+            appendOptional(GQAInput::HEAD_SINK, toComputeType(sinkParam));
         }
         if (quantizedKV) {
             // Quantized KV cache: past_key/past_value stay integer, dequantized/requantized with
@@ -355,6 +393,9 @@ protected:
             auto dqScale = ov::op::v0::Constant::create(ov::element::f32, dqScaleShape, dqScaleData);
             appendOptional(GQAInput::K_SCALE, dqScale);
             appendOptional(GQAInput::V_SCALE, dqScale);
+        }
+        if (querySeqLensParam) {
+            appendOptional(static_cast<GQAInput>(*kQuerySeqLensInputIdx), querySeqLensParam);
         }
 
         const auto quantType = quantizedKV ? ov::op::internal::GroupQueryAttentionQuantType::PER_CHANNEL
@@ -371,6 +412,7 @@ protected:
         constexpr size_t presentKeyOutputIndex = 1;
         constexpr size_t presentValueOutputIndex = 2;
         ov::ResultVector results;
+        skipAttention_ = querySeqLen == 0;
         for (size_t i = 0; i < gqa->get_output_size(); i++) {
             ov::Output<ov::Node> output = gqa->output(i);
             // present_key/present_value came out of the op in f32 (see toComputeType above); convert back
@@ -380,6 +422,14 @@ protected:
             }
             if (transposedVCache && i == presentValueOutputIndex) {
                 output = std::make_shared<ov::op::v1::Transpose>(output, vCacheTransposeOrder);
+            }
+            // Padded query rows are unspecified, so only the valid ones are compared.
+            if (querySeqLen > 0 && i == 0) {
+                const auto i64Const = [](int64_t value) {
+                    return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {value});
+                };
+                output = std::make_shared<ov::op::v8::Slice>(output, i64Const(0), i64Const(*querySeqLen), i64Const(1),
+                                                             i64Const(1));
             }
             results.push_back(std::make_shared<ov::op::v0::Result>(output));
         }
@@ -411,115 +461,241 @@ TEST_P(GroupQueryAttentionLayerTest, NPU6010_HW) {
     run(Platform::NPU6010);
 }
 
+// Scales V so that over a long cache the exp-weighted V sum exceeds the fp16 range while the attention output
+// itself stays small; a flash kernel that keeps an un-normalized fp16 running output returns inf/NaN here.
+class GroupQueryAttentionLargeValueLayerTest : public GroupQueryAttentionLayerTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        GroupQueryAttentionLayerTest::generate_inputs(targetInputStaticShapes);
+        constexpr float kValueScale = 32.0f;
+        const auto seqLenK = static_cast<size_t>(std::get<SeqLenK>(GetParam()).value());
+        for (auto& [node, tensor] : inputs) {
+            const auto& name = node->get_friendly_name();
+            const bool isPast = (name == "past_key" || name == "past_value");
+            const float scale = (name == "V" || name == "past_value") ? kValueScale : 1.0f;
+            if ((!isPast && scale == 1.0f) || !tensor.get_element_type().is_real()) {
+                continue;
+            }
+            // Cache rows past the valid length are unspecified in present_*; keep them zero on both sides.
+            const auto& shape = tensor.get_shape();
+            const size_t rows = shape[shape.size() - 2];
+            const size_t rowSize = shape.back();
+            for (size_t idx = 0; idx < tensor.get_size(); idx++) {
+                const bool stale = isPast && (idx / rowSize) % rows >= seqLenK;
+                if (tensor.get_element_type() == ov::element::f16) {
+                    auto& value = tensor.data<ov::float16>()[idx];
+                    value = static_cast<ov::float16>(stale ? 0.0f : static_cast<float>(value) * scale);
+                } else {
+                    auto& value = tensor.data<float>()[idx];
+                    value = stale ? 0.0f : value * scale;
+                }
+            }
+        }
+    }
+};
+
+TEST_P(GroupQueryAttentionLargeValueLayerTest, NPU4000_HW) {
+    configuration[ov::intel_npu::compilation_mode_params.name()] = "optimization-level=3";
+    setDefaultHardwareMode();
+    run(Platform::NPU4000);
+}
+
+TEST_P(GroupQueryAttentionLargeValueLayerTest, NPU5010_HW) {
+    setDefaultHardwareMode();
+    run(Platform::NPU5010);
+}
+
+TEST_P(GroupQueryAttentionLargeValueLayerTest, NPU6010_HW) {
+    setDefaultHardwareMode();
+    run(Platform::NPU6010);
+}
+
 // MHA: num_heads == kv_num_heads, with rotary embeddings
-INSTANTIATE_TEST_SUITE_P(
-        smoke_MHA_Rotary, GroupQueryAttentionLayerTest,
-        ::testing::Combine(::testing::Values(NumHeads{8}), ::testing::Values(KVNumHeads{8}),
-                           ::testing::Values(SeqLen{12}), ::testing::Values(SeqLenK{76}),
-                           ::testing::Values(HeadSize{96}), ::testing::Values(MaxSeqLen{4096}),
-                           ::testing::Values(DoRotary{true}), ::testing::Values(KVCacheLen{4096}),
-                           ::testing::Values(KVCacheType{ov::element::f32}), ::testing::Values(SinkMode{Sink::NONE}),
-                           ::testing::Values(LocalWindowSize{-1}), ::testing::Values(SlidingWindowCache{false}),
-                           ::testing::Values(TransposedVCache{false}), ::testing::Values(BiasMode{Bias::NONE})),
-        PrintTestCaseName());
+INSTANTIATE_TEST_SUITE_P(smoke_MHA_Rotary, GroupQueryAttentionLayerTest,
+                         ::testing::Combine(::testing::Values(NumHeads{8}), ::testing::Values(KVNumHeads{8}),
+                                            ::testing::Values(SeqLen{12}), ::testing::Values(SeqLenK{76}),
+                                            ::testing::Values(HeadSize{96}), ::testing::Values(MaxSeqLen{4096}),
+                                            ::testing::Values(DoRotary{true}), ::testing::Values(KVCacheLen{4096}),
+                                            ::testing::Values(KVCacheType{ov::element::f32}),
+                                            ::testing::Values(SinkMode{Sink::NONE}),
+                                            ::testing::Values(LocalWindowSize{-1}),
+                                            ::testing::Values(SlidingWindowCache{false}),
+                                            ::testing::Values(TransposedVCache{false}),
+                                            ::testing::Values(BiasMode{Bias::NONE}), ::testing::Values(QuerySeqLen{})),
+                         PrintTestCaseName());
 
 // GQA: num_heads > kv_num_heads, with rotary embeddings
-INSTANTIATE_TEST_SUITE_P(
-        smoke_GQA_Rotary, GroupQueryAttentionLayerTest,
-        ::testing::Combine(::testing::Values(NumHeads{32}), ::testing::Values(KVNumHeads{8}),
-                           ::testing::Values(SeqLen{12}), ::testing::Values(SeqLenK{76}),
-                           ::testing::Values(HeadSize{96}), ::testing::Values(MaxSeqLen{4096}),
-                           ::testing::Values(DoRotary{true}), ::testing::Values(KVCacheLen{4096}),
-                           ::testing::Values(KVCacheType{ov::element::f32}), ::testing::Values(SinkMode{Sink::NONE}),
-                           ::testing::Values(LocalWindowSize{-1}), ::testing::Values(SlidingWindowCache{false}),
-                           ::testing::Values(TransposedVCache{false}), ::testing::Values(BiasMode{Bias::NONE})),
-        PrintTestCaseName());
+INSTANTIATE_TEST_SUITE_P(smoke_GQA_Rotary, GroupQueryAttentionLayerTest,
+                         ::testing::Combine(::testing::Values(NumHeads{32}), ::testing::Values(KVNumHeads{8}),
+                                            ::testing::Values(SeqLen{12}), ::testing::Values(SeqLenK{76}),
+                                            ::testing::Values(HeadSize{96}), ::testing::Values(MaxSeqLen{4096}),
+                                            ::testing::Values(DoRotary{true}), ::testing::Values(KVCacheLen{4096}),
+                                            ::testing::Values(KVCacheType{ov::element::f32}),
+                                            ::testing::Values(SinkMode{Sink::NONE}),
+                                            ::testing::Values(LocalWindowSize{-1}),
+                                            ::testing::Values(SlidingWindowCache{false}),
+                                            ::testing::Values(TransposedVCache{false}),
+                                            ::testing::Values(BiasMode{Bias::NONE}), ::testing::Values(QuerySeqLen{})),
+                         PrintTestCaseName());
 
-INSTANTIATE_TEST_SUITE_P(
-        smoke_GQA_Rotary_I8, GroupQueryAttentionLayerTest,
-        ::testing::Combine(::testing::Values(NumHeads{32}), ::testing::Values(KVNumHeads{8}),
-                           ::testing::Values(SeqLen{12}), ::testing::Values(SeqLenK{76}),
-                           ::testing::Values(HeadSize{96}), ::testing::Values(MaxSeqLen{4096}),
-                           ::testing::Values(DoRotary{true}), ::testing::Values(KVCacheLen{4096}),
-                           ::testing::Values(KVCacheType{ov::element::i8}), ::testing::Values(SinkMode{Sink::NONE}),
-                           ::testing::Values(LocalWindowSize{-1}), ::testing::Values(SlidingWindowCache{false}),
-                           ::testing::Values(TransposedVCache{false}), ::testing::Values(BiasMode{Bias::NONE})),
-        PrintTestCaseName());
-
-// GQA: without rotary embeddings
-INSTANTIATE_TEST_SUITE_P(
-        smoke_GQA_NoRotary, GroupQueryAttentionLayerTest,
-        ::testing::Combine(::testing::Values(NumHeads{32}), ::testing::Values(KVNumHeads{8}),
-                           ::testing::Values(SeqLen{12}), ::testing::Values(SeqLenK{76}),
-                           ::testing::Values(HeadSize{64}), ::testing::Values(MaxSeqLen{4096}),
-                           ::testing::Values(DoRotary{false}), ::testing::Values(KVCacheLen{4096}),
-                           ::testing::Values(KVCacheType{ov::element::f32}), ::testing::Values(SinkMode{Sink::NONE}),
-                           ::testing::Values(LocalWindowSize{-1}), ::testing::Values(SlidingWindowCache{false}),
-                           ::testing::Values(TransposedVCache{false}), ::testing::Values(BiasMode{Bias::NONE})),
-        PrintTestCaseName());
+INSTANTIATE_TEST_SUITE_P(smoke_GQA_Rotary_I8, GroupQueryAttentionLayerTest,
+                         ::testing::Combine(::testing::Values(NumHeads{32}), ::testing::Values(KVNumHeads{8}),
+                                            ::testing::Values(SeqLen{12}), ::testing::Values(SeqLenK{76}),
+                                            ::testing::Values(HeadSize{96}), ::testing::Values(MaxSeqLen{4096}),
+                                            ::testing::Values(DoRotary{true}), ::testing::Values(KVCacheLen{4096}),
+                                            ::testing::Values(KVCacheType{ov::element::i8}),
+                                            ::testing::Values(SinkMode{Sink::NONE}),
+                                            ::testing::Values(LocalWindowSize{-1}),
+                                            ::testing::Values(SlidingWindowCache{false}),
+                                            ::testing::Values(TransposedVCache{false}),
+                                            ::testing::Values(BiasMode{Bias::NONE}), ::testing::Values(QuerySeqLen{})),
+                         PrintTestCaseName());
 
 // GQA: without rotary embeddings
-INSTANTIATE_TEST_SUITE_P(
-        smoke_GQA_NoRotary_I8, GroupQueryAttentionLayerTest,
-        ::testing::Combine(::testing::Values(NumHeads{32}), ::testing::Values(KVNumHeads{8}),
-                           ::testing::Values(SeqLen{12}), ::testing::Values(SeqLenK{76}),
-                           ::testing::Values(HeadSize{64}), ::testing::Values(MaxSeqLen{4096}),
-                           ::testing::Values(DoRotary{false}), ::testing::Values(KVCacheLen{4096}),
-                           ::testing::Values(KVCacheType{ov::element::i8}), ::testing::Values(SinkMode{Sink::NONE}),
-                           ::testing::Values(LocalWindowSize{-1}), ::testing::Values(SlidingWindowCache{false}),
-                           ::testing::Values(TransposedVCache{false}), ::testing::Values(BiasMode{Bias::NONE})),
-        PrintTestCaseName());
+INSTANTIATE_TEST_SUITE_P(smoke_GQA_NoRotary, GroupQueryAttentionLayerTest,
+                         ::testing::Combine(::testing::Values(NumHeads{32}), ::testing::Values(KVNumHeads{8}),
+                                            ::testing::Values(SeqLen{12}), ::testing::Values(SeqLenK{76}),
+                                            ::testing::Values(HeadSize{64}), ::testing::Values(MaxSeqLen{4096}),
+                                            ::testing::Values(DoRotary{false}), ::testing::Values(KVCacheLen{4096}),
+                                            ::testing::Values(KVCacheType{ov::element::f32}),
+                                            ::testing::Values(SinkMode{Sink::NONE}),
+                                            ::testing::Values(LocalWindowSize{-1}),
+                                            ::testing::Values(SlidingWindowCache{false}),
+                                            ::testing::Values(TransposedVCache{false}),
+                                            ::testing::Values(BiasMode{Bias::NONE}), ::testing::Values(QuerySeqLen{})),
+                         PrintTestCaseName());
+
+// GQA: without rotary embeddings
+INSTANTIATE_TEST_SUITE_P(smoke_GQA_NoRotary_I8, GroupQueryAttentionLayerTest,
+                         ::testing::Combine(::testing::Values(NumHeads{32}), ::testing::Values(KVNumHeads{8}),
+                                            ::testing::Values(SeqLen{12}), ::testing::Values(SeqLenK{76}),
+                                            ::testing::Values(HeadSize{64}), ::testing::Values(MaxSeqLen{4096}),
+                                            ::testing::Values(DoRotary{false}), ::testing::Values(KVCacheLen{4096}),
+                                            ::testing::Values(KVCacheType{ov::element::i8}),
+                                            ::testing::Values(SinkMode{Sink::NONE}),
+                                            ::testing::Values(LocalWindowSize{-1}),
+                                            ::testing::Values(SlidingWindowCache{false}),
+                                            ::testing::Values(TransposedVCache{false}),
+                                            ::testing::Values(BiasMode{Bias::NONE}), ::testing::Values(QuerySeqLen{})),
+                         PrintTestCaseName());
 
 // MQA: kv_num_heads == 1, with rotary embeddings
-INSTANTIATE_TEST_SUITE_P(
-        smoke_MQA_Rotary, GroupQueryAttentionLayerTest,
-        ::testing::Combine(::testing::Values(NumHeads{8}), ::testing::Values(KVNumHeads{1}),
-                           ::testing::Values(SeqLen{4}), ::testing::Values(SeqLenK{36}),
-                           ::testing::Values(HeadSize{64}), ::testing::Values(MaxSeqLen{4096}),
-                           ::testing::Values(DoRotary{true}), ::testing::Values(KVCacheLen{4096}),
-                           ::testing::Values(KVCacheType{ov::element::f32}), ::testing::Values(SinkMode{Sink::NONE}),
-                           ::testing::Values(LocalWindowSize{-1}), ::testing::Values(SlidingWindowCache{false}),
-                           ::testing::Values(TransposedVCache{false}), ::testing::Values(BiasMode{Bias::NONE})),
-        PrintTestCaseName());
+INSTANTIATE_TEST_SUITE_P(smoke_MQA_Rotary, GroupQueryAttentionLayerTest,
+                         ::testing::Combine(::testing::Values(NumHeads{8}), ::testing::Values(KVNumHeads{1}),
+                                            ::testing::Values(SeqLen{4}), ::testing::Values(SeqLenK{36}),
+                                            ::testing::Values(HeadSize{64}), ::testing::Values(MaxSeqLen{4096}),
+                                            ::testing::Values(DoRotary{true}), ::testing::Values(KVCacheLen{4096}),
+                                            ::testing::Values(KVCacheType{ov::element::f32}),
+                                            ::testing::Values(SinkMode{Sink::NONE}),
+                                            ::testing::Values(LocalWindowSize{-1}),
+                                            ::testing::Values(SlidingWindowCache{false}),
+                                            ::testing::Values(TransposedVCache{false}),
+                                            ::testing::Values(BiasMode{Bias::NONE}), ::testing::Values(QuerySeqLen{})),
+                         PrintTestCaseName());
 
 // FlashAttentionDMA kvcache test
-INSTANTIATE_TEST_SUITE_P(
-        smoke_attentionDmaFlashSmallSeqLength, GroupQueryAttentionLayerTest,
-        ::testing::Combine(::testing::Values(NumHeads{24}),      // Q heads
-                           ::testing::Values(KVNumHeads{8}),     // KV heads
-                           ::testing::Values(SeqLen{2}),         // tsl
-                           ::testing::Values(SeqLenK{11}),       // K/V sequence length
-                           ::testing::Values(HeadSize{128}),     // e, eV
-                           ::testing::Values(MaxSeqLen{8192}),   // max sequence length for rottary
-                           ::testing::Values(DoRotary{false}),   // rotary embeddings
-                           ::testing::Values(KVCacheLen{8192}),  // real SSL size
-                           ::testing::Values(KVCacheType{ov::element::f32}), ::testing::Values(SinkMode{Sink::NONE}),
-                           ::testing::Values(LocalWindowSize{-1}), ::testing::Values(SlidingWindowCache{false}),
-                           ::testing::Values(TransposedVCache{false}), ::testing::Values(BiasMode{Bias::NONE})),
-        PrintTestCaseName());
+INSTANTIATE_TEST_SUITE_P(smoke_attentionDmaFlashSmallSeqLength, GroupQueryAttentionLayerTest,
+                         ::testing::Combine(::testing::Values(NumHeads{24}),      // Q heads
+                                            ::testing::Values(KVNumHeads{8}),     // KV heads
+                                            ::testing::Values(SeqLen{2}),         // tsl
+                                            ::testing::Values(SeqLenK{11}),       // K/V sequence length
+                                            ::testing::Values(HeadSize{128}),     // e, eV
+                                            ::testing::Values(MaxSeqLen{8192}),   // max sequence length for rottary
+                                            ::testing::Values(DoRotary{false}),   // rotary embeddings
+                                            ::testing::Values(KVCacheLen{8192}),  // real SSL size
+                                            ::testing::Values(KVCacheType{ov::element::f32}),
+                                            ::testing::Values(SinkMode{Sink::NONE}),
+                                            ::testing::Values(LocalWindowSize{-1}),
+                                            ::testing::Values(SlidingWindowCache{false}),
+                                            ::testing::Values(TransposedVCache{false}),
+                                            ::testing::Values(BiasMode{Bias::NONE}), ::testing::Values(QuerySeqLen{})),
+                         PrintTestCaseName());
 
 INSTANTIATE_TEST_SUITE_P(
         smoke_attentionDmaFlash_24_8, GroupQueryAttentionLayerTest,
         ::testing::Combine(::testing::Values(NumHeads{24}), ::testing::Values(KVNumHeads{8}),
-                           ::testing::Values(SeqLen{1}, SeqLen{8}, SeqLen{128}),
-                           ::testing::Values(SeqLenK{7167}, SeqLenK{8191}), ::testing::Values(HeadSize{128}),
-                           ::testing::Values(MaxSeqLen{32768}), ::testing::Values(DoRotary{false}),
-                           ::testing::Values(KVCacheLen{8192}), ::testing::Values(KVCacheType{ov::element::f16}),
-                           ::testing::Values(SinkMode{Sink::NONE}), ::testing::Values(LocalWindowSize{2047}),
-                           ::testing::Values(SlidingWindowCache{true}), ::testing::Values(TransposedVCache{true}),
-                           ::testing::Values(BiasMode{Bias::CACHE_CAPACITY_2D}, BiasMode{Bias::MAX_CAPACITY_2D})),
+                           ::testing::Values(SeqLen{1}, SeqLen{8}), ::testing::Values(SeqLenK{7167}, SeqLenK{8191}),
+                           ::testing::Values(HeadSize{128}), ::testing::Values(MaxSeqLen{32768}),
+                           ::testing::Values(DoRotary{false}), ::testing::Values(KVCacheLen{8192}),
+                           ::testing::Values(KVCacheType{ov::element::f16}), ::testing::Values(SinkMode{Sink::NONE}),
+                           ::testing::Values(LocalWindowSize{2047}), ::testing::Values(SlidingWindowCache{true}),
+                           ::testing::Values(TransposedVCache{true}),
+                           ::testing::Values(BiasMode{Bias::CACHE_CAPACITY_2D}, BiasMode{Bias::MAX_CAPACITY_2D}),
+                           ::testing::Values(QuerySeqLen{})),
         PrintTestCaseName());
 
 INSTANTIATE_TEST_SUITE_P(
         smoke_attentionDmaFlash_40_10, GroupQueryAttentionLayerTest,
         ::testing::Combine(::testing::Values(NumHeads{40}), ::testing::Values(KVNumHeads{10}),
-                           ::testing::Values(SeqLen{1}, SeqLen{512}), ::testing::Values(SeqLenK{7167}, SeqLenK{8191}),
+                           ::testing::Values(SeqLen{1}), ::testing::Values(SeqLenK{7167}, SeqLenK{8191}),
                            ::testing::Values(HeadSize{128}), ::testing::Values(MaxSeqLen{32768}),
                            ::testing::Values(DoRotary{false}), ::testing::Values(KVCacheLen{8192}),
                            ::testing::Values(KVCacheType{ov::element::f16}),
                            ::testing::Values(SinkMode{Sink::SMOOTH_SOFTMAX}), ::testing::Values(LocalWindowSize{4095}),
                            ::testing::Values(SlidingWindowCache{true}), ::testing::Values(TransposedVCache{true}),
-                           ::testing::Values(BiasMode{Bias::NONE})),
+                           ::testing::Values(BiasMode{Bias::NONE}), ::testing::Values(QuerySeqLen{})),
+        PrintTestCaseName());
+
+INSTANTIATE_TEST_SUITE_P(
+        smoke_attentionDmaFlash_QuerySeqLens_SWC, GroupQueryAttentionLayerTest,
+        ::testing::Combine(::testing::Values(NumHeads{8}), ::testing::Values(KVNumHeads{2}),
+                           ::testing::Values(SeqLen{32}), ::testing::Values(SeqLenK{400}, SeqLenK{490}, SeqLenK{500}),
+                           ::testing::Values(HeadSize{64}), ::testing::Values(MaxSeqLen{1024}),
+                           ::testing::Values(DoRotary{true}), ::testing::Values(KVCacheLen{512}),
+                           ::testing::Values(KVCacheType{ov::element::f16}), ::testing::Values(SinkMode{Sink::NONE}),
+                           ::testing::Values(LocalWindowSize{256}), ::testing::Values(SlidingWindowCache{true}),
+                           ::testing::Values(TransposedVCache{false}), ::testing::Values(BiasMode{Bias::NONE}),
+                           ::testing::Values(QuerySeqLen(0), QuerySeqLen(16))),
+        PrintTestCaseName());
+
+// Decode step (TSL1 kernel) with query_seqlens 1, or 0 for an idle step. Past 512: Q = 1 evicts, Q = 0 does not.
+INSTANTIATE_TEST_SUITE_P(
+        smoke_attentionDmaFlash_QuerySeqLens_Decode_SWC, GroupQueryAttentionLayerTest,
+        ::testing::Combine(::testing::Values(NumHeads{8}), ::testing::Values(KVNumHeads{2}),
+                           ::testing::Values(SeqLen{1}), ::testing::Values(SeqLenK{400}, SeqLenK{512}),
+                           ::testing::Values(HeadSize{64}), ::testing::Values(MaxSeqLen{1024}),
+                           ::testing::Values(DoRotary{true}), ::testing::Values(KVCacheLen{512}),
+                           ::testing::Values(KVCacheType{ov::element::f16}), ::testing::Values(SinkMode{Sink::NONE}),
+                           ::testing::Values(LocalWindowSize{256}), ::testing::Values(SlidingWindowCache{true}),
+                           ::testing::Values(TransposedVCache{false}), ::testing::Values(BiasMode{Bias::NONE}),
+                           ::testing::Values(QuerySeqLen(0), QuerySeqLen(1))),
+        PrintTestCaseName());
+
+// A 20k-row cache; SeqLen 1, 8 and 32 select the TSL1, TSL8 and generic flash kernels.
+INSTANTIATE_TEST_SUITE_P(
+        smoke_attentionDmaFlash_LongContextLargeValue, GroupQueryAttentionLargeValueLayerTest,
+        ::testing::Combine(::testing::Values(NumHeads{4}), ::testing::Values(KVNumHeads{2}),
+                           ::testing::Values(SeqLen{1}, SeqLen{8}, SeqLen{32}), ::testing::Values(SeqLenK{20440}),
+                           ::testing::Values(HeadSize{64}), ::testing::Values(MaxSeqLen{20480}),
+                           ::testing::Values(DoRotary{false}), ::testing::Values(KVCacheLen{20480}),
+                           ::testing::Values(KVCacheType{ov::element::f16}), ::testing::Values(SinkMode{Sink::NONE}),
+                           ::testing::Values(LocalWindowSize{-1}), ::testing::Values(SlidingWindowCache{false}),
+                           ::testing::Values(TransposedVCache{false}), ::testing::Values(BiasMode{Bias::NONE}),
+                           ::testing::Values(QuerySeqLen{})),
+        PrintTestCaseName());
+
+INSTANTIATE_TEST_SUITE_P(
+        smoke_attentionDmaFlash_40_8_prefill, GroupQueryAttentionLayerTest,
+        ::testing::Combine(::testing::Values(NumHeads{40}), ::testing::Values(KVNumHeads{8}),
+                           ::testing::Values(SeqLen{1024}), ::testing::Values(SeqLenK{513}, SeqLenK{1024}),
+                           ::testing::Values(HeadSize{128}), ::testing::Values(MaxSeqLen{32768}),
+                           ::testing::Values(DoRotary{false}), ::testing::Values(KVCacheLen{1536}),
+                           ::testing::Values(KVCacheType{ov::element::f16}), ::testing::Values(SinkMode{Sink::NONE}),
+                           ::testing::Values(LocalWindowSize{512}), ::testing::Values(SlidingWindowCache{true}),
+                           ::testing::Values(TransposedVCache{true}), ::testing::Values(BiasMode{Bias::NONE}),
+                           ::testing::Values(QuerySeqLen{})),
+        PrintTestCaseName());
+
+INSTANTIATE_TEST_SUITE_P(
+        smoke_attentionDmaFlash_24_8_prefill, GroupQueryAttentionLayerTest,
+        ::testing::Combine(::testing::Values(NumHeads{24}), ::testing::Values(KVNumHeads{8}),
+                           ::testing::Values(SeqLen{128}), ::testing::Values(SeqLenK{2048}, SeqLenK{2055}),
+                           ::testing::Values(HeadSize{128}), ::testing::Values(MaxSeqLen{32768}),
+                           ::testing::Values(DoRotary{false}), ::testing::Values(KVCacheLen{2176}),
+                           ::testing::Values(KVCacheType{ov::element::f16}), ::testing::Values(SinkMode{Sink::NONE}),
+                           ::testing::Values(LocalWindowSize{2054}), ::testing::Values(SlidingWindowCache{true}),
+                           ::testing::Values(TransposedVCache{true}),
+                           ::testing::Values(BiasMode{Bias::MAX_CAPACITY_2D}), ::testing::Values(QuerySeqLen{})),
         PrintTestCaseName());
 }  // namespace
 

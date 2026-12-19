@@ -494,7 +494,7 @@ void createAttentionFromSDPA(mlir::Operation* op, mlir::Value inputQ, mlir::Valu
     }
 
     auto attentionOp = IE::AttentionOp::create(builder, appendLoc(loc, "attention_full"), finalQ, finalK, finalV,
-                                               finalMask, scale, finalSink, finalBias, /*padSizeS=*/nullptr);
+                                               finalMask, scale, sink, finalBias, /*padSizeS=*/nullptr);
 
     if (needsReshapeBack) {
         auto reshapeBackOp = IE::ReshapeOp::create(builder, appendLoc(loc, "reshape_output_channels_to_batch"),
@@ -522,7 +522,7 @@ void createAttention(mlir::Operation* op, mlir::Value inputQ, mlir::Value inputK
     }
 
     auto attentionOp = IE::AttentionOp::create(builder, appendLoc(loc, "attention_pattern"), finalQ, finalK, finalV,
-                                               finalMask, scale, finalSink, finalBias, /*padSizeS=*/nullptr);
+                                               finalMask, scale, sink, finalBias, /*padSizeS=*/nullptr);
 
     if (needsReshapeBack) {
         auto reshapeBackOp = IE::ReshapeOp::create(builder, appendLoc(loc, "reshape_output_channels_to_batch"),
@@ -1410,8 +1410,9 @@ void FuseAttentionPass::safeRunOnFunc() {
                     attentionOp.getInputV(), /*pastK=*/nullptr, /*pastV=*/nullptr,
                     seqLenK ? nullptr : attentionOp.getInputMask(), attentionOp.getInputScale(),
                     attentionOp.getInputSink(), attentionOp.getInputBias(), seqLenK, /*kScale=*/nullptr,
-                    /*vScale=*/nullptr, attentionOp.getPadSizeSAttr(), /*localWindowSize=*/nullptr,
-                    /*smoothSoftmax=*/nullptr, /*slidingWindowCache=*/nullptr, /*vTransposed=*/nullptr);
+                    /*vScale=*/nullptr, /*querySeqLen=*/nullptr, attentionOp.getPadSizeSAttr(),
+                    /*localWindowSize=*/nullptr, /*smoothSoftmax=*/nullptr, /*slidingWindowCache=*/nullptr,
+                    /*vTransposed=*/nullptr);
 
             attentionOp.getOutput().replaceAllUsesWith(newAttOp.getOutput());
             attentionOp.erase();

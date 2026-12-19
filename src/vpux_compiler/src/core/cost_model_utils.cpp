@@ -770,21 +770,6 @@ std::unique_ptr<VPUNN::SHAVEWorkload> getShaveWorkloadFunction(VPU::SWOpInterfac
     return getShaveWorkloadFunction(operation, std::move(inputTensors), std::move(outputTensors));
 }
 
-namespace {
-size_t correctShaveCost(size_t cost, VPUIP::SwKernelOp swKernelOp, Logger log) {
-    // DynamicDequantize is ~68x faster than VPUNN estimates due to its vectorized implementation.
-    // Divide the cost accordingly until VPUNN is updated to model this kernel accurately.
-    const auto kernelName = swKernelOp.getKernelFunction().getLeafReference().str();
-    if (llvm::StringRef(kernelName).contains("builtin_DynamicDequantize")) {
-        constexpr size_t DYNAMIC_DEQUANTIZE_COST_DIVISOR = 1000;
-        cost = std::max<size_t>(1, cost / DYNAMIC_DEQUANTIZE_COST_DIVISOR);
-        log.trace("Correcting cost for kernel '{0}' by divisor {1}. Original cost: {2}, Corrected cost: {3}",
-                  kernelName, DYNAMIC_DEQUANTIZE_COST_DIVISOR, cost * DYNAMIC_DEQUANTIZE_COST_DIVISOR, cost);
-    }
-    return cost;
-}
-}  // namespace
-
 size_t getShaveActCycleForSwKernelFunc(VPUIP::SwKernelOp swKernelOp, ArrayRef<mlir::Value> inputs,
                                        ArrayRef<mlir::Value> outputs,
                                        const std::shared_ptr<VPUNN::VPUCostModel>& costModel) {
@@ -808,7 +793,7 @@ size_t getShaveActCycleForSwKernelFunc(VPUIP::SwKernelOp swKernelOp, ArrayRef<ml
         VPU::printVPUNNWorkloadConfig(*swwl, logCb);
         return 1;
     }
-    return correctShaveCost(cost, swKernelOp, log);
+    return cost;
 }
 
 std::unique_ptr<VPUNN::SHAVEWorkload> vpux::getVPUNNSWKernelOp(VPUIP::SwKernelOp swKernelOp) {
@@ -959,7 +944,7 @@ size_t vpux::getDPUTaskOpCost(VPUIP::DPUTaskOp dpuTaskOp, const std::shared_ptr<
     // split to fit hardware constraints.
     // TODO: This cache can be removed once the sanity check cost is sufficiently optimized.
     auto vpunnDPUWorkload = vpux::getDPUWorkload(dpuTaskOp, arch);
-    auto& cache = VPU::getGlobalOpTilingCache();
+    auto& cache = VPU::getOpTilingCache(dpuTaskOp->getContext());
     llvm::hash_code wlHash;
     const auto useCache = cache.isCacheSupported();
     if (useCache) {

@@ -13,8 +13,15 @@
 #include "vpux/compiler/dialect/VPU/transforms/passes.hpp"
 #include "vpux/compiler/dialect/VPU/utils/distributed_tensor_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/json_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/tile_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/patterns/dynamic_dequant_conv_accumulation_vf_pattern.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/full_prefetch_vf_scheduling.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/minimal_vf_scheduling.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/pipelining_double_buffering_vf_scheduling.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/prefetch_lastop_vf_scheduling.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vf_cost_strategy_factory.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/weights_prefetch_vf_scheduling.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vertical_fusion_algorithm.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/vertical_fusion_utils.hpp"
 #include "vpux/compiler/dialect/config/IR/attributes.hpp"
@@ -25,12 +32,106 @@
 #include <mlir/IR/MLIRContext.h>
 #include <mlir/Parser/Parser.h>
 
+#include <llvm/ADT/SetOperations.h>
+#include <llvm/Support/FormatVariadic.h>
+
 #include <gtest/gtest.h>
 
 using vpux::config::ArchKind;
 using namespace vpux;
 
 using MLIR_VPU_VFUtils = MLIR_UnitBase;
+
+TEST_F(MLIR_VPU_VFUtils, TwoDimTilingWithOneInternalFusionDim) {
+    constexpr llvm::StringLiteral inputIR = R"(
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+#pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>
+#ppe = #VPU.PPEStub<>
+
+module @test {
+    func.func @main(
+            %weights: tensor<1x64x64x1xf16>,
+            %activation: tensor<1x64x16x16xf16, {order = #NHWC}>,
+            %weightsTable: tensor<64x1x1x4xsi32>)
+            -> tensor<1x64x16x16xf16, {order = #NHWC}> {
+        %vf = VPU.VerticalFusion (
+                %weights as %weightsArg: tensor<1x64x64x1xf16>,
+                %activation as %activationArg: tensor<1x64x16x16xf16, {order = #NHWC}>,
+                %weightsTable as %weightsTableArg: tensor<64x1x1x4xsi32>)
+                attributes {tilingStrategy = [1, 8, 16, 1]}
+                -> tensor<1x64x16x16xf16, {order = #NHWC}> {
+            %filter = VPU.AffineReshape(%weightsArg) {
+                dim_mapping = [[0], [0, 1], [1], [2, 3]], shape_value = [64, 64, 1, 1]
+            } : tensor<1x64x64x1xf16> -> tensor<64x64x1x1xf16>
+            %orderedFilter = VPU.PermuteCast(%filter) {dst_order = #NHWC, mem_perm = #NHWC}
+                : tensor<64x64x1x1xf16> -> tensor<64x64x1x1xf16, {order = #NHWC}>
+            %conv = VPU.NCE.Convolution(
+                    %activationArg, %orderedFilter, %weightsTableArg) rawFilterShape [64, 64, 1, 1] {
+                resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+                pad = #pad, ppe = #ppe, strides = [1, 1]
+            } : tensor<1x64x16x16xf16, {order = #NHWC}>,
+                tensor<64x64x1x1xf16, {order = #NHWC}>,
+                tensor<64x1x1x4xsi32>
+                -> tensor<1x64x16x16xf16, {order = #NHWC}>
+            VPU.Yield %conv
+        }
+        return %vf : tensor<1x64x16x16xf16, {order = #NHWC}>
+    }
+}
+    )";
+
+    const auto platform = config::Platform::NPU5010;
+    vpux::VPU::registerStrategies(registry, platform);
+    auto interfacesRegistry = vpux::createInterfacesRegistry(platform);
+    interfacesRegistry->registerInterfaces(registry);
+    vpux::VPU::initializeSingletons(registry, platform);
+
+    mlir::MLIRContext ctx(registry);
+    ctx.appendDialectRegistry(registry);
+    ctx.loadDialect<VPU::VPUDialect>();
+
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(inputIR, &ctx);
+    ASSERT_TRUE(module.get() != nullptr);
+
+    VPU::VerticalFusionOp vfOp;
+    module->walk([&](VPU::VerticalFusionOp op) {
+        vfOp = op;
+    });
+    ASSERT_TRUE(vfOp != nullptr);
+
+    VPU::VF::v2::VFCacheAnalysis cache(vfOp.getOperation());
+    VPU::VF::v2::VFConfig config(vfOp, cache);
+    const auto twoDimTilingWithOneFusionDim = VPU::VF::v2::getTwoDimTilingWithOneFusionDimInfo(
+            config, std::optional<SmallVector<int64_t>>(SmallVector<int64_t>{1, 8, 16, 1}));
+    ASSERT_TRUE(twoDimTilingWithOneFusionDim.has_value());
+    EXPECT_EQ(twoDimTilingWithOneFusionDim->fusionDim, Dims4D::Act::C);
+    EXPECT_EQ(twoDimTilingWithOneFusionDim->nonFusionDim, Dims4D::Act::H);
+    EXPECT_FALSE(VPU::VF::v2::getTwoDimTilingWithOneFusionDimInfo(config, std::nullopt).has_value());
+
+    auto tilingStorage = std::make_unique<VPU::TilingOperationStorage>();
+    auto* outputOperation = config.getOutputs().back();
+    size_t tileIndex = 0;
+    for (const auto channelTile : irange(8)) {
+        for (const auto heightTile : irange(4)) {
+            const Shape outputShape({1, 8, 4, 16});
+            const Shape outputOffsets({0, channelTile * 8, heightTile * 4, 0});
+            const Shape outputAxis({1, 8, 4, 1});
+            const TileInfo outputTile(outputShape, outputOffsets, outputAxis);
+            tilingStorage->insert(outputOperation, tileIndex++, {InputTiling(SmallVector<TileInfo>{}), outputTile});
+        }
+    }
+    const auto slabs = VPU::VF::v2::getVFTileSlabs(config, tilingStorage, twoDimTilingWithOneFusionDim.value());
+    ASSERT_TRUE(slabs.has_value());
+    ASSERT_EQ(slabs->size(), 8);
+    EXPECT_TRUE(llvm::all_of(slabs.value(), [](const auto& slab) {
+        return slab.size() == 4;
+    }));
+
+    const auto memorySlab = VPU::VF::v2::getVFTileMemorySlab(config, tilingStorage, {1, 8, 4, 1});
+    ASSERT_TRUE(memorySlab.has_value());
+    EXPECT_EQ(*memorySlab, slabs->front());
+    EXPECT_EQ(*memorySlab, (SmallVector<size_t>{0, 1, 2, 3}));
+}
 
 TEST_F(MLIR_VPU_VFUtils, VF_UtilsTilingLimitWithPermutation) {
     constexpr llvm::StringLiteral inputIR = R"(
@@ -102,6 +203,157 @@ TEST_F(MLIR_VPU_VFUtils, VF_UtilsTilingLimitWithPermutation) {
     });
 }
 
+namespace {
+
+struct AccumulationMemorySizes {
+    int64_t reserved;
+    int64_t shared;
+    int64_t memoryStepOutput;
+};
+
+AccumulationMemorySizes getAccumulationMemorySizes(mlir::MLIRContext& ctx, bool isInplace, int64_t heightTiles) {
+    const auto inputIR = llvm::formatv(R"(
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+!qElemType = !quant.uniform<i4:f16, 1.000000e+00>
+
+module @main {{
+    func.func @main(
+            %weights0: tensor<1x64x16x4x!qElemType>,
+            %scale0: tensor<1x64x16x1xf16>,
+            %activation0: tensor<1x64x8x4xf16, {{order = #NHWC}>,
+            %weights1: tensor<1x64x16x4x!qElemType>,
+            %scale1: tensor<1x64x16x1xf16>,
+            %activation1: tensor<1x64x8x4xf16, {{order = #NHWC}>)
+            -> tensor<1x64x8x4xf16, {{order = #NHWC}> {{
+        %vf = VPU.VerticalFusion (
+                %weights0 as %weightsArg0: tensor<1x64x16x4x!qElemType>,
+                %scale0 as %scaleArg0: tensor<1x64x16x1xf16>,
+                %activation0 as %activationArg0: tensor<1x64x8x4xf16, {{order = #NHWC}>,
+                %weights1 as %weightsArg1: tensor<1x64x16x4x!qElemType>,
+                %scale1 as %scaleArg1: tensor<1x64x16x1xf16>,
+                %activation1 as %activationArg1: tensor<1x64x8x4xf16, {{order = #NHWC}>)
+                attributes {{tilingStrategy = [1, 2, {1}, 1]}
+                -> tensor<1x64x8x4xf16, {{order = #NHWC}> {{
+            %dq0 = VPU.DynamicDequantize(%weightsArg0, %scaleArg0) {{
+                dstElemType = f16
+            } : tensor<1x64x16x4x!qElemType>, tensor<1x64x16x1xf16> -> tensor<1x64x16x4xf16>
+            %filter0 = VPU.AffineReshape(%dq0) {{
+                dim_mapping = [[0], [0], [1], [1, 2, 3]], shape_value = [64, 64, 1, 1]
+            } : tensor<1x64x16x4xf16> -> tensor<64x64x1x1xf16>
+            %filter0_nhwc = VPU.PermuteCast(%filter0) {{dst_order = #NHWC, mem_perm = #NHWC}
+                : tensor<64x64x1x1xf16> -> tensor<64x64x1x1xf16, {{order = #NHWC}>
+            %conv0 = VPU.NCE.Convolution(%activationArg0, %filter0_nhwc) rawFilterShape [64, 64, 1, 1] {{
+                resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+                pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
+                ppe = #VPU.PPEStub<>, strides = [1, 1]
+            } : tensor<1x64x8x4xf16, {{order = #NHWC}>, tensor<64x64x1x1xf16, {{order = #NHWC}>
+                -> tensor<1x64x8x4xf16, {{order = #NHWC}>
+            %dq1 = VPU.DynamicDequantize(%weightsArg1, %scaleArg1) {{
+                dstElemType = f16
+            } : tensor<1x64x16x4x!qElemType>, tensor<1x64x16x1xf16> -> tensor<1x64x16x4xf16>
+            %filter1 = VPU.AffineReshape(%dq1) {{
+                dim_mapping = [[0], [0], [1], [1, 2, 3]], shape_value = [64, 64, 1, 1]
+            } : tensor<1x64x16x4xf16> -> tensor<64x64x1x1xf16>
+            %filter1_nhwc = VPU.PermuteCast(%filter1) {{dst_order = #NHWC, mem_perm = #NHWC}
+                : tensor<64x64x1x1xf16> -> tensor<64x64x1x1xf16, {{order = #NHWC}>
+            %conv1 = VPU.NCE.Convolution(%activationArg1, %filter1_nhwc) rawFilterShape [64, 64, 1, 1] {{
+                resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+                pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>,
+                ppe = #VPU.PPEStub<>, strides = [1, 1]
+            } : tensor<1x64x8x4xf16, {{order = #NHWC}>, tensor<64x64x1x1xf16, {{order = #NHWC}>
+                -> tensor<1x64x8x4xf16, {{order = #NHWC}>
+            %output = VPU.NCE.Eltwise(%conv0, %conv1) {{
+                is_inplace = {0},
+                op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEStub<>,
+                resultSegmentSizes = array<i32: 1, 0, 0, 0>
+            } -> tensor<1x64x8x4xf16, {{order = #NHWC}>
+            VPU.Yield %output
+        }
+        return %vf : tensor<1x64x8x4xf16, {{order = #NHWC}>
+    }
+}
+    )",
+                                       isInplace, heightTiles)
+                                 .str();
+
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(inputIR, &ctx);
+    VPUX_THROW_UNLESS(module.get() != nullptr, "Failed to parse accumulation memory test IR:\n{0}", inputIR);
+    mlir::PassManager pm(module.get()->getName(), mlir::OpPassManager::Nesting::Implicit);
+    const auto initCompilerOptions =
+            VPU::InitCompilerOptions(config::Platform::NPU5010, config::CompilationMode::DefaultHW);
+    VPU::buildInitCompilerPipeline(pm, initCompilerOptions, Logger::global());
+    VPUX_THROW_UNLESS(mlir::succeeded(pm.run(module.get())), "Failed to initialize accumulation memory test IR");
+
+    SmallVector<VPU::VerticalFusionOp> vfOps;
+    module->walk([&](VPU::VerticalFusionOp vfOp) {
+        vfOps.push_back(vfOp);
+    });
+    VPUX_THROW_UNLESS(vfOps.size() == 1, "Expected one VF operation, got {0}", vfOps.size());
+
+    VPU::VF::v2::VFCacheAnalysis cache(vfOps.front().getOperation());
+    VPU::VF::v2::VFConfig config(vfOps.front(), cache);
+    SmallVector<mlir::Operation*> firstBranchOperations;
+    for (auto* operation : config.getOperationsForTiling()) {
+        firstBranchOperations.push_back(operation);
+        if (mlir::isa<VPU::NCEConvolutionOp>(operation)) {
+            break;
+        }
+    }
+    config.setMemoryCalculation(
+            std::move(firstBranchOperations),
+            VPU::DynamicDequantConvAccumulationVFPattern::getDynamicDequantConvAccumulationReservedMemory);
+
+    auto tilingStorage = std::make_unique<VPU::TilingOperationStorage>();
+    const SmallVector<int64_t> tilingStrategy = {1, 2, heightTiles, 1};
+    VPUX_THROW_UNLESS(mlir::succeeded(VPU::VF::v2::calculateTilingRegions(config, tilingStrategy, Logger::global(),
+                                                                          tilingStorage)),
+                      "Failed to calculate accumulation tiling regions");
+
+    const auto slab = VPU::VF::v2::getVFTileMemorySlab(config, tilingStorage, tilingStrategy);
+    VPUX_THROW_UNLESS(slab.has_value(), "Failed to calculate accumulation memory slab");
+    VPUX_THROW_UNLESS(slab->size() == checked_cast<size_t>(heightTiles), "Unexpected accumulation slab size");
+    const auto usage = VPU::VF::v2::getVFTileBufferUsage(config, tilingStorage, *slab, 0,
+                                                         VPU::VF::v2::getVFTileMemoryOperations(config));
+    VPUX_THROW_UNLESS(usage.has_value(), "Failed to calculate accumulation buffer usage");
+
+    return {config.getReservedMemory(tilingStorage).count(), usage->sharedSize.count(),
+            usage->memoryStepOutputSize.count()};
+}
+
+}  // namespace
+
+TEST_F(MLIR_VPU_VFUtils, DynamicDequantConvAccumulationReservedMemory) {
+    const auto platform = config::Platform::NPU5010;
+    vpux::VPU::registerStrategies(registry, platform);
+    auto interfacesRegistry = vpux::createInterfacesRegistry(platform);
+    interfacesRegistry->registerInterfaces(registry);
+    vpux::VPU::initializeSingletons(registry, platform);
+
+    mlir::MLIRContext ctx(registry);
+    ctx.appendDialectRegistry(registry);
+    ctx.loadDialect<VPU::VPUDialect>();
+
+    struct TestCase {
+        bool isInplace;
+        int64_t heightTiles;
+        AccumulationMemorySizes expected;
+    };
+    const SmallVector<TestCase> testCases = {
+            {false, 2, {8192, 6144, 1024}},
+            {false, 4, {8192, 6144, 512}},
+            {true, 2, {7168, 6144, 1024}},
+            {true, 4, {7680, 6144, 512}},
+    };
+
+    for (const auto& testCase : testCases) {
+        SCOPED_TRACE(llvm::formatv("isInplace={0}, heightTiles={1}", testCase.isInplace, testCase.heightTiles).str());
+        const auto actual = getAccumulationMemorySizes(ctx, testCase.isInplace, testCase.heightTiles);
+        EXPECT_EQ(actual.reserved, testCase.expected.reserved);
+        EXPECT_EQ(actual.shared, testCase.expected.shared);
+        EXPECT_EQ(actual.memoryStepOutput, testCase.expected.memoryStepOutput);
+    }
+}
+
 TEST_F(MLIR_VPU_VFUtils, VF_UtilsDynamicDequantConvCanUseCHTilingStrategy) {
     constexpr llvm::StringLiteral inputIR = R"(
 #NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
@@ -168,7 +420,7 @@ module @main {
     auto config = VPU::VF::v2::VFConfig(vfOps.front(), cache);
     auto tilingStorage = std::make_unique<VPU::TilingOperationStorage>();
 
-    const SmallVector<int64_t> validTiling = {1, 8, 32, 1};
+    const SmallVector<int64_t> validTiling = {1, 16, 32, 1};
     ASSERT_TRUE(mlir::succeeded(
             VPU::VF::v2::calculateTilingRegions(config, validTiling, vpux::Logger::global(), tilingStorage)));
 
@@ -183,7 +435,8 @@ module @main {
     auto vfCase = VPU::VF::v2::getVFCaseWithTiling(config, Dims4D::Act::C, split, minNumCalc, maxNumCalc, false,
                                                    vpux::Logger::global(), schedulingChecks);
     ASSERT_TRUE(vfCase.isInitialized());
-    ASSERT_EQ(parseIntArrayAttr<int64_t>(vfCase.getTiling()), validTiling);
+    const SmallVector<int64_t> expectedTiling = {1, 22, 32, 1};
+    ASSERT_EQ(parseIntArrayAttr<int64_t>(vfCase.getTiling()), expectedTiling);
 }
 
 TEST_F(MLIR_VPU_VFUtils, PatternBasedVFMergeDynamicDequantConv) {

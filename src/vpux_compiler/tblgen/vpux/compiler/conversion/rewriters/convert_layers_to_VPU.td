@@ -2264,13 +2264,13 @@ def RewriteDynamicExpandOp :
 def createDynamicDequantizeOp :
         NativeCodeCall<[{
             vpux::VPU::DynamicDequantizeOp::create($_builder,
-                $_loc, $0, $1, $2, $3)
+                $_loc, $0, $1, $2, $3, nullptr, $4)
         }]>;
 
 def RewriteDynamicDequantizeOp :
         Pat<
-            (IE_DynamicDequantizeOp $input, $scale, $zp, $dstElemType),
-            (createDynamicDequantizeOp $input, $scale, $zp, $dstElemType)
+            (IE_DynamicDequantizeOp $input, $scale, $zp, $dstElemType, $transposeZp),
+            (createDynamicDequantizeOp $input, $scale, $zp, $dstElemType, $transposeZp)
         >;
 
 //
@@ -2342,7 +2342,7 @@ def RewriteDynamicDataMaskOp :
 def createGroupQuantCorrectionOp :
         NativeCodeCall<[{
             $_builder.create<vpux::VPU::GroupQuantCorrectionOp>(
-                $_loc, $0, $1, $2, $3, /*multiClusterStrategy=*/nullptr)
+                $_loc, $0, $1, $2, $3, /*accumulator=*/nullptr, /*multiClusterStrategy=*/nullptr)
         }]>;
 
 def RewriteGroupQuantCorrectionOp :

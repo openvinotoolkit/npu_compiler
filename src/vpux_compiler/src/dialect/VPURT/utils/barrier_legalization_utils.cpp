@@ -156,6 +156,18 @@ size_t VPURT::countIndependentTaskExecutors(mlir::func::FuncOp func) {
     return dmaPortNum * dmaChannels + numTiles * (numDpuExecutorsPerTile + numShaveExecutorsPerTile);
 }
 
+[[maybe_unused]] bool ensureBarrierCountIsUnchanged(mlir::func::FuncOp funcOp, size_t oldBarrierCount,
+                                                    size_t newBarrierCount) {
+    size_t barriersWithNoUse = 0;
+    funcOp->walk([&](VPURT::BarrierOpInterface barrierOp) {
+        if (!barrierOp.getBarrier().use_empty()) {
+            return;
+        }
+        ++barriersWithNoUse;
+    });
+    return newBarrierCount == oldBarrierCount - barriersWithNoUse;
+}
+
 // simulate execution of tasks an barriers to generate an order for tasks an barriers which will represent execution
 // order tasks and barriers in IR to match that order - required for virtual to physical barrier mapping
 // orderByConsumption = false, barriers are ordered based on first producer, orderByConsumption = true: barriers are
@@ -239,36 +251,25 @@ void VPURT::orderExecutionTasksAndBarriers(mlir::func::FuncOp funcOp, BarrierInf
                       "Failed to order all tasks, there are {0} tasks, got {1}", barrierInfo.getNumOfTasks(),
                       newTaskOpOrder.size());
 
-    size_t barriersWithNoUse = 0;
-    funcOp->walk([&](VPURT::BarrierOpInterface barrierOp) {
-        if (!barrierOp.getBarrier().use_empty()) {
-            return;
-        }
-        ++barriersWithNoUse;
-    });
-
-    // ensure number of barriers remains the same
-    VPUX_THROW_UNLESS(newBarrierOrder.size() == barrierInfo.getNumOfBarrierOps() - barriersWithNoUse,
-                      "Failed to order all barriers, there are {0} used barriers, got {1}",
-                      barrierInfo.getNumOfBarrierOps() - barriersWithNoUse, newBarrierOrder.size());
+    assert(ensureBarrierCountIsUnchanged(funcOp, barrierInfo.getNumOfBarrierOps(), newBarrierOrder.size()) &&
+           "Failed to order all barriers");
 
     // reorder tasks in the IR based on new order
-    mlir::Operation* prevTaskOp = nullptr;
-    for (auto& opIdx : newTaskOpOrder) {
-        mlir::Operation* taskOp = barrierInfo.getTaskOpAtIndex(opIdx);
-        if (prevTaskOp != nullptr) {
-            taskOp->moveAfter(prevTaskOp);
-        } else {
-            // Start inserting tasks by placing them after the last task
-            // This way reordering of tasks will not depend on placement of
-            // declare ops in the IR which can happen to be in between of some taskOps.
-            // Without that reordering could cause operand dominance issues
-            // e.g. taskOp dependent on some declare op is placed before it
-            auto taskOps = funcOp.getOps<VPURT::TaskOp>();
-            auto lastTaskOpIt = taskOps.begin();
-            std::advance(lastTaskOpIt, std::distance(taskOps.begin(), taskOps.end()) - 1);
-            taskOp->moveAfter(*lastTaskOpIt);
+    auto prevTaskOp = [&]() -> mlir::Operation* {
+        if (newTaskOpOrder.empty()) {
+            return nullptr;
         }
+
+        auto& ops = funcOp.getBody().front().getOperations();
+        auto lastTaskOpIt = std::find_if(ops.rbegin(), ops.rend(), [](mlir::Operation& op) {
+            return llvm::isa<VPURT::TaskOp>(op);
+        });
+        assert(lastTaskOpIt != ops.rend() && "The function is expected to have at least 1 VPURT::TaskOp");
+        return &*lastTaskOpIt;
+    }();
+    for (auto opIdx : newTaskOpOrder) {
+        mlir::Operation* taskOp = barrierInfo.getTaskOpAtIndex(opIdx);
+        taskOp->moveAfter(prevTaskOp);
         prevTaskOp = taskOp;
     }
 

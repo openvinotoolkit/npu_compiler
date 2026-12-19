@@ -84,6 +84,7 @@ mlir::LogicalResult VfTilingPass::initialize(mlir::MLIRContext* ctx) {
 void VfTilingPass::safeRunOnFunc() {
     auto& ctx = getContext();
     auto func = getOperation();
+    clearVfSchedulingScenarios(func);
     LoopIndexAllocator loopIndexAllocator(func);
 
     auto module = func->getParentOfType<mlir::ModuleOp>();
@@ -96,6 +97,9 @@ void VfTilingPass::safeRunOnFunc() {
     func->walk([&](VPU::VerticalFusionOp vfOp) {
         const auto loopIndex = loopIndexAllocator.getNextVFLoopIndex();
         vfOp->setAttr(VF_LOOP_INDEX_ATTR_NAME, VFLoopIndexAttr::get(vfOp->getContext(), loopIndex));
+        if (const auto scenario = vfOp.getScenario(); scenario.has_value()) {
+            setVfSchedulingScenario(func, loopIndex, stringifyVFScenario(scenario.value()).str());
+        }
     });
 
     mlir::ConversionTarget target(ctx);

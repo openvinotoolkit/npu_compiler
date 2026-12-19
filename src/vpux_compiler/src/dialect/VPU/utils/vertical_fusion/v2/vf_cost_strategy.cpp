@@ -35,18 +35,21 @@ StrategyCost PerformanceVFCostStrategy::calculateBaselineCost(const VFBaselineCo
     llvm::transform(context.spillReadTypes, std::back_inserter(spillReadCosts), [&](const auto& spillReadTypes) {
         return to_small_vector(llvm::map_range(spillReadTypes | indexed, [&](const auto& spillReadType) {
             return context.costFunction.getSpillingTypeCost(spillReadType.value(), DmaDirectionType::DDR_TO_CMX,
-                                                            context.tileAxes[spillReadType.index()]);
+                                                            context.tileAxes[spillReadType.index()],
+                                                            /*applyStridedRowsCost=*/false);
         }));
     });
     SmallVector<StrategyCost> spillWriteCosts(context.tileAxes.size(), 0);
     if (!context.spillWriteTypes.empty()) {
         size_t spillWriteTypeIndex = 0;
         spillWriteCosts = context.costFunction.getSpillingWriteCostsForAllTiles(
-                context.operation, context.costParameters, [&](const TileInfo&) {
+                context.operation, context.costParameters,
+                [&](const TileInfo&) {
                     VPUX_THROW_WHEN(spillWriteTypeIndex >= context.spillWriteTypes.size(),
                                     "Missing output type for spill-write tile {0}", spillWriteTypeIndex);
                     return context.spillWriteTypes[spillWriteTypeIndex++];
-                });
+                },
+                /*applyStridedRowsCost=*/false);
     }
 
     if (!context.spillReadWriteCanBeOverlapped) {
@@ -110,7 +113,7 @@ bool PowerVFCostStrategy::validate(const VFScheduling& scheduling, VFConfig& con
     const auto& largestOpTilingValue = largestOpTiling.value().get();
     const auto largestOperationSize = config.getOperationRequiredCMX(largestOperation, largestOpTilingValue.second,
                                                                      largestOpTilingValue.first.tiles);
-    const auto thresholdCMXSize = getTotalCMXFragmentationAwareSize(config.getLargestOp());
+    const auto thresholdCMXSize = getTotalCMXFragmentationAwareSize(largestOperation);
     return largestOperationSize + residentOutputSize + reservedMemory < thresholdCMXSize;
 }
 

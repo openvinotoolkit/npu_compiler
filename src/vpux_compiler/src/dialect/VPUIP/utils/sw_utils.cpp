@@ -5,6 +5,7 @@
 
 #include "vpux/compiler/dialect/VPUIP/utils/sw_utils.hpp"
 #include "vpux/compiler/core/layers.hpp"
+#include "vpux/compiler/core/tiling.hpp"
 #include "vpux/compiler/dialect/IE/IR/attributes.hpp"
 #include "vpux/compiler/dialect/Shave/IR/ops/meta-ops.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/internal.hpp"
@@ -543,7 +544,7 @@ bool isStridedMemPermuteSupported(VPUIP::SwKernelOp swKernelOp) {
 bool isStridedDataAccessSupported(VPUIP::SwKernelOp swKernelOp) {
     auto kernelEntryName = getSwKernelEntryName(swKernelOp);
     // SubView can be used for Softmax because it is always tilied on the highest dimension.
-    if (kernelEntryName == "softmax" ||
+    if (kernelEntryName == "softmax" || kernelEntryName == "dynamic_dequantize_p00" ||
         llvm::find(SW_KERNELS_SUPPORTING_STRIDE, kernelEntryName) != SW_KERNELS_SUPPORTING_STRIDE.end() ||
         (kernelEntryName == "reorder" && isStridedMemPermuteSupported(swKernelOp))) {
         return true;
@@ -2200,18 +2201,24 @@ InputTiling backInferYUVToRGBSwKernelInputTile(VPUIP::SwKernelOp swKernelOp, con
 
 InputTiling backInferGroupQuantCorrectionSwKernelInputTile(VPUIP::SwKernelOp swKernelOp,
                                                            const vpux::TileInfo& outputTile, Logger) {
-    // act_in: [G, 1, 1, GS] — G (N) tiles with output; GS (W) is group size, never tiled
+    TileInfo actOutTile(getShape(swKernelOp.getInputs()[0]));
+    transferTilingInfo(actOutTile, outputTile, {Dims4D::Act::C});
+
+    // SHAVE parallelism splits output channels, never the reduced group dimension.
     TileInfo actInTile(getShape(swKernelOp.getInputs()[1]));
-    transferTilingInfo(actInTile, outputTile, {Dim(Dims4D::Act::N)});
 
     // scales and zp: [G, OC, 1, 1] — same layout as output
     TileInfo scalesTile(getShape(swKernelOp.getInputs()[2]));
-    transferTilingInfo(scalesTile, outputTile, {Dim(Dims4D::Act::N), Dim(Dims4D::Act::C)});
+    transferTilingInfo(scalesTile, outputTile, {Dims4D::Act::C});
 
     TileInfo zpTile(getShape(swKernelOp.getInputs()[3]));
-    transferTilingInfo(zpTile, outputTile, {Dim(Dims4D::Act::N), Dim(Dims4D::Act::C)});
+    transferTilingInfo(zpTile, outputTile, {Dims4D::Act::C});
 
-    return TilingInfo{{outputTile, std::move(actInTile), std::move(scalesTile), std::move(zpTile)}};
+    SmallVector<TileInfo> tiles{std::move(actOutTile), std::move(actInTile), std::move(scalesTile), std::move(zpTile)};
+    if (swKernelOp.getInputs().size() == 5) {
+        tiles.push_back(outputTile);
+    }
+    return TilingInfo{std::move(tiles)};
 }
 
 }  // namespace
@@ -2300,6 +2307,9 @@ InputTiling backInferSwKernelInputTile(VPUIP::SwKernelOp swKernelOp, const Small
 
         // Handle broadcasted inputs
         auto curTile = outputTile;
+        if (kernelEntryName == "dynamic_dequantize_p00" && inputTiles.size() == 2) {
+            swapActChannelAndHeight(curTile);
+        }
         for (auto ind : irange(curShape.size())) {
             const auto d = Dim(ind);
             if (curShape[d] == 1) {

@@ -91,3 +91,30 @@ func.func @redirectEarlierOneByOneConv(%input: tensor<1x64x8x8xf16, {order = #NH
     // CHECK:       VPU.NCE.Convolution([[POOL]], {{%.+}}) rawFilterShape [16, 16, 1, 1]
     // CHECK:       VPU.NCE.Convolution([[POOL]], {{%.+}}) rawFilterShape [16, 16, 3, 3]
 }
+
+// -----
+
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+!qElemType = !quant.uniform<u8:f16, 0.5:128>
+
+// CHECK-LABEL: func.func @insertIdentityPoolForQuantizedInput
+func.func @insertIdentityPoolForQuantizedInput(%input: tensor<1x64x8x8x!qElemType, {order = #NHWC}>)
+        -> tensor<1x16x16x16x!qElemType, {order = #NHWC}> {
+    %weights = const.Declare tensor<16x16x3x3xf16, {order = #NHWC}> = dense<1.0> : tensor<16x16x3x3xf32>, [#const.CastElemType<f16>, #const.Reorder<#NHWC>]
+    %d2s = VPU.DepthToSpace(%input) {block_size = 2 : i64, mode = #IE.depth_to_space_mode<BLOCKS_FIRST>}
+        : tensor<1x64x8x8x!qElemType, {order = #NHWC}> -> tensor<1x16x16x16x!qElemType, {order = #NHWC}>
+    %conv = VPU.NCE.Convolution(%d2s, %weights) rawFilterShape [16, 16, 3, 3] {
+        resultSegmentSizes = array<i32: 1, 0, 0, 0>,
+        pad = #VPU.Padding<left = 1 : i64, right = 1 : i64, top = 1 : i64, bottom = 1 : i64>,
+        ppe = #VPU.PPEStub<>, strides = [1, 1]
+    } : tensor<1x16x16x16x!qElemType, {order = #NHWC}>, tensor<16x16x3x3xf16, {order = #NHWC}>
+        -> tensor<1x16x16x16x!qElemType, {order = #NHWC}>
+    return %conv : tensor<1x16x16x16x!qElemType, {order = #NHWC}>
+
+    // The pool must subtract the input zero-point, otherwise its PPE (which adds the zero-point back) shifts the data
+    // CHECK:       [[D2S:%.+]] = VPU.DepthToSpace
+    // CHECK:       [[POOL:%.+]] = VPU.NCE.AveragePool([[D2S]])
+    // CHECK-SAME:  kernel_size = [1, 1]
+    // CHECK-SAME:  mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>
+    // CHECK:       VPU.NCE.Convolution([[POOL]], {{%.+}}) rawFilterShape [16, 16, 3, 3]
+}

@@ -19,6 +19,28 @@ using namespace VPU;
 namespace vpux::VPU::VF::v2 {
 
 namespace {
+mlir::Operation* getLargestOperation(ArrayRef<mlir::Operation*> operations) {
+    const auto getAllocationSize = [](auto values) {
+        return std::accumulate(values.begin(), values.end(), Byte(0), [](Byte sum, mlir::Value value) {
+            return sum + mlir::cast<vpux::NDTypeInterface>(value.getType()).getTotalAllocSize();
+        });
+    };
+    const auto getTotalAllocationSize = [&](mlir::Operation* operation) {
+        const auto inputSize = getAllocationSize(operation->getOperands());
+        return operation->hasAttr(isInPlace) ? inputSize : inputSize + getAllocationSize(operation->getResults());
+    };
+    mlir::Operation* largest = nullptr;
+    Byte largestSize(0);
+    for (auto* operation : operations) {
+        const auto size = getTotalAllocationSize(operation);
+        if (largest == nullptr || size > largestSize) {
+            largest = operation;
+            largestSize = size;
+        }
+    }
+    return largest;
+}
+
 llvm::hash_code getOutputDistributionHash(mlir::Operation* operation) {
     auto outputDistribution =
             VPU::getDistributedOutputType(operation, operation->getResult(0), getMultiClusterStrategyFromOp(operation));
@@ -26,7 +48,7 @@ llvm::hash_code getOutputDistributionHash(mlir::Operation* operation) {
         return llvm::hash_value(0);
     }
 
-    auto& cache = VPU::getGlobalOpTilingCache();
+    auto& cache = VPU::getOpTilingCache(operation->getContext());
     auto distributedType = outputDistribution.getDistributedTypes().front();
     if (auto distributedTensorType = mlir::dyn_cast<VPU::DistributedTensorType>(distributedType)) {
         const auto distribution = VPU::DistributionInfo::getClassFromAttr(distributedTensorType.getDistribution());
@@ -65,7 +87,9 @@ VFConfig::VFConfig(const VFConfig& other)
           _isVFPipelineCandidate(other._isVFPipelineCandidate),
           _isPipelineEnabled(other._isPipelineEnabled),
           _firstVFNeedsTiling(other._firstVFNeedsTiling),
-          _secondVFNeedsTiling(other._secondVFNeedsTiling) {
+          _secondVFNeedsTiling(other._secondVFNeedsTiling),
+          _memoryCalculationOps(other._memoryCalculationOps),
+          _reservedMemoryCalculator(other._reservedMemoryCalculator) {
 }
 
 VFConfig::VFConfig(VFConfig&& other)
@@ -79,11 +103,14 @@ VFConfig::VFConfig(VFConfig&& other)
           _isVFPipelineCandidate(other._isVFPipelineCandidate),
           _isPipelineEnabled(other._isPipelineEnabled),
           _firstVFNeedsTiling(other._firstVFNeedsTiling),
-          _secondVFNeedsTiling(other._secondVFNeedsTiling) {
+          _secondVFNeedsTiling(other._secondVFNeedsTiling),
+          _memoryCalculationOps(std::move(other._memoryCalculationOps)),
+          _reservedMemoryCalculator(std::move(other._reservedMemoryCalculator)) {
 }
 
 VFConfig& VFConfig::operator=(const VFConfig& other) {
     if (this != &other) {
+        _operationHashes.clear();
         _subgraph = other._subgraph;
         _largestOp = other._largestOp;
         _inputOps = other._inputOps;
@@ -95,12 +122,15 @@ VFConfig& VFConfig::operator=(const VFConfig& other) {
         _isPipelineEnabled = other._isPipelineEnabled;
         _firstVFNeedsTiling = other._firstVFNeedsTiling;
         _secondVFNeedsTiling = other._secondVFNeedsTiling;
+        _memoryCalculationOps = other._memoryCalculationOps;
+        _reservedMemoryCalculator = other._reservedMemoryCalculator;
     }
     return *this;
 }
 
 VFConfig& VFConfig::operator=(VFConfig&& other) {
     if (this != &other) {
+        _operationHashes.clear();
         _subgraph = other._subgraph;
         _largestOp = other._largestOp;
         _inputOps = std::move(other._inputOps);
@@ -112,6 +142,8 @@ VFConfig& VFConfig::operator=(VFConfig&& other) {
         _isPipelineEnabled = other._isPipelineEnabled;
         _firstVFNeedsTiling = other._firstVFNeedsTiling;
         _secondVFNeedsTiling = other._secondVFNeedsTiling;
+        _memoryCalculationOps = std::move(other._memoryCalculationOps);
+        _reservedMemoryCalculator = std::move(other._reservedMemoryCalculator);
     }
     return *this;
 }
@@ -166,7 +198,7 @@ void VFConfig::init() {
     }
 
     if (_inputOps.empty()) {
-        auto operations = getVFOperations();
+        const auto& operations = getVFOperations();
         const auto allOperandsInputs = [&](auto* current) -> bool {
             return llvm::all_of(current->getOperands(), [&](mlir::Value operand) {
                 return mlir::dyn_cast<mlir::BlockArgument>(operand) != nullptr ||
@@ -215,7 +247,7 @@ void VFConfig::init() {
                                              return operand.getDefiningOp();
                                          }));
         } else {
-            auto operations = getVFOperations();
+            const auto& operations = getVFOperations();
             const auto hasNoUserInVF = [this](auto* operation) {
                 return llvm::none_of(operation->getUsers(), [&](auto* user) {
                     return _vfOps.contains(user);
@@ -226,29 +258,7 @@ void VFConfig::init() {
     }
 
     if (_largestOp == nullptr) {
-        auto operations = getVFOperations();
-
-        const auto sumTypes = [&](const Byte& sum, mlir::Value value) {
-            return sum + mlir::cast<vpux::NDTypeInterface>(value.getType()).getTotalAllocSize();
-        };
-
-        const auto getAllocationSize = [&](auto valueList) -> Byte {
-            return std::accumulate(valueList.begin(), valueList.end(), Byte(0), sumTypes);
-        };
-        const auto getTotalAllocationSize = [&](auto& operation) {
-            if (operation->hasAttr(isInPlace)) {
-                return getAllocationSize(operation->getOperands());
-            }
-            return getAllocationSize(operation->getOperands()) + getAllocationSize(operation->getResults());
-        };
-
-        auto largestOperation = std::max_element(operations.begin(), operations.end(), [&](auto& op1, auto& op2) {
-            return getTotalAllocationSize(op1) < getTotalAllocationSize(op2);
-        });
-
-        if (largestOperation != operations.end()) {
-            _largestOp = *largestOperation;
-        }
+        _largestOp = getLargestOperation(getVFOperations().getArrayRef());
     }
 }
 
@@ -305,9 +315,40 @@ bool VFConfig::secondVFNeedTiling() const {
     return _secondVFNeedsTiling;
 }
 
+Byte VFConfig::getReservedMemory(const TilingOperationStorage::UPtr& tilingInfo) {
+    return _reservedMemoryCalculator != nullptr ? _reservedMemoryCalculator(*this, tilingInfo) : Byte(0);
+}
+
+bool VFConfig::hasReservedMemoryCalculator() const {
+    return _reservedMemoryCalculator != nullptr;
+}
+
+const SmallVector<mlir::Operation*>& VFConfig::getOperationsForMemoryCalculation() const {
+    return _memoryCalculationOps.empty() ? _tilingOps : _memoryCalculationOps;
+}
+
+void VFConfig::setMemoryCalculation(SmallVector<mlir::Operation*> operations,
+                                    ReservedMemoryCalculator reservedMemoryCalculator) {
+    VPUX_THROW_WHEN(operations.empty(), "Cannot set an empty VF memory operation list");
+    VPUX_THROW_UNLESS(llvm::all_of(operations,
+                                   [&](auto* operation) {
+                                       return _vfOps.contains(operation);
+                                   }),
+                      "VF memory operations must belong to the subgraph");
+    _largestOp = getLargestOperation(operations);
+    _memoryCalculationOps = std::move(operations);
+    _reservedMemoryCalculator = std::move(reservedMemoryCalculator);
+}
+
 const SmallVector<NDTypeInterface>& VFConfig::getOperationTypes(mlir::Operation* operation, const TileInfo& outTile,
                                                                 const ArrayRef<TileInfo> inputTiles) {
     const auto hash = computeRequiredCMXHash(operation, outTile, inputTiles);
+    return getOperationTypes(operation, outTile, inputTiles, hash);
+}
+
+const SmallVector<NDTypeInterface>& VFConfig::getOperationTypes(mlir::Operation* operation, const TileInfo& outTile,
+                                                                const ArrayRef<TileInfo> inputTiles,
+                                                                llvm::hash_code hash) {
     auto cachedTypes = _cache.get().getCachedOperationTypes(hash);
     if (cachedTypes != nullptr) {
         return *cachedTypes;
@@ -338,21 +379,36 @@ Byte VFConfig::getOperationRequiredCMX(mlir::Operation* operation, const TileInf
         return cachedSize.value();
     }
 
-    const auto& tiledTypes = getOperationTypes(operation, outTile, inputTiles);
+    const auto& tiledTypes = getOperationTypes(operation, outTile, inputTiles, hash);
     const auto requiredCMX = VPU::getRequiredCMX(operation, tiledTypes);
     return _cache.get().cacheRequiredCMX(hash, requiredCMX);
 }
 
+llvm::hash_code VFConfig::computeOperationHash(mlir::Operation* operation) const {
+    const auto operationHash =
+            llvm::hash_combine(VPU::hashOperationForTiling(operation), getMultiClusterStrategyFromOp(operation));
+    // Distribution can depend on graph context, so structurally identical operations must not share this entry.
+    // Including the current structural hash also prevents reuse after strategy or attribute changes.
+    const auto key = llvm::hash_combine(operation, operationHash);
+    const auto cached = _operationHashes.find(key);
+    if (cached.has_value()) {
+        return cached.value();
+    }
+
+    // Parallel split searches may compute the same entry; with an unchanged graph their results are identical.
+    const auto hash = llvm::hash_combine(operationHash, getOutputDistributionHash(operation));
+    _operationHashes.insert(key, hash);
+    return hash;
+}
+
 llvm::hash_code VFConfig::computeOpShapeHash(mlir::Operation* operation, ShapeRef outShape) const {
-    auto hash = llvm::hash_combine(VPU::hashOperationForTiling(operation), getOutputDistributionHash(operation),
-                                   getMultiClusterStrategyFromOp(operation));
+    auto hash = computeOperationHash(operation);
     return llvm::hash_combine(hash, llvm::hash_combine_range(outShape.begin(), outShape.end()));
 }
 
 llvm::hash_code VFConfig::computeRequiredCMXHash(mlir::Operation* operation, const TileInfo& outTile,
                                                  const ArrayRef<TileInfo> inputTiles) const {
-    auto hash = llvm::hash_combine(VPU::hashOperationForTiling(operation), getOutputDistributionHash(operation),
-                                   getMultiClusterStrategyFromOp(operation));
+    auto hash = computeOperationHash(operation);
     hash = llvm::hash_combine(hash, getTileHash(outTile));
     for (const auto& inputTile : inputTiles) {
         hash = llvm::hash_combine(hash, getTileHash(inputTile));

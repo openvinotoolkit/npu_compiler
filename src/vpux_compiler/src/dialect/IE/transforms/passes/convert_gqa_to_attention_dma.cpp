@@ -43,9 +43,9 @@ mlir::Value convertToSI32(mlir::OpBuilder& builder, mlir::Location loc, mlir::Va
 }
 
 // RoPE positions of the current chunk as a 1D SI32 tensor: position_ids when given, otherwise
-// [pastSeqLen, pastSeqLen + seqLen) with pastSeqLen = seqlens_k + 1 - seqLen.
+// [pastSeqLen, pastSeqLen + seqLen) with pastSeqLen = seqlens_k + 1 - Q, Q = querySeqLen or seqLen.
 mlir::Value buildPositionIds(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value seqLensK,
-                             mlir::Value positionIds, int64_t seqLen) {
+                             mlir::Value querySeqLen, mlir::Value positionIds, int64_t seqLen) {
     auto* ctx = builder.getContext();
 
     if (positionIds != nullptr) {
@@ -55,16 +55,34 @@ mlir::Value buildPositionIds(mlir::OpBuilder& builder, mlir::Location loc, mlir:
 
     const auto seqLensK32 = convertToSI32(builder, appendLoc(loc, "seqlens_k_to_si32"), seqLensK);
     const auto pastSeqLen = reshapeTo(builder, appendLoc(loc, "seqlens_k_1d"), seqLensK32, {1});
+    const auto broadcast = IE::AutoBroadcastTypeAttr::get(ctx, IE::AutoBroadcastType::NUMPY);
+
+    // Positions are base + offsets: seqlens_k + [1 - seqLen, 0], or (seqlens_k - Q) + [1, seqLen] when padded.
+    mlir::Value base = pastSeqLen;
+    auto firstOffset = checked_cast<int32_t>(1 - seqLen);
+    if (querySeqLen != nullptr) {
+        base = IE::SubtractOp::create(builder, appendLoc(loc, "padded_past"), pastSeqLen, querySeqLen, broadcast,
+                                      /*post_op=*/nullptr, /*clamp=*/nullptr, /*outputPadding=*/nullptr,
+                                      /*inputPadding=*/nullptr)
+                       .getOutput();
+        firstOffset = 1;
+    }
 
     SmallVector<int32_t> offsets(checked_cast<size_t>(seqLen));
-    std::iota(offsets.begin(), offsets.end(), checked_cast<int32_t>(1 - seqLen));
+    std::iota(offsets.begin(), offsets.end(), firstOffset);
     const auto offsetsType = mlir::RankedTensorType::get({seqLen}, getSInt32Type(ctx));
     const auto offsetsConst =
             Const::createConst<int32_t>(builder, appendLoc(loc, "position_offsets"), offsetsType, ArrayRef(offsets));
 
-    return IE::AddOp::create(builder, appendLoc(loc, "position_ids"), pastSeqLen, offsetsConst,
-                             IE::AutoBroadcastTypeAttr::get(ctx, IE::AutoBroadcastType::NUMPY), /*post_op=*/nullptr,
-                             /*clamp=*/nullptr, /*outputPadding=*/nullptr, /*inputPadding=*/nullptr)
+    const auto positions = IE::AddOp::create(builder, appendLoc(loc, "position_ids"), base, offsetsConst, broadcast,
+                                             /*post_op=*/nullptr, /*clamp=*/nullptr, /*outputPadding=*/nullptr,
+                                             /*inputPadding=*/nullptr)
+                                   .getOutput();
+    if (querySeqLen == nullptr) {
+        return positions;
+    }
+    // Padded rows reuse the last valid position, keeping the gather in range.
+    return IE::MinimumOp::create(builder, appendLoc(loc, "position_ids_clamp"), positions, pastSeqLen, broadcast)
             .getOutput();
 }
 
@@ -123,6 +141,11 @@ void convertToAttentionDMA(IE::GroupQueryAttentionOp gqaOp) {
     const auto seqLen = queryShape[Dim(2)];
     const auto headSize = queryShape[Dim(3)];
 
+    mlir::Value querySeqLen = nullptr;
+    if (gqaOp.getQuerySeqLens() != nullptr) {
+        querySeqLen = convertToSI32(builder, appendLoc(loc, "query_seqlens_to_si32"), gqaOp.getQuerySeqLens());
+    }
+
     // AttentionDMA has no rotary embedding, so RoPE is applied to Q and K up front.
     if (gqaOp.getDoRotary()) {
         const auto cosCache = gqaOp.getCosCache();
@@ -132,7 +155,9 @@ void convertToAttentionDMA(IE::GroupQueryAttentionOp gqaOp) {
         VPUX_THROW_UNLESS(2 * getShape(cosCache).back() == headSize,
                           "GroupQueryAttention at '{0}' with partial rotary embedding is not supported", loc);
 
-        const auto positionIds = buildPositionIds(builder, loc, gqaOp.getSeqLensK(), gqaOp.getPositionIds(), seqLen);
+        // A single-token step clamps to position seqlens_k for Q of 0 or 1, the same as without query_seqlens.
+        const auto positionIds = buildPositionIds(builder, loc, gqaOp.getSeqLensK(), seqLen > 1 ? querySeqLen : nullptr,
+                                                  gqaOp.getPositionIds(), seqLen);
         const auto cos = buildRotaryTable(builder, loc, cosCache, positionIds, seqLen, "cos");
         const auto sin = buildRotaryTable(builder, loc, sinCache, positionIds, seqLen, "sin");
         const auto modeAttr = IE::RoPEModeAttr::get(
@@ -176,7 +201,7 @@ void convertToAttentionDMA(IE::GroupQueryAttentionOp gqaOp) {
     const auto localWindowSize = gqaOp.getLocalWindowSize();
     auto attention = IE::AttentionDMAOp::create(
             builder, loc, query, key, gqaOp.getValue(), gqaOp.getPastKey(), gqaOp.getPastValue(),
-            /*inputMask=*/nullptr, scale, sink, gqaOp.getAttentionBias(), seqLenK, kScale, vScale,
+            /*inputMask=*/nullptr, scale, sink, gqaOp.getAttentionBias(), seqLenK, kScale, vScale, querySeqLen,
             /*padSizeS=*/nullptr, localWindowSize >= 1 ? getIntAttr(ctx, localWindowSize) : nullptr,
             (gqaOp.getSmoothSoftmax() && sink == nullptr) ? mlir::UnitAttr::get(ctx) : nullptr,
             gqaOp.getSlidingWindowCacheAttr(), /*vTransposed=*/nullptr);

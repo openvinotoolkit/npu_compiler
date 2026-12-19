@@ -5,6 +5,7 @@
 
 #include "vpux/compiler/dialect/VPURT/utils/wlm_legalization_utils.hpp"
 #include "vpux/compiler/dialect/VPUIP/IR/ops.hpp"
+#include "vpux/compiler/dialect/VPUIP/utils/sw_utils.hpp"
 #include "vpux/compiler/dialect/VPURT/IR/task.hpp"
 #include "vpux/compiler/dialect/config/utils/config_option_utils.hpp"
 
@@ -372,6 +373,214 @@ bool verifyFetchDmaDependencies(mlir::func::FuncOp func, BarrierInfo& barrierInf
         }
     }
     return true;
+}
+
+namespace {
+
+// Tasks of one SHV logical task which submits DMAs
+struct ShvSubmitDmaGroup {
+    int64_t logicalIdx = 0;
+    SmallVector<size_t> shvTasks;
+    SmallVector<size_t> syncDmas;  // sync and release DMAs
+    SmallVector<size_t> skipDmas;
+    std::map<VPURT::TaskQueueType, size_t> releaseDmaByQueue;
+};
+
+}  // namespace
+
+// For each SHV logical task with DMA submission verifies that:
+// - every skip descriptor of every SHV task has a Fetch DMA and a SkipDMA of the same tile and list, and every SHV
+//   task has one SkipDMA on each DMA queue of the logical task
+// - SkipDMAs on each DMA queue are contiguous, have no barriers, and are preceded by one sync DMA and followed by one
+//   release DMA
+// - there is no dependency between SHV tasks and SkipDMAs in either direction
+// - Fetch DMAs precede sync DMAs and SHV tasks
+// - Fetch DMAs follow the release DMA on the same DMA queue of the previous logical task on the same tile, because all
+//   logical tasks store SkipDMA descriptors of a tile at the same CMX location. Logical tasks are ordered by their
+//   first SHV task.
+void verifyShvSubmitDmaGroups(BarrierInfo& barrierInfo, vpux::Logger& log) {
+    std::map<int64_t, ShvSubmitDmaGroup> groupByLogicalIdx;
+    DenseMap<int64_t, size_t> fetchDmaByDescId;
+    for (size_t taskInd = 0; taskInd < barrierInfo.getNumOfTasks(); ++taskInd) {
+        auto* innerOp = barrierInfo.getTaskOpAtIndex(taskInd).getInnerTaskOp();
+        if (auto swKernelOp = mlir::dyn_cast<VPUIP::SwKernelOp>(innerOp)) {
+            auto logicalAttr = swKernelOp->getAttrOfType<mlir::IntegerAttr>(VPUIP::LOGICAL_TASK_INDEX_ATTR_NAME);
+            if (logicalAttr != nullptr && VPUIP::isIoDmaSwKernel(swKernelOp)) {
+                groupByLogicalIdx[logicalAttr.getInt()].shvTasks.push_back(taskInd);
+            }
+        } else if (auto fetchDmaOp = mlir::dyn_cast<VPUIP::FetchDMAOp>(innerOp)) {
+            // Only Fetch DMAs of SkipDMA descriptors have descId
+            if (auto descIdAttr = fetchDmaOp.getFetchDmaAttr().getDescId()) {
+                VPUX_THROW_UNLESS(fetchDmaByDescId.try_emplace(descIdAttr.getInt(), taskInd).second,
+                                  "More than one Fetch DMA with descId {0}", descIdAttr.getInt());
+            }
+        } else if (auto syncDmaOp = mlir::dyn_cast<VPUIP::SyncDMAOp>(innerOp)) {
+            if (auto logicalAttr = syncDmaOp->getAttrOfType<mlir::IntegerAttr>(VPUIP::LOGICAL_TASK_INDEX_ATTR_NAME)) {
+                groupByLogicalIdx[logicalAttr.getInt()].syncDmas.push_back(taskInd);
+            }
+        } else if (auto skipDmaOp = mlir::dyn_cast<VPUIP::SkipDMAOp>(innerOp)) {
+            groupByLogicalIdx[skipDmaOp.getSkipDmaAttr().getAssociatedLogicalTaskIdx().getInt()].skipDmas.push_back(
+                    taskInd);
+        }
+    }
+    if (groupByLogicalIdx.empty()) {
+        return;
+    }
+
+    SmallVector<ShvSubmitDmaGroup*> groups;
+    for (auto& [logicalIdx, group] : groupByLogicalIdx) {
+        VPUX_THROW_WHEN(group.shvTasks.empty(), "SHV submit DMAs of logical task {0} have no SHV task", logicalIdx);
+        group.logicalIdx = logicalIdx;
+        groups.push_back(&group);
+    }
+    llvm::sort(groups, [](const ShvSubmitDmaGroup* lhs, const ShvSubmitDmaGroup* rhs) {
+        return lhs->shvTasks.front() < rhs->shvTasks.front();
+    });
+
+    std::optional<size_t> blockIdxOfTaskControlMap;
+    std::pair<SmallVector<llvm::BitVector>, size_t> taskControlMapAndOffset;
+    auto isDep = [&](size_t taskA, size_t taskB) {
+        return barrierInfo.isDepFromTaskAToTaskB(taskA, taskB, taskControlMapAndOffset, blockIdxOfTaskControlMap);
+    };
+
+    DenseMap<int64_t, const ShvSubmitDmaGroup*> prevGroupOnTile;
+    for (auto* group : groups) {
+        const auto logicalIdx = group->logicalIdx;
+        log.trace("Verify SHV submit DMAs of logical task {0}", logicalIdx);
+
+        std::map<VPURT::TaskQueueType, SmallVector<size_t>> skipDmasByQueue;
+        DenseMap<int64_t, std::pair<size_t, VPUIP::SkipDMAAttr>> skipDmaByDescId;
+        for (auto skipDmaInd : group->skipDmas) {
+            auto skipAttr =
+                    barrierInfo.getTaskOpAtIndex(skipDmaInd).getInnerTaskOpOfType<VPUIP::SkipDMAOp>().getSkipDmaAttr();
+            VPUX_THROW_UNLESS(skipDmaByDescId.try_emplace(skipAttr.getDescId().getInt(), skipDmaInd, skipAttr).second,
+                              "Logical task {0} has more than one SkipDMA with descId {1}", logicalIdx,
+                              skipAttr.getDescId().getInt());
+            skipDmasByQueue[barrierInfo.getTaskQueueType(skipDmaInd)].push_back(skipDmaInd);
+        }
+
+        // Fetch DMA index and tile
+        SmallVector<std::pair<size_t, int64_t>> fetchDmas;
+        std::set<std::pair<VPURT::TaskQueueType, size_t>> queueAndShvTask;
+        for (auto shvTaskInd : group->shvTasks) {
+            auto shvTaskOp = barrierInfo.getTaskOpAtIndex(shvTaskInd);
+            const auto tile = checked_cast<int64_t>(
+                    VPURT::getTileIndexForDpuOrShv(shvTaskOp, VPURT::getTaskQueueType(shvTaskOp, false)));
+            const auto list = checked_cast<int64_t>(VPURT::getListIndexForDpuOrShv(shvTaskOp));
+            auto descIdsAttr = shvTaskOp.getInnerTaskOpOfType<VPUIP::SwKernelOp>().getSkipDescIdsAttr();
+            VPUX_THROW_WHEN(descIdsAttr == nullptr, "SHV task {0} of logical task {1} has no skip descriptors",
+                            shvTaskInd, logicalIdx);
+            VPUX_THROW_UNLESS(descIdsAttr.size() == skipDmasByQueue.size(),
+                              "SHV task {0} of logical task {1} has {2} skip descriptors for {3} DMA queues",
+                              shvTaskInd, logicalIdx, descIdsAttr.size(), skipDmasByQueue.size());
+
+            auto checkTileAndList = [&](size_t taskInd, int64_t descId, mlir::IntegerAttr tileAttr,
+                                        mlir::IntegerAttr listAttr) {
+                VPUX_THROW_UNLESS(tileAttr.getInt() == tile && listAttr.getInt() == list,
+                                  "Task {0} with descId {1} does not match tile {2} list {3} of SHV task {4}", taskInd,
+                                  descId, tile, list, shvTaskInd);
+            };
+            for (auto descIdAttr : descIdsAttr.getAsRange<mlir::IntegerAttr>()) {
+                const auto descId = descIdAttr.getInt();
+                auto skipIt = skipDmaByDescId.find(descId);
+                VPUX_THROW_WHEN(skipIt == skipDmaByDescId.end(),
+                                "SHV task {0} of logical task {1} has no SkipDMA for descId {2}", shvTaskInd,
+                                logicalIdx, descId);
+                const auto& [skipDmaInd, skipAttr] = skipIt->second;
+                checkTileAndList(skipDmaInd, descId, skipAttr.getAssociatedTileIdx(), skipAttr.getAssociatedListIdx());
+                VPUX_THROW_UNLESS(queueAndShvTask.emplace(barrierInfo.getTaskQueueType(skipDmaInd), shvTaskInd).second,
+                                  "SHV task {0} of logical task {1} has more than one SkipDMA on DMA queue {2}",
+                                  shvTaskInd, logicalIdx, barrierInfo.getTaskQueueType(skipDmaInd).id);
+
+                auto fetchIt = fetchDmaByDescId.find(descId);
+                VPUX_THROW_WHEN(fetchIt == fetchDmaByDescId.end(),
+                                "SHV task {0} of logical task {1} has no Fetch DMA for descId {2}", shvTaskInd,
+                                logicalIdx, descId);
+                auto fetchAttr = barrierInfo.getTaskOpAtIndex(fetchIt->second)
+                                         .getInnerTaskOpOfType<VPUIP::FetchDMAOp>()
+                                         .getFetchDmaAttr();
+                checkTileAndList(fetchIt->second, descId, fetchAttr.getTileIdx(), fetchAttr.getListIdx());
+                fetchDmas.emplace_back(fetchIt->second, tile);
+            }
+        }
+        VPUX_THROW_UNLESS(group->skipDmas.size() == fetchDmas.size(),
+                          "Logical task {0} has {1} SkipDMAs for {2} skip descriptors", logicalIdx,
+                          group->skipDmas.size(), fetchDmas.size());
+
+        SmallVector<size_t> syncDmas;
+        for (const auto& [queueType, skipDmas] : skipDmasByQueue) {
+            for (size_t i = 0; i + 1 < skipDmas.size(); ++i) {
+                VPUX_THROW_UNLESS(barrierInfo.getNextTaskOnQueue(skipDmas[i], queueType) == skipDmas[i + 1],
+                                  "SkipDMAs of logical task {0} on DMA queue {1} are not contiguous: SkipDMA {2} is "
+                                  "not followed by SkipDMA {3}",
+                                  logicalIdx, queueType.id, skipDmas[i], skipDmas[i + 1]);
+            }
+
+            // Sync DMA is before SkipDMAs on the queue, release DMA is after them
+            size_t numSyncDmas = 0;
+            size_t numReleaseDmas = 0;
+            for (auto dmaInd : group->syncDmas) {
+                if (barrierInfo.getTaskQueueType(dmaInd) != queueType) {
+                    continue;
+                }
+                if (dmaInd < skipDmas.front()) {
+                    syncDmas.push_back(dmaInd);
+                    ++numSyncDmas;
+                } else {
+                    group->releaseDmaByQueue[queueType] = dmaInd;
+                    ++numReleaseDmas;
+                }
+            }
+            VPUX_THROW_UNLESS(numSyncDmas == 1 && numReleaseDmas == 1,
+                              "Logical task {0} has {1} sync and {2} release DMAs on DMA queue {3}, expected one each",
+                              logicalIdx, numSyncDmas, numReleaseDmas, queueType.id);
+        }
+
+        for (auto skipDmaInd : group->skipDmas) {
+            VPUX_THROW_UNLESS(barrierInfo.getWaitBarriers(skipDmaInd).empty() &&
+                                      barrierInfo.getUpdateBarriers(skipDmaInd).empty(),
+                              "SkipDMA {0} of logical task {1} has barriers", skipDmaInd, logicalIdx);
+            for (auto shvTaskInd : group->shvTasks) {
+                VPUX_THROW_WHEN(isDep(shvTaskInd, skipDmaInd),
+                                "SkipDMA {0} of logical task {1} depends on SHV task {2}", skipDmaInd, logicalIdx,
+                                shvTaskInd);
+                VPUX_THROW_WHEN(isDep(skipDmaInd, shvTaskInd),
+                                "SHV task {0} of logical task {1} depends on SkipDMA {2}", shvTaskInd, logicalIdx,
+                                skipDmaInd);
+            }
+        }
+
+        for (const auto& [fetchDmaInd, tile] : fetchDmas) {
+            for (auto taskInd : syncDmas) {
+                VPUX_THROW_UNLESS(isDep(fetchDmaInd, taskInd),
+                                  "Sync DMA {0} of logical task {1} does not depend on Fetch DMA {2}", taskInd,
+                                  logicalIdx, fetchDmaInd);
+            }
+            for (auto taskInd : group->shvTasks) {
+                VPUX_THROW_UNLESS(isDep(fetchDmaInd, taskInd),
+                                  "SHV task {0} of logical task {1} does not depend on Fetch DMA {2}", taskInd,
+                                  logicalIdx, fetchDmaInd);
+            }
+
+            auto prevIt = prevGroupOnTile.find(tile);
+            if (prevIt == prevGroupOnTile.end()) {
+                continue;
+            }
+            const auto& prevReleaseDmas = prevIt->second->releaseDmaByQueue;
+            auto releaseIt = prevReleaseDmas.find(barrierInfo.getTaskQueueType(fetchDmaInd));
+            if (releaseIt == prevReleaseDmas.end()) {
+                continue;
+            }
+            VPUX_THROW_UNLESS(isDep(releaseIt->second, fetchDmaInd),
+                              "Fetch DMA {0} of logical task {1} does not depend on release DMA {2} of previous "
+                              "logical task {3}",
+                              fetchDmaInd, logicalIdx, releaseIt->second, prevIt->second->logicalIdx);
+        }
+
+        for (const auto& [_, tile] : fetchDmas) {
+            prevGroupOnTile[tile] = group;
+        }
+    }
 }
 
 }  // namespace vpux::VPURT

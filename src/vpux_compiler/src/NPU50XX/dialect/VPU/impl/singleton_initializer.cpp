@@ -27,6 +27,14 @@ void arch50xx::initializeSingletonCache(mlir::MLIRContext* context, std::optiona
             reinterpret_cast<const uint8_t*>(VPU::PRECOMPUTED_STRATEGY_TABLE_5_1),
             VPU::PRECOMPUTED_STRATEGY_TABLE_5_1_SIZE);
 #endif
+#ifdef VPUX_BUILTIN_PRECOMPUTED_IC_STRATEGY_TABLE_5_1
+    // The IC table is tuned for NPU5010 only; NPU5020 shares the NPU50XX arch kind used in the keys.
+    if (platform == config::Platform::NPU5010) {
+        getPrecomputedStrategyTable(context).setBuiltinICTable(
+                reinterpret_cast<const uint8_t*>(VPU::PRECOMPUTED_IC_STRATEGY_TABLE_5_1),
+                VPU::PRECOMPUTED_IC_STRATEGY_TABLE_5_1_SIZE);
+    }
+#endif
 }
 
 void arch50xx::initializePPEVersionConfig(mlir::MLIRContext* context) {

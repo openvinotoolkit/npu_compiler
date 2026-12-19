@@ -4,7 +4,11 @@
 //
 
 #include "vpux/compiler/dialect/VPU/utils/outlining_utils.hpp"
+#include "vpux/compiler/dialect/VPU/IR/ops/data_movement.hpp"
+#include "vpux/compiler/dialect/VPU/IR/ops/data_type.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops/dpu.hpp"
+#include "vpux/compiler/dialect/VPU/IR/ops/shape_manipulation.hpp"
+#include "vpux/compiler/dialect/VPU/IR/ops/specialized.hpp"
 #include "vpux/compiler/dialect/VPU/IR/ops_interfaces.hpp"
 #include "vpux/compiler/dialect/const/ops.hpp"
 #include "vpux/compiler/dialect/net/IR/ops.hpp"
@@ -39,6 +43,62 @@ bool VPU::isConstantLikeOp(mlir::Operation* op) {
     return op->hasTrait<mlir::OpTrait::ConstantLike>() || VPU::isConstOperandOp(op);
 }
 
+namespace {
+
+// Slice or metadata-only view whose producer chain ends at function arguments and that is not returned directly.
+bool isFunctionArgumentViewOp(mlir::Operation* op) {
+    if (op == nullptr || !mlir::isa<VPU::SliceOp, VPU::QuantizeCastOp, VPU::ShapeCastOp, VPU::AffineReshapeOp,
+                                    VPU::ReshapeOp, VPU::PermuteCastOp>(op)) {
+        return false;
+    }
+    const auto isStaticTensor = [](mlir::Type type) {
+        const auto tensor = mlir::dyn_cast<mlir::RankedTensorType>(type);
+        return tensor != nullptr && tensor.hasStaticShape();
+    };
+    if (!llvm::all_of(op->getOperandTypes(), isStaticTensor) || !llvm::all_of(op->getResultTypes(), isStaticTensor)) {
+        return false;
+    }
+    if (llvm::any_of(op->getUsers(), [](mlir::Operation* user) {
+            return mlir::isa<mlir::func::ReturnOp>(user);
+        })) {
+        return false;
+    }
+    return llvm::all_of(op->getOperands(), [](mlir::Value operand) {
+        return mlir::isa<mlir::BlockArgument>(operand) || isFunctionArgumentViewOp(operand.getDefiningOp());
+    });
+}
+
+}  // namespace
+
+bool VPU::isDuplicableFunctionArgumentViewOp(mlir::Operation* op) {
+    if (!isFunctionArgumentViewOp(op)) {
+        return false;
+    }
+    // Follow results through downstream argument views. A view value read by two or more compute operations
+    // would be reloaded from DDR once per consumer instance after duplication; keep such views shared.
+    // Users that are not argument views (including views returned directly) count as compute consumers.
+    SmallVector<mlir::Operation*> worklist{op};
+    llvm::SmallPtrSet<mlir::Operation*, 16> visitedViews;
+    while (!worklist.empty()) {
+        auto viewOp = worklist.pop_back_val();
+        if (!visitedViews.insert(viewOp).second) {
+            continue;
+        }
+        mlir::Operation* computeConsumer = nullptr;
+        for (auto user : viewOp->getUsers()) {
+            if (isFunctionArgumentViewOp(user)) {
+                worklist.push_back(user);
+                continue;
+            }
+            if (computeConsumer != nullptr && computeConsumer != user) {
+                return false;
+            }
+            computeConsumer = user;
+        }
+    }
+    return true;
+}
+
 void VPU::removeUnusedConstantOutputs(mlir::ModuleOp moduleOp, ArrayRef<SmallVector<FuncInfo>> funcsInfo,
                                       ArrayRef<OutliningInstance> outliningInstances, const Logger& log) {
     auto mainFuncOp = net::getMainFunc(moduleOp);
@@ -70,7 +130,7 @@ void VPU::removeUnusedConstantOutputs(mlir::ModuleOp moduleOp, ArrayRef<SmallVec
             SmallVector<size_t> unusedOutputIndices;
             for (const auto& [outputIdx, output] : slice.outputs | indexed) {
                 auto defOp = output.getDefiningOp();
-                if (!defOp || !isConstantLikeOp(defOp)) {
+                if (!defOp || !(isConstantLikeOp(defOp) || isDuplicableFunctionArgumentViewOp(defOp))) {
                     continue;
                 }
 
@@ -85,7 +145,7 @@ void VPU::removeUnusedConstantOutputs(mlir::ModuleOp moduleOp, ArrayRef<SmallVec
                 continue;
             }
 
-            log.nest().trace("Removing {0} unused constant outputs from function {1}", unusedOutputIndices.size(),
+            log.nest().trace("Removing {0} unused duplicated outputs from function {1}", unusedOutputIndices.size(),
                              funcName);
 
             // Create new function with reduced outputs

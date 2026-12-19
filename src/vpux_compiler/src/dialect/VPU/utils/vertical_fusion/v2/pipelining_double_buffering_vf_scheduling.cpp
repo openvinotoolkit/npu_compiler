@@ -5,7 +5,9 @@
 
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/pipelining_double_buffering_vf_scheduling.hpp"
 #include "vpux/compiler/dialect/VPU/utils/tile_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vertical_fusion_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/vertical_fusion/v2/vf_scenario_cost_calculator.hpp"
+#include "vpux/compiler/utils/attributes.hpp"
 
 namespace vpux::VPU::VF::v2 {
 
@@ -16,7 +18,8 @@ PipeliningDoubleBufferingVFScheduling::PipeliningDoubleBufferingVFScheduling(
 
 bool PipeliningDoubleBufferingVFScheduling::isSupportedPattern(const VFConfig& config) const {
     const size_t supportedOpNumber = 2;
-    return config.isPipelined() && config.getOperationsForTiling().size() == supportedOpNumber;
+    return config.isPipelined() &&
+           (config.hasReservedMemoryCalculator() || config.getOperationsForTiling().size() == supportedOpNumber);
 }
 
 bool PipeliningDoubleBufferingVFScheduling::validateScenario(VFConfig& config,
@@ -24,6 +27,36 @@ bool PipeliningDoubleBufferingVFScheduling::validateScenario(VFConfig& config,
                                                              const Byte reservedMemory) const {
     if (!isSupportedPattern(config)) {
         return false;
+    }
+
+    const auto thresholdCMXSize = getTotalCMXSize(config.getOperationsForTiling().front());
+    const auto tilingStrategy = getVFTilingStrategy(config, tilingInfo);
+    const auto twoDimTilingWithOneFusionDim = getTwoDimTilingWithOneFusionDimInfo(config, tilingStrategy);
+    constexpr size_t tileIndex = 0;
+    if (twoDimTilingWithOneFusionDim.has_value() || config.hasReservedMemoryCalculator()) {
+        // Formula for the whole memory step:
+        //   2 * N0 + S0 + R + P <= totalCMX(firstOp)
+        // N0 and S0 are sizes of distinct tile-0 buffers that vary across the slab or stay shared, respectively.
+        // N0 needs current/next ping-pong copies; S0 and caller/pattern-specific reserved memory R stay single-copy.
+        // P reserves a second copy of slab-shared intermediates unless the pattern already accounts for branch
+        // residency. Producer/consumer aliases are counted once. Unlike ordinary VF pipelining, all memory-step buffers
+        // contribute simultaneously, and the threshold uses full CMX rather than the 0.95 pipeline ratio.
+        if (!tilingStrategy.has_value()) {
+            return false;
+        }
+        const auto slab = getVFTileMemorySlab(config, tilingInfo, tilingStrategy.value());
+        if (!slab.has_value()) {
+            return false;
+        }
+        const auto memoryOperations = getVFTileMemoryOperations(config);
+        const auto usage = getVFTileBufferUsage(config, tilingInfo, *slab, tileIndex, memoryOperations);
+        if (!usage.has_value()) {
+            return false;
+        }
+        const auto nextSlabReservedMemory =
+                config.hasReservedMemoryCalculator() ? Byte(0) : usage->sharedIntermediateSize;
+        return 2 * usage->nonSharedSize + usage->sharedSize + reservedMemory + nextSlabReservedMemory <=
+               thresholdCMXSize;
     }
 
     SmallVector<Byte> opNotSharedSizes;
@@ -42,9 +75,9 @@ bool PipeliningDoubleBufferingVFScheduling::validateScenario(VFConfig& config,
     // calculateBufferSizes reports a per-operation footprint, so a tensor produced and consumed inside the region is
     // charged by both its producer and its consumer. Summing those footprints requires discounting it once.
     const auto& operations = config.getOperationsForTiling();
-    const int tileIndex = 1;
+    const int comparisonTileIndex = 1;
     for (auto* operation : operations) {
-        auto opTiling = tilingInfo->getRef(operation, tileIndex);
+        auto opTiling = tilingInfo->getRef(operation, comparisonTileIndex);
         if (!opTiling.has_value()) {
             return false;
         }
@@ -58,8 +91,6 @@ bool PipeliningDoubleBufferingVFScheduling::validateScenario(VFConfig& config,
             }
         }
     }
-
-    const auto thresholdCMXSize = getTotalCMXSize(config.getOperationsForTiling().front());
 
     return 2 * totalNotSharedSize + totalSharedSize + reservedMemory <= thresholdCMXSize;
 }

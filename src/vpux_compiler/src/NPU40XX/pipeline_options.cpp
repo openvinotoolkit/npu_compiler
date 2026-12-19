@@ -8,7 +8,8 @@
 
 namespace vpux {
 
-void setupParamsAccordingToOptimizationLevel(int optimizationLevel, DefaultHWOptions40XX& compilationOptions) {
+void setupParamsAccordingToOptimizationLevel(int optimizationLevel, DefaultHWOptions40XX& compilationOptions,
+                                             bool enableWeightsDynamicDequantization) {
     //
     // Non-WLM params
     //
@@ -21,6 +22,10 @@ void setupParamsAccordingToOptimizationLevel(int optimizationLevel, DefaultHWOpt
     }
     case 3: {
         overwriteIfUnset(compilationOptions.enableReduceNumTilesForSmallModelsPass, true);
+        if (enableWeightsDynamicDequantization) {
+            overwriteIfUnset(compilationOptions.weightsTableReuseMode, WeightsTableReuseMode::ENABLED);
+            overwriteIfUnset(compilationOptions.enableLoopAllocation, true);
+        }
         break;
     }
     default:

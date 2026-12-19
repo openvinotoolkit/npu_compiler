@@ -11,7 +11,7 @@
 namespace vpux {
 namespace VPU {
 
-class DynamicDequantConvVFPattern final : public VFPattern {
+class DynamicDequantConvVFPattern : public VFPattern {
 public:
     mlir::FailureOr<VPU::VerticalFusionOp> tryMerge(VPU::VerticalFusionOp rootOp, mlir::RewriterBase& rewriter,
                                                     const std::unique_ptr<VPU::LayerVPUNNCost>& costFunction,
@@ -21,6 +21,12 @@ public:
         return "DynamicDequantConvVFPattern";
     }
 
+protected:
+    mlir::FailureOr<VPU::VerticalFusionOp> tryMerge(VPU::VerticalFusionOp rootOp, mlir::RewriterBase& rewriter,
+                                                    VF::v2::VFCacheAnalysis& cache,
+                                                    const std::unique_ptr<VPU::LayerVPUNNCost>& costFunction,
+                                                    VFMergeCostMode costMode, Logger log) const;
+
 private:
     std::optional<SmallVector<VPU::VerticalFusionOp>> getMatchedChain(VPU::VerticalFusionOp rootOp, Logger log) const;
     bool hasExpectedChain(VPU::VerticalFusionOp dequantVF, VPU::VerticalFusionOp convVF) const;
@@ -29,8 +35,10 @@ private:
     bool alignConvStrategyWithDequant(VPU::VerticalFusionOp dequantVF, VPU::VerticalFusionOp convVF, Logger log) const;
     std::optional<VPU::VF::v2::VFCase> buildVFCase(VPU::VerticalFusionOp mergedOp,
                                                    ArrayRef<VPU::VerticalFusionOp> matchedOps,
+                                                   VF::v2::VFCacheAnalysis& cache,
                                                    const std::unique_ptr<VPU::LayerVPUNNCost>& costFunction,
-                                                   VFMergeCostMode costMode, Logger log) const;
+                                                   VFMergeCostMode costMode, bool isConvStrategyChanged,
+                                                   Logger log) const;
 };
 
 }  // namespace VPU

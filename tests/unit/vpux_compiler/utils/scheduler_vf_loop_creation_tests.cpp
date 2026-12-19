@@ -5,17 +5,26 @@
 
 #include "scheduler_test_utils.hpp"
 
+#include "../core/feasible_memory_scheduler_test_utils.hpp"
 #include "common/nce_utils.hpp"
 #include "common/utils.hpp"
 
 #include "vpux/compiler/core/attributes/shape.hpp"
 #include "vpux/compiler/core/cost_model_utils.hpp"
+#include "vpux/compiler/core/feasible_memory_scheduler.hpp"
+#include "vpux/compiler/core/types/quantile_types/types.hpp"
+#include "vpux/compiler/dialect/VPU/utils/cost_model/cost_model.hpp"
 #include "vpux/compiler/dialect/VPU/utils/manual_strategy_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/scheduling/loop_schedule_utils.hpp"
+#include "vpux/compiler/dialect/VPU/utils/scheduling/undefined_vf.hpp"
 #include "vpux/compiler/dialect/VPUIP/IR/dialect.hpp"
 #include "vpux/compiler/dialect/VPUIP/transforms/passes.hpp"
+#include "vpux/compiler/dialect/VPUIP/utils/sw_utils.hpp"
 
+#include <mlir/Dialect/Async/IR/Async.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
+#include <mlir/IR/IRMapping.h>
+#include <mlir/IR/Verifier.h>
 #include <mlir/Pass/PassManager.h>
 #include <mlir/Support/LLVM.h>
 
@@ -26,6 +35,364 @@ using namespace vpux;
 class MLIR_SchedulerVFLoopCreationTest : public MLIR_SchedulerLoopCreationTestBase {};
 
 namespace {
+
+// Reduced orca-prefill-cut-old-format.mlir topology: IC dequants each feed N
+// convolutions, followed by N independent reductions over the IC contributions.
+mlir::OwningOpRef<mlir::ModuleOp> createICInnerVfModule(mlir::MLIRContext* ctx, config::Platform platform, size_t numIC,
+                                                        size_t convsPerDequant) {
+    auto loc = mlir::UnknownLoc::get(ctx);
+    auto module = mlir::ModuleOp::create(loc);
+    module->setAttr(config::PlatformAttr::name, config::PlatformAttr::get(ctx, platform));
+    auto builder = mlir::OpBuilder::atBlockBegin(module.getBody());
+    const auto cmx = IndexedSymbolAttr::get(ctx, stringifyEnum(VPU::MemoryKind::CMX_NN), 0);
+    const auto ddr = IndexedSymbolAttr::get(ctx, stringifyEnum(VPU::MemoryKind::DDR), 0);
+    const auto f16 = builder.getF16Type();
+    const auto actType = getMemRefType({1, 16, 4, 4}, f16, DimsOrder::NHWC, cmx);
+    const auto weightType = getMemRefType({16, 16, 1, 1}, f16, DimsOrder::NHWC, cmx);
+    const auto quantWeightType = getMemRefType({16, 16, 1, 1}, builder.getIntegerType(2, false), DimsOrder::NHWC, cmx);
+    const auto scaleType = getMemRefType({16, 1, 1, 1}, f16, DimsOrder::NCHW, cmx);
+    const auto weightTableType = getMemRefType({16, 1, 1, 4}, builder.getIntegerType(32, true), DimsOrder::OIYX, cmx);
+    const auto outputType = getMemRefType({1, 16, 4, 4}, f16, DimsOrder::NHWC, ddr);
+    const SmallVector<mlir::Type> kernelTypes{quantWeightType, scaleType, weightType};
+    auto kernel = VPUIP::createBuiltInFunction(module, "builtin_DynamicDequantize", kernelTypes, "dynamic_dequantize",
+                                               "dynamic_dequantize.cpp", "DynamicDequantize", Logger::global());
+    const SmallVector<mlir::Type> inputTypes{
+            getMemRefType({1, 16, 4, 4}, f16, DimsOrder::NHWC, ddr),
+            getMemRefType({16, 16, 1, 1}, builder.getIntegerType(2, false), DimsOrder::NHWC, ddr),
+            getMemRefType({16, 1, 1, 1}, f16, DimsOrder::NCHW, ddr),
+            getMemRefType({16, 1, 1, 4}, builder.getIntegerType(32, true), DimsOrder::OIYX, ddr)};
+    auto func = mlir::func::FuncOp::create(builder, loc, "main", builder.getFunctionType(inputTypes, {}));
+    builder.setInsertionPointToStart(func.addEntryBlock());
+
+    const auto createAsyncTask = [&](config::ExecutorKind executor, mlir::ValueRange dependencies, auto createTask) {
+        auto exec = mlir::async::ExecuteOp::create(
+                builder, loc, mlir::TypeRange{}, dependencies, mlir::ValueRange{},
+                [&](mlir::OpBuilder& taskBuilder, mlir::Location taskLoc, mlir::ValueRange) {
+                    createTask(taskBuilder);
+                    mlir::async::YieldOp::create(taskBuilder, taskLoc, mlir::ValueRange{});
+                });
+        VPUIP::VPUIPDialect::setExecutor(exec, IndexedSymbolAttr::get(ctx, stringifyEnum(executor)));
+        exec->setAttr(cycleCostAttrName, builder.getI64IntegerAttr(1000));
+        return exec.getToken();
+    };
+    const auto createAsyncDma = [&](mlir::Value input, mlir::Value output, mlir::ValueRange dependencies) {
+        return createAsyncTask(config::ExecutorKind::DMA_NN, dependencies, [&](mlir::OpBuilder& taskBuilder) {
+            VPUIP::NNDMAOp::create(taskBuilder, loc, input, output);
+        });
+    };
+
+    auto activation = mlir::memref::AllocOp::create(builder, loc, actType);
+    auto activationReady = createAsyncDma(func.getArgument(0), activation, {});
+    auto quantWeights = mlir::memref::AllocOp::create(builder, loc, quantWeightType);
+    auto quantWeightsReady = createAsyncDma(func.getArgument(1), quantWeights, {});
+    auto scales = mlir::memref::AllocOp::create(builder, loc, scaleType);
+    auto scalesReady = createAsyncDma(func.getArgument(2), scales, {});
+    auto weightTable = mlir::memref::AllocOp::create(builder, loc, weightTableType);
+    auto weightTableReady = createAsyncDma(func.getArgument(3), weightTable, {});
+    auto mpeEngine = createMPEEngineAttr(ctx, platform);
+
+    const auto markCompute = [&](mlir::Operation* op, size_t iteration) {
+        op->setAttr(VF_LOOP_INDEX_ATTR_NAME, builder.getI64IntegerAttr(0));
+        op->setAttr(VF_LOOP_TILE_INDEX_ATTR_NAME, builder.getI64IntegerAttr(iteration));
+    };
+    const auto addVariant = [&](mlir::OpBuilder& taskBuilder, VPUIP::NCEClusterTaskOp op) {
+        taskBuilder.setInsertionPointToStart(&op.getVariants().front());
+        createDPUTaskOp(taskBuilder, {0, 0, 0}, {3, 3, 15});
+        taskBuilder.setInsertionPointAfter(op);
+    };
+
+    for (size_t iteration = 0; iteration < 2; ++iteration) {
+        SmallVector<mlir::Value> partialSums(convsPerDequant);
+        SmallVector<mlir::Value> partialSumsReady(convsPerDequant);
+        for (size_t ic = 0; ic < numIC; ++ic) {
+            auto weights = mlir::memref::AllocOp::create(builder, loc, weightType);
+            const SmallVector<mlir::Value> inputs{quantWeights, scales};
+            const SmallVector<mlir::Value> outputs{weights};
+            auto dequantReady = createAsyncTask(
+                    config::ExecutorKind::SHAVE_ACT, {quantWeightsReady, scalesReady},
+                    [&](mlir::OpBuilder& taskBuilder) {
+                        auto dequant = VPUIP::SwKernelOp::create(taskBuilder, loc, inputs, outputs, kernel,
+                                                                 taskBuilder.getI64IntegerAttr(0));
+                        VPUIP::initSwKernel(dequant, inputs, outputs, {}, Logger::global(), nullptr);
+                        markCompute(dequant, iteration);
+                    });
+
+            for (size_t n = 0; n < convsPerDequant; ++n) {
+                auto convOutput = mlir::memref::AllocOp::create(builder, loc, actType);
+                auto convReady = createAsyncTask(
+                        config::ExecutorKind::DPU, {activationReady, dequantReady, weightTableReady},
+                        [&](mlir::OpBuilder& taskBuilder) {
+                            auto conv = createNCEClusterTaskOp(taskBuilder, ctx, loc, 1, 0, 1, activation, weights,
+                                                               weightTable, convOutput, mpeEngine);
+                            markCompute(conv, iteration);
+                            addVariant(taskBuilder, conv);
+                        });
+                if (ic == 0) {
+                    partialSums[n] = convOutput;
+                    partialSumsReady[n] = convReady;
+                    continue;
+                }
+                auto addOutput = mlir::memref::AllocOp::create(builder, loc, actType);
+                auto addReady = createAsyncTask(
+                        config::ExecutorKind::DPU, {partialSumsReady[n], convReady}, [&](mlir::OpBuilder& taskBuilder) {
+                            auto add = createNCEClusterTaskOp(taskBuilder, ctx, loc, 1, 0, 1, partialSums[n],
+                                                              convOutput, nullptr, addOutput, mpeEngine);
+                            add.setTaskType(VPUIP::NCETaskType::ELTWISE);
+                            add.setEltwiseTypeAttr(VPU::EltwiseTypeAttr::get(ctx, VPU::EltwiseType::ADD));
+                            add.setKernelSizeAttr(nullptr);
+                            add.setKernelStridesAttr(nullptr);
+                            markCompute(add, iteration);
+                            addVariant(taskBuilder, add);
+                        });
+                partialSums[n] = addOutput;
+                partialSumsReady[n] = addReady;
+            }
+        }
+        for (size_t n = 0; n < convsPerDequant; ++n) {
+            auto output = mlir::memref::AllocOp::create(builder, loc, outputType);
+            createAsyncDma(partialSums[n], output, {partialSumsReady[n]});
+        }
+    }
+    mlir::func::ReturnOp::create(builder, loc);
+    return module;
+}
+
+void checkICInnerVfPattern(mlir::ModuleOp module, size_t computesPerIteration, bool expectedMatch) {
+    ASSERT_TRUE(mlir::succeeded(module.verify()));
+    auto func = module.lookupSymbol<mlir::func::FuncOp>("main");
+    ASSERT_TRUE(func);
+    AliasesInfo aliasInfo{func};
+    AsyncDepsInfo depsInfo{func};
+    auto regions = getComputeRegionsFromAsyncExec(aliasInfo, depsInfo);
+    size_t vfRegions = 0;
+    for (const auto& region : regions) {
+        if (region.getLoopType() != LoopType::VF) {
+            continue;
+        }
+        ++vfRegions;
+        EXPECT_EQ(region.vfLoopIndex, 0u);
+        ASSERT_EQ(region.schedulingLoop->loopBodies.size(), 2u);
+        for (const auto& body : region.schedulingLoop->loopBodies) {
+            EXPECT_EQ(llvm::count_if(body,
+                                     [](const auto& op) {
+                                         return op.allocationType == AllocationType::COMPUTE;
+                                     }),
+                      computesPerIteration);
+            for (const auto& op : body) {
+                auto execOp = depsInfo.getExecuteOpAtIndex(op.opIdx);
+                for (auto nce : execOp.getBody()->getOps<VPUIP::NCEClusterTaskOp>()) {
+                    if (nce.getTaskType() == VPUIP::NCETaskType::ELTWISE) {
+                        ASSERT_EQ(op.inBuffers.size(), 2u);
+                        ASSERT_EQ(op.outBuffers.size(), 1u);
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(region.isICInnerVFRegion, expectedMatch);
+    }
+    ASSERT_EQ(vfRegions, 1u) << "The matcher must run on a VF region, even for rejected patterns";
+}
+
+void checkICInnerVfDefaultOffScheduling(mlir::ModuleOp module, config::Platform platform, size_t expectedVfRegions,
+                                        size_t expectedScheduledVfRegions) {
+    ASSERT_TRUE(mlir::succeeded(module.verify()));
+    auto func = module.lookupSymbol<mlir::func::FuncOp>("main");
+    ASSERT_TRUE(func);
+    auto aliasesInfo = AliasesInfoMemType<VPU::MemoryKind::CMX_NN>{func};
+    AsyncDepsInfo depsInfo{func};
+    auto regions = getComputeRegionsFromAsyncExec(aliasesInfo, depsInfo);
+    const auto vfRegions = llvm::count_if(regions, [](const auto& region) {
+        return region.getLoopType() == LoopType::VF;
+    });
+    ASSERT_EQ(vfRegions, expectedVfRegions);
+
+    constexpr AddressType memorySize = 2 * 1024 * 1024;
+    auto schedules =
+            VPU::generateLoopSchedules(regions, memorySize, /*enableVfUndefinedScheduler=*/false, Logger::global());
+    ASSERT_EQ(schedules.scheduleResults.size(), expectedScheduledVfRegions);
+
+    auto liveRanges = MemLiveRangeInfoMemType<VPU::MemoryKind::CMX_NN>{func, aliasesInfo};
+    const uint64_t alignment = DEFAULT_CMX_ALIGNMENT;
+    LinearScan<mlir::Value, LinearScanHandler> scan(memorySize, {}, alignment);
+    auto costModel = VPU::CostModelConfig::createCostModel(module.getContext());
+    FeasibleMemoryScheduler scheduler(VPU::MemoryKind::CMX_NN, VPU::MemoryKind::DDR, liveRanges, depsInfo,
+                                      Logger::global(), scan, config::getArch(platform),
+                                      VPU::getVPUDeviceType(platform), costModel, /*nceClusterCount=*/1, /*dmaCount=*/2,
+                                      /*enableScheduleStatistics=*/false, /*optimizeFragmentation=*/false,
+                                      /*activelySpillForPrefetching=*/false, std::move(schedules), std::move(regions));
+    ASSERT_NO_THROW(scheduler.generateSchedule());
+    const FeasibleMemorySchedulerTest schedulerTest(scheduler);
+    EXPECT_EQ(schedulerTest.getScheduledLoopRegionSize(), expectedScheduledVfRegions);
+}
+
+mlir::OwningOpRef<mlir::ModuleOp> createDecoderVfModule(mlir::MLIRContext* ctx, config::Platform platform,
+                                                        int64_t groupSize = 64, unsigned storageWidth = 2,
+                                                        size_t numShaves = 1, bool reduction = false,
+                                                        size_t reductionIterations = 3) {
+    auto loc = mlir::UnknownLoc::get(ctx);
+    auto module = mlir::ModuleOp::create(loc);
+    module->setAttr(config::PlatformAttr::name, config::PlatformAttr::get(ctx, platform));
+    auto builder = mlir::OpBuilder::atBlockBegin(module.getBody());
+    const auto cmx = IndexedSymbolAttr::get(ctx, stringifyEnum(VPU::MemoryKind::CMX_NN), 0);
+    const auto ddr = IndexedSymbolAttr::get(ctx, stringifyEnum(VPU::MemoryKind::DDR), 0);
+    const auto f16 = builder.getF16Type();
+    const auto activationType = getMemRefType({1, 1, 1, groupSize}, f16, DimsOrder::NHWC, cmx);
+    const auto partialType = getMemRefType({1, 32, 1, 1}, f16, DimsOrder::NHWC, cmx);
+    const auto scaleType = getMemRefType({1, 32, 1, 1}, builder.getF32Type(), DimsOrder::NCHW, cmx);
+    const auto zeroPointType = getMemRefType({1, 32, 1, 1}, builder.getIntegerType(2, false), DimsOrder::NCHW, cmx);
+    const SmallVector<double> quantiles(size_t{1} << storageWidth, 0.0);
+    const auto quantileType = mlir::quant::QuantileType::get(ctx, builder.getIntegerType(storageWidth, false), f16,
+                                                             quantiles, 0, quantiles.size() - 1);
+    const auto weightsElementType =
+            mlir::quant::UniformQuantizedType::get(0, quantileType, f16, 1.0, 0, 0, quantiles.size() - 1);
+    const auto weightsType = getMemRefType({1, 32, groupSize, 1, 1}, weightsElementType, DimsOrder::GOYXI, cmx);
+    const auto weightTableType = getMemRefType({32, 1, 1, 4}, builder.getIntegerType(32, true), DimsOrder::OIYX, cmx);
+    const auto outputType = getMemRefType({1, 32, 1, 1}, f16, DimsOrder::NHWC, ddr);
+    const SmallVector<mlir::Type> kernelTypes{partialType, activationType, scaleType, zeroPointType, partialType};
+    auto kernel =
+            VPUIP::createBuiltInFunction(module, "builtin_GroupQuantCorrection", kernelTypes, "group_quant_correction",
+                                         "group_quant_correction.cpp", "group_quant_correction", Logger::global());
+    const SmallVector<mlir::Type> cmxTypes{activationType, weightsType, weightTableType, scaleType, zeroPointType};
+    SmallVector<mlir::Type> inputTypes;
+    for (auto type : cmxTypes) {
+        inputTypes.push_back(mlir::cast<NDTypeInterface>(type).changeMemSpace(ddr));
+    }
+    auto func = mlir::func::FuncOp::create(builder, loc, "main", builder.getFunctionType(inputTypes, {}));
+    builder.setInsertionPointToStart(func.addEntryBlock());
+    const auto createAsyncTask = [&](config::ExecutorKind executor, mlir::ValueRange dependencies, auto createTask) {
+        auto exec = mlir::async::ExecuteOp::create(
+                builder, loc, mlir::TypeRange{}, dependencies, mlir::ValueRange{},
+                [&](mlir::OpBuilder& taskBuilder, mlir::Location taskLoc, mlir::ValueRange) {
+                    createTask(taskBuilder);
+                    mlir::async::YieldOp::create(taskBuilder, taskLoc, mlir::ValueRange{});
+                });
+        VPUIP::VPUIPDialect::setExecutor(exec, IndexedSymbolAttr::get(ctx, stringifyEnum(executor)));
+        exec->setAttr(cycleCostAttrName, builder.getI64IntegerAttr(1000));
+        return exec.getToken();
+    };
+    const auto createAsyncDma = [&](mlir::Value input, mlir::Value output, mlir::ValueRange dependencies) {
+        return createAsyncTask(config::ExecutorKind::DMA_NN, dependencies, [&](mlir::OpBuilder& taskBuilder) {
+            VPUIP::NNDMAOp::create(taskBuilder, loc, input, output);
+        });
+    };
+    SmallVector<mlir::Value> inputs;
+    SmallVector<mlir::Value> ready;
+    for (auto [index, type] : llvm::enumerate(cmxTypes)) {
+        auto buffer = mlir::memref::AllocOp::create(builder, loc, mlir::cast<mlir::MemRefType>(type));
+        inputs.push_back(buffer);
+        ready.push_back(createAsyncDma(func.getArgument(index), buffer, {}));
+    }
+    const auto markCompute = [&](mlir::Operation* op, size_t iteration) {
+        op->setAttr(VF_LOOP_INDEX_ATTR_NAME, builder.getI64IntegerAttr(0));
+        op->setAttr(VF_LOOP_TILE_INDEX_ATTR_NAME, builder.getI64IntegerAttr(iteration));
+    };
+    mlir::Value accumulator;
+    mlir::Value accumulatorReady;
+    const size_t iterations = reduction ? reductionIterations : 2;
+    for (size_t iteration = 0; iteration < iterations; ++iteration) {
+        auto partial = mlir::memref::AllocOp::create(builder, loc, partialType);
+        auto convReady = createAsyncTask(
+                config::ExecutorKind::DPU, {ready[0], ready[1], ready[2]}, [&](mlir::OpBuilder& taskBuilder) {
+                    auto convInput =
+                            VPUIP::ShapeCastOp::create(taskBuilder, loc, inputs[0],
+                                                       getIntArrayAttr(ctx, SmallVector<int64_t>{1, groupSize, 1, 1}));
+                    auto conv = createNCEClusterTaskOp(taskBuilder, ctx, loc, 1, 0, 1, convInput, inputs[1], inputs[2],
+                                                       partial, createMPEEngineAttr(ctx, platform));
+                    markCompute(conv, iteration);
+                    taskBuilder.setInsertionPointToStart(&conv.getVariants().front());
+                    createDPUTaskOp(taskBuilder, {0, 0, 0}, {0, 0, 31});
+                    taskBuilder.setInsertionPointAfter(conv);
+                });
+        auto corrected = mlir::memref::AllocOp::create(builder, loc, partialType);
+        SmallVector<mlir::Value> correctionDependencies{convReady, ready[3], ready[4]};
+        if (accumulatorReady) {
+            correctionDependencies.push_back(accumulatorReady);
+        }
+        const size_t inputsPerSlice = accumulator ? 5 : 4;
+        auto correctionReady = createAsyncTask(
+                config::ExecutorKind::SHAVE_ACT, correctionDependencies, [&](mlir::OpBuilder& taskBuilder) {
+                    SmallVector<mlir::Value> kernelInputs;
+                    SmallVector<mlir::Value> kernelOutputs;
+                    const auto channelsPerShave = 32 / checked_cast<int64_t>(numShaves);
+                    for (size_t shave = 0; shave < numShaves; ++shave) {
+                        const SmallVector<int64_t> offsets{0, checked_cast<int64_t>(shave) * channelsPerShave, 0, 0};
+                        const SmallVector<int64_t> sizes{1, channelsPerShave, 1, 1};
+                        const auto slice = [&](mlir::Value value) -> mlir::Value {
+                            return VPUIP::SubViewOp::create(taskBuilder, loc, value, offsets, sizes);
+                        };
+                        kernelInputs.append({slice(partial), inputs[0], slice(inputs[3]), slice(inputs[4])});
+                        if (accumulator) {
+                            kernelInputs.push_back(slice(accumulator));
+                        }
+                        kernelOutputs.push_back(slice(corrected));
+                    }
+                    auto correction = VPUIP::SwKernelOp::create(taskBuilder, loc, kernelInputs, kernelOutputs, kernel,
+                                                                taskBuilder.getI64IntegerAttr(0));
+                    auto& block = correction.getBody().emplaceBlock();
+                    for (auto value : kernelInputs) {
+                        block.addArgument(value.getType(), loc);
+                    }
+                    for (auto value : kernelOutputs) {
+                        block.addArgument(value.getType(), loc);
+                    }
+                    auto runBuilder = mlir::OpBuilder::atBlockBegin(&block);
+                    for (size_t shave = 0; shave < numShaves; ++shave) {
+                        SmallVector<mlir::Value> operands;
+                        for (size_t input = 0; input < inputsPerSlice; ++input) {
+                            operands.push_back(block.getArgument(shave * inputsPerSlice + input));
+                        }
+                        operands.push_back(block.getArgument(numShaves * inputsPerSlice + shave));
+                        VPUIP::SwKernelRun::create(runBuilder, loc, operands, nullptr);
+                    }
+                    markCompute(correction, iteration);
+                });
+        if (reduction) {
+            accumulator = corrected;
+            accumulatorReady = correctionReady;
+        }
+        if (!reduction || iteration + 1 == iterations) {
+            auto output = mlir::memref::AllocOp::create(builder, loc, outputType);
+            createAsyncDma(corrected, output, {correctionReady});
+        }
+    }
+    mlir::func::ReturnOp::create(builder, loc);
+    return module;
+}
+
+void replaceCorrectionInputWithUnrelatedBuffer(VPUIP::SwKernelOp correction, size_t inputIndex) {
+    auto builder = mlir::OpBuilder(correction->getParentOfType<mlir::async::ExecuteOp>());
+    auto input = correction.getInputs()[inputIndex];
+    auto unrelated =
+            mlir::memref::AllocOp::create(builder, correction.getLoc(), mlir::cast<mlir::MemRefType>(input.getType()));
+    correction.getInputsMutable().slice(inputIndex, 1).assign(unrelated.getResult());
+}
+
+void checkDecoderVfPattern(mlir::ModuleOp module, bool expectedMatch) {
+    ASSERT_TRUE(mlir::succeeded(mlir::verify(module.getOperation())));
+    auto func = module.lookupSymbol<mlir::func::FuncOp>("main");
+    ASSERT_TRUE(func);
+    AliasesInfo aliasesInfo{func};
+    AsyncDepsInfo depsInfo{func};
+    auto regions = getComputeRegionsFromAsyncExec(aliasesInfo, depsInfo);
+    size_t vfRegions = 0;
+    for (const auto& region : regions) {
+        if (region.getLoopType() != LoopType::VF) {
+            continue;
+        }
+        ++vfRegions;
+        ASSERT_EQ(region.schedulingLoop->loopBodies.size(), 2u);
+        for (const auto& body : region.schedulingLoop->loopBodies) {
+            EXPECT_EQ(llvm::count_if(body,
+                                     [](const auto& info) {
+                                         return info.allocationType == AllocationType::COMPUTE;
+                                     }),
+                      2);
+        }
+        EXPECT_FALSE(region.isICInnerVFRegion);
+        EXPECT_EQ(region.isDecoderVFRegion, expectedMatch);
+    }
+    ASSERT_EQ(vfRegions, 1u);
+}
 
 // Helper to create a VF model where each iteration contains multiple COMPUTE ops and can contain multiple vf regions
 mlir::OwningOpRef<mlir::ModuleOp> createMultiRegionMultiComputeVfModule(mlir::MLIRContext* ctx, int numTilesC,
@@ -435,10 +802,10 @@ mlir::OwningOpRef<mlir::ModuleOp> createVfWithCmxToCmxDmaChainModule(mlir::MLIRC
 
 // Helper to create a minimal VF model where iterations have the same number of COMPUTE ops
 // and the same deduplicated in/out counts, but different in/out equality topology:
-//   - Tile 0 compute0: in=[A], out=[B] (non in-place)
-//   - Tile 1 compute0: in=[X], out=[X] (in-place)
-// Both tiles still carry two VF-tagged COMPUTE ops, so the only differentiator is topology.
-mlir::OwningOpRef<mlir::ModuleOp> createVfTopologyMismatchModule(mlir::MLIRContext* ctx, config::Platform) {
+//   - Tile 0 compute0 (NCE): in=[A], out=[B] (non in-place)
+//   - Tile 1 compute0 (NCE): in=[X], out=[X] (in-place)
+// Both tiles carry two VF-tagged NCE COMPUTE ops, so the only differentiator is topology.
+mlir::OwningOpRef<mlir::ModuleOp> createVfTopologyMismatchModule(mlir::MLIRContext* ctx, config::Platform platform) {
     auto loc = mlir::UnknownLoc::get(ctx);
     auto module = mlir::ModuleOp::create(loc);
     auto builder = mlir::OpBuilder(module.getBody(), module.getBody()->begin());
@@ -450,10 +817,13 @@ mlir::OwningOpRef<mlir::ModuleOp> createVfTopologyMismatchModule(mlir::MLIRConte
 
     const int64_t inputSizeH = 32;
     const int64_t inputSizeW = 16;
-    const int64_t inputChannels = 8;
-    const int64_t outputChannels = 8;
+    const int64_t inputChannels = 32;
+    const int64_t outputChannels = 32;
     const int64_t numTilesC = 2;
     const int64_t tileC = outputChannels / numTilesC;
+    const int64_t kernelSize = 1;
+    const int64_t stride = 1;
+    const int64_t padding = 0;
 
     auto inputTypeDDR = vpux::getMemRefType({1, inputChannels, inputSizeH, inputSizeW}, f16Type, orderNHWC, ddrSpace);
     auto outputTypeDDR = vpux::getMemRefType({1, outputChannels, inputSizeH, inputSizeW}, f16Type, orderNHWC, ddrSpace);
@@ -475,6 +845,28 @@ mlir::OwningOpRef<mlir::ModuleOp> createVfTopologyMismatchModule(mlir::MLIRConte
     auto prologueDDR = mlir::memref::AllocOp::create(builder, loc, inputTypeDDR);
     auto copyInToDDR = VPUIP::NNDMAOp::create(builder, loc, inputArg, prologueDDR.getResult());
 
+    // Weights and weight tables shared by all tiles (one pair per compute op), so they are global-shared.
+    const Shape weightsShape = {tileC, tileC, kernelSize, kernelSize};
+    auto sharedWeights0 = createWeights(builder, loc, f16Type, weightsShape, ddrSpace, cmxSpace);
+    auto sharedWeightsTable0 = createWeightsTable(builder, loc, tileC, ddrSpace, cmxSpace);
+    auto sharedWeights1 = createWeights(builder, loc, f16Type, weightsShape, ddrSpace, cmxSpace);
+    auto sharedWeightsTable1 = createWeightsTable(builder, loc, tileC, ddrSpace, cmxSpace);
+
+    auto mpeEngineAttr = createMPEEngineAttr(ctx, platform);
+
+    // Creates an NCE COMPUTE op tagged with the VF loop attributes of tile `tile`.
+    const auto createTaggedNce = [&](mlir::Value input, mlir::Value weights, mlir::Value weightsTable,
+                                     mlir::Value output, int64_t tile) {
+        auto nce = createNCEClusterTaskOp(builder, ctx, loc, kernelSize, padding, stride, input, weights, weightsTable,
+                                          output, mpeEngineAttr);
+        nce->setAttr(VF_LOOP_INDEX_ATTR_NAME, builder.getI64IntegerAttr(0));
+        nce->setAttr(VF_LOOP_TILE_INDEX_ATTR_NAME, builder.getI64IntegerAttr(tile));
+        builder.setInsertionPointToStart(&nce.getVariants().front());
+        createDPUTaskOp(builder, {0, 0, 0}, {1, tileC, inputSizeH});
+        builder.setInsertionPointAfter(nce);
+        return nce;
+    };
+
     for (int64_t c = 0; c < numTilesC; ++c) {
         auto tileDDRSubViewIn = vpux::VPUIP::SubViewOp::create(
                 builder, loc, copyInToDDR.getOutput(), mlir::ArrayRef<int64_t>{0, c * tileC, 0, 0},
@@ -482,24 +874,21 @@ mlir::OwningOpRef<mlir::ModuleOp> createVfTopologyMismatchModule(mlir::MLIRConte
         auto inputTileCMX = mlir::memref::AllocOp::create(builder, loc, tileTypeCMX);
         auto ddr2cmx = VPUIP::NNDMAOp::create(builder, loc, tileDDRSubViewIn.getResult(), inputTileCMX.getResult());
 
-        // Compute op #0 (CMX->CMX DMA) with topology mismatch across tiles.
+        // Compute op #0 (NCE) with topology mismatch across tiles.
         mlir::Value compute0Out;
         if (c == 0) {
             auto nonInPlaceOut = mlir::memref::AllocOp::create(builder, loc, tileTypeCMX);
             compute0Out = nonInPlaceOut.getResult();
         } else {
-            // In-place variant on tile 1: src and dst are the same value.
+            // In-place variant on tile 1: input and output are the same value.
             compute0Out = ddr2cmx.getOutput();
         }
-        auto compute0 = VPUIP::NNDMAOp::create(builder, loc, ddr2cmx.getOutput(), compute0Out);
-        compute0->setAttr(VF_LOOP_INDEX_ATTR_NAME, builder.getI64IntegerAttr(0));
-        compute0->setAttr(VF_LOOP_TILE_INDEX_ATTR_NAME, builder.getI64IntegerAttr(c));
+        auto compute0 = createTaggedNce(ddr2cmx.getOutput(), sharedWeights0, sharedWeightsTable0, compute0Out, c);
 
-        // Compute op #1 (CMX->CMX DMA), same shape for both iterations.
+        // Compute op #1 (NCE), same shape for both iterations.
         auto tileOutCMX = mlir::memref::AllocOp::create(builder, loc, tileTypeCMX);
-        auto compute1 = VPUIP::NNDMAOp::create(builder, loc, compute0.getOutput(), tileOutCMX.getResult());
-        compute1->setAttr(VF_LOOP_INDEX_ATTR_NAME, builder.getI64IntegerAttr(0));
-        compute1->setAttr(VF_LOOP_TILE_INDEX_ATTR_NAME, builder.getI64IntegerAttr(c));
+        auto compute1 =
+                createTaggedNce(compute0.getOutput(), sharedWeights1, sharedWeightsTable1, tileOutCMX.getResult(), c);
 
         auto tileDDRSubView = vpux::VPUIP::SubViewOp::create(builder, loc, intermediateOutputDDR.getResult(),
                                                              mlir::ArrayRef<int64_t>{0, c * tileC, 0, 0},
@@ -638,6 +1027,7 @@ TEST_P(MLIR_SchedulerVFLoopCreationTest, MultiRegionMultiComputeVf) {
             continue;
         }
         const size_t expectedIters = tilesC;
+        EXPECT_EQ(region.vfLoopIndex, vfLoopIdx);
         EXPECT_EQ(region.schedulingLoop->loopBodies.size(), expectedIters)
                 << "VF loop " << vfLoopIdx << ": N iterations expected (DATA_OUT absorbed in last)";
         for (const auto& iteration : region.schedulingLoop->loopBodies) {
@@ -714,19 +1104,26 @@ TEST_P(MLIR_SchedulerVFLoopCreationTest, TopologyMismatchAcrossIterationsSkipsVf
     auto regions = vpux::getComputeRegionsFromAsyncExec(aliasInfo, depsInfo);
     printComputeRegions(regions, Logger::global());
 
+    // The iterations are not merged: each stays its own single-iteration VF region with both compute ops.
     size_t numVfLoops = 0;
     for (const auto& region : regions) {
-        if (region.getLoopType() == LoopType::VF) {
-            ++numVfLoops;
+        if (region.getLoopType() != LoopType::VF) {
+            continue;
         }
+        ++numVfLoops;
+        ASSERT_EQ(region.schedulingLoop->loopBodies.size(), 1u)
+                << "Topology mismatch (in-place vs non in-place) must keep iterations in separate regions";
+        const auto numCompute = llvm::count_if(region.schedulingLoop->loopBodies.front(), [](const auto& info) {
+            return info.allocationType == AllocationType::COMPUTE;
+        });
+        EXPECT_EQ(numCompute, 2);
     }
-
-    EXPECT_EQ(numVfLoops, 0u) << "Topology mismatch (in-place vs non in-place) must prevent VF merge";
+    EXPECT_EQ(numVfLoops, 2u) << "Each tile must form its own single-iteration VF region";
 }
 
 TEST_P(MLIR_SchedulerVFLoopCreationTest, VfMinimumThreshold_TwoIterationsFormLoop) {
     /*
-    VF loops require only MIN_VF_LOOP_OPS=2 matching iterations (vs MIN_TILING_LOOP_OPS=5 for Tiling)
+    VF loops require only MIN_VF_LOOP_OPS matching iterations (2 are used here) (vs MIN_TILING_LOOP_OPS=5 for Tiling)
     and a min of MIN_VF_LOOP_BODY_COMPUTE_OPS=2 compute ops per iteration to be formed.
     This test creates a model with 2 chained VF regions, each with 2 C-tiles and 2 chained compute ops
     per iteration (numMinChainedOps=2), satisfying the MIN_VF_LOOP_BODY_COMPUTE_OPS threshold:
@@ -736,7 +1133,7 @@ TEST_P(MLIR_SchedulerVFLoopCreationTest, VfMinimumThreshold_TwoIterationsFormLoo
                       -> VF loop of 2 iterations
 
     This verifies that VF loop creation succeeds at the minimum threshold of both
-    MIN_VF_LOOP_OPS=2 iterations and MIN_VF_LOOP_BODY_COMPUTE_OPS=2 compute ops per iteration.
+    2 iterations (>= MIN_VF_LOOP_OPS) and MIN_VF_LOOP_BODY_COMPUTE_OPS=2 compute ops per iteration.
     A boundary that would fail for Tiling (which requires MIN_TILING_LOOP_OPS=5),
     and would also fail if each iteration had fewer than MIN_VF_LOOP_BODY_COMPUTE_OPS compute ops.
 
@@ -781,15 +1178,15 @@ TEST_P(MLIR_SchedulerVFLoopCreationTest, VfMinimumThreshold_TwoIterationsFormLoo
     for (const auto& region : regions) {
         if (region.getLoopType() == LoopType::VF) {
             ++numVfLoops;
-            if (region.schedulingLoop->loopBodies.size() == MIN_VF_LOOP_OPS) {
+            if (region.schedulingLoop->loopBodies.size() == static_cast<size_t>(tilesC)) {
                 foundLoopWithMinIterations = true;
             }
         }
     }
 
-    // Region 0 should form a VF loop of exactly MIN_VF_LOOP_OPS iterations (the minimum threshold)
-    EXPECT_TRUE(foundLoopWithMinIterations)
-            << "Expected at least one VF loop with exactly " << MIN_VF_LOOP_OPS << " iterations (minimum VF threshold)";
+    // Region 0 should form a VF loop of exactly tilesC iterations; tilesC must satisfy the minimum threshold
+    static_assert(2 >= MIN_VF_LOOP_OPS, "test uses 2 tiles, which must satisfy MIN_VF_LOOP_OPS");
+    EXPECT_TRUE(foundLoopWithMinIterations) << "Expected at least one VF loop with exactly " << tilesC << " iterations";
     EXPECT_GE(numVfLoops, 1) << "Expected at least one VF loop";
 
     // Verify all VF iterations contain a DPU COMPUTE op
@@ -988,6 +1385,166 @@ TEST_P(MLIR_SchedulerVFLoopCreationTest, VfRegionWithCmxToCmxDma) {
     }
 
     EXPECT_EQ(numVfLoops, 1u) << "Expected exactly one VF loop from the DMA/DPU chain pattern";
+}
+
+// Check IC-inner recognition for different IC counts and convolution fanouts.
+// Each graph must form one VF region with two iterations and the expected compute count.
+TEST_P(MLIR_SchedulerVFLoopCreationTest, ICInnerPatternMatchesDequantConvAddReductions) {
+    for (const auto& [numIC, convsPerDequant] : {std::pair<size_t, size_t>{1, 2}, {2, 1}, {2, 2}, {3, 2}, {4, 16}}) {
+        auto module = createICInnerVfModule(getCtx(), GetParam(), numIC, convsPerDequant);
+        ASSERT_TRUE(module);
+        const auto computeCount = numIC + numIC * convsPerDequant + (numIC - 1) * convsPerDequant;
+        checkICInnerVfPattern(*module, computeCount, true);
+    }
+}
+
+// With enableVfUndefinedScheduler=false, a matching two-IC graph must still
+// generate one VF region and replay its schedule through FeasibleMemoryScheduler.
+TEST_P(MLIR_SchedulerVFLoopCreationTest, ICInnerDefaultOffGeneratesAndReplaysSchedule) {
+    auto module = createICInnerVfModule(getCtx(), GetParam(), /*numIC=*/2, /*convsPerDequant=*/2);
+    ASSERT_TRUE(module);
+    checkICInnerVfDefaultOffScheduling(*module, GetParam(), /*expectedVfRegions=*/1, /*expectedScheduledVfRegions=*/1);
+}
+
+// Check double-buffering approval for an IC-inner iteration with two SHAVEs and six DPUs.
+// Allow only the separate-DPU/SHAVE double-buffering recipe, so a fallback cannot hide failure.
+TEST_P(MLIR_SchedulerVFLoopCreationTest, ICInnerMultiComputeApprovesSeparateDpuShvDoubleBuffering) {
+    auto module = createICInnerVfModule(getCtx(), GetParam(), /*numIC=*/2, /*convsPerDequant=*/2);
+    ASSERT_TRUE(module);
+    ASSERT_TRUE(mlir::succeeded(module->verify()));
+    auto func = module->lookupSymbol<mlir::func::FuncOp>("main");
+    ASSERT_TRUE(func);
+    AliasesInfo aliasesInfo{func};
+    AsyncDepsInfo depsInfo{func};
+    auto regions = getComputeRegionsFromAsyncExec(aliasesInfo, depsInfo);
+    const auto region = llvm::find_if(regions, [](const auto& candidate) {
+        return candidate.getLoopType() == LoopType::VF;
+    });
+    ASSERT_NE(region, regions.end());
+    ASSERT_TRUE(region->isICInnerVFRegion);
+    ASSERT_EQ(region->schedulingLoop->loopBodies.size(), 2u);
+    const auto& body = region->schedulingLoop->loopBodies.front();
+    const auto countCompute = [&](config::ExecutorKind kind) {
+        return llvm::count_if(body, [&](const auto& op) {
+            return op.allocationType == AllocationType::COMPUTE && op.queueType.type == kind;
+        });
+    };
+    ASSERT_EQ(countCompute(config::ExecutorKind::SHAVE_ACT), 2);
+    ASSERT_EQ(countCompute(config::ExecutorKind::DPU), 6);
+    EXPECT_TRUE(isScheduleApprovedForDpuAndShvDoubleBuffering(*region));
+
+    const SmallVector<VPU::VfStrategyRecipe> forcedStrategies{
+            {VPU::VFScenario::VF_PIPELINING, VfSchedStrategyDescriptor::IntraIterFetch::DISABLED,
+             VfSchedStrategyDescriptor::LastComputeOverlapWithNextIterInputs::DISABLED,
+             VfSchedStrategyDescriptor::SeparateDpuAndShvDoubleBuffering::ENABLED}};
+    VPU::UndefinedVF scenario;
+    const auto result = scenario.getScheduleStrategy(*region, /*memorySize=*/2 * 1024 * 1024, forcedStrategies);
+    ASSERT_FALSE(result.empty());
+    EXPECT_EQ(result.schedule.size(), 2u);
+}
+
+// Append a nonmatching MULTIPLY-based VF after the matching ADD-based IC-inner VF.
+// With enableVfUndefinedScheduler=false, expect two VF regions but only one (ADD-based) generated
+// and replayed loop schedule.
+TEST_P(MLIR_SchedulerVFLoopCreationTest, ICInnerDefaultOffSkipsFollowingNonmatchingVfRegion) {
+    auto module = createICInnerVfModule(getCtx(), GetParam(), /*numIC=*/2, /*convsPerDequant=*/2);
+    ASSERT_TRUE(module);
+    auto func = module->lookupSymbol<mlir::func::FuncOp>("main");
+    ASSERT_TRUE(func);
+    SmallVector<mlir::Operation*> originalOps;
+    for (auto& op : func.getBody().front().without_terminator()) {
+        originalOps.push_back(&op);
+    }
+    auto builder = mlir::OpBuilder::atBlockTerminator(&func.getBody().front());
+    mlir::IRMapping mapping;
+    // Clone the IC inner pattern but replace add with multiply
+    // So the cloned pattern won't be scheduled as a VF loop for the IC inner pattern
+    for (auto* op : originalOps) {
+        auto* clone = builder.clone(*op, mapping);
+        clone->walk([&](mlir::Operation* innerOp) {
+            if (innerOp->hasAttr(VF_LOOP_INDEX_ATTR_NAME)) {
+                innerOp->setAttr(VF_LOOP_INDEX_ATTR_NAME, builder.getI64IntegerAttr(1));
+            }
+            if (auto nce = mlir::dyn_cast<VPUIP::NCEClusterTaskOp>(innerOp)) {
+                if (nce.getTaskType() == VPUIP::NCETaskType::ELTWISE) {
+                    nce.setEltwiseTypeAttr(VPU::EltwiseTypeAttr::get(getCtx(), VPU::EltwiseType::MULTIPLY));
+                }
+            }
+        });
+    }
+    checkICInnerVfDefaultOffScheduling(*module, GetParam(), /*expectedVfRegions=*/2, /*expectedScheduledVfRegions=*/1);
+}
+
+TEST_P(MLIR_SchedulerVFLoopCreationTest, DecoderPatternMatchesU2Group64) {
+    for (size_t numShaves : {1u, 2u}) {
+        auto module = createDecoderVfModule(getCtx(), GetParam(), 64, 2, numShaves);
+        ASSERT_TRUE(module);
+        checkDecoderVfPattern(*module, true);
+    }
+}
+
+TEST_P(MLIR_SchedulerVFLoopCreationTest, DecoderPatternRejectsUnsupportedWeights) {
+    for (const auto& [groupSize, storageWidth] : {std::pair<int64_t, unsigned>{32, 2}, {64, 4}}) {
+        auto module = createDecoderVfModule(getCtx(), GetParam(), groupSize, storageWidth);
+        ASSERT_TRUE(module);
+        checkDecoderVfPattern(*module, false);
+    }
+}
+
+TEST_P(MLIR_SchedulerVFLoopCreationTest, DecoderDefaultOffGeneratesAndReplaysSchedule) {
+    for (size_t numShaves : {1u, 2u}) {
+        auto module = createDecoderVfModule(getCtx(), GetParam(), 64, 2, numShaves);
+        ASSERT_TRUE(module);
+        checkICInnerVfDefaultOffScheduling(*module, GetParam(), /*expectedVfRegions=*/1,
+                                           /*expectedScheduledVfRegions=*/1);
+    }
+}
+
+TEST_P(MLIR_SchedulerVFLoopCreationTest, DecoderPatternRejectsUnrelatedPartial) {
+    auto module = createDecoderVfModule(getCtx(), GetParam(), 64, 2, 2);
+    ASSERT_TRUE(module);
+    module->walk([&](VPUIP::SwKernelOp correction) {
+        replaceCorrectionInputWithUnrelatedBuffer(correction, 0);
+    });
+    checkDecoderVfPattern(*module, false);
+}
+
+TEST_P(MLIR_SchedulerVFLoopCreationTest, DecoderPatternRejectsNonmatchingIteration) {
+    auto module = createDecoderVfModule(getCtx(), GetParam());
+    ASSERT_TRUE(module);
+    module->walk([&](VPUIP::SwKernelOp correction) {
+        if (correction->getAttrOfType<mlir::IntegerAttr>(VF_LOOP_TILE_INDEX_ATTR_NAME).getInt() != 1) {
+            return;
+        }
+        replaceCorrectionInputWithUnrelatedBuffer(correction, 0);
+    });
+    checkDecoderVfPattern(*module, false);
+    checkICInnerVfDefaultOffScheduling(*module, GetParam(), /*expectedVfRegions=*/1, /*expectedScheduledVfRegions=*/0);
+}
+
+TEST_P(MLIR_SchedulerVFLoopCreationTest, DecoderDefaultOffSkipsFollowingNonmatchingVfRegion) {
+    auto module = createDecoderVfModule(getCtx(), GetParam());
+    ASSERT_TRUE(module);
+    auto func = module->lookupSymbol<mlir::func::FuncOp>("main");
+    ASSERT_TRUE(func);
+    SmallVector<mlir::Operation*> originalOps;
+    for (auto& op : func.getBody().front().without_terminator()) {
+        originalOps.push_back(&op);
+    }
+    auto builder = mlir::OpBuilder::atBlockTerminator(&func.getBody().front());
+    mlir::IRMapping mapping;
+    for (auto* op : originalOps) {
+        auto* clone = builder.clone(*op, mapping);
+        clone->walk([&](mlir::Operation* innerOp) {
+            if (innerOp->hasAttr(VF_LOOP_INDEX_ATTR_NAME)) {
+                innerOp->setAttr(VF_LOOP_INDEX_ATTR_NAME, builder.getI64IntegerAttr(1));
+            }
+            if (auto correction = mlir::dyn_cast<VPUIP::SwKernelOp>(innerOp)) {
+                replaceCorrectionInputWithUnrelatedBuffer(correction, 0);
+            }
+        });
+    }
+    checkICInnerVfDefaultOffScheduling(*module, GetParam(), /*expectedVfRegions=*/2, /*expectedScheduledVfRegions=*/1);
 }
 
 INSTANTIATE_TEST_SUITE_P(SchedulerVFLoopCreation, MLIR_SchedulerVFLoopCreationTest,

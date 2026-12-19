@@ -671,7 +671,7 @@ bool FuseConcatView::hasCopyOpForAllInputs(VPUIP::ConcatViewOp concatViewOp, vpu
 
     auto isCopyOpWithSingleUser = [log](mlir::Operation* op) {
         if (auto copyOp = mlir::dyn_cast<VPUIP::CopyOp>(op)) {
-            if (!mlir::isa<VPUIP::SubViewOp>(copyOp.getOutputBuff().getDefiningOp())) {
+            if (!mlir::isa_and_nonnull<VPUIP::SubViewOp>(copyOp.getOutputBuff().getDefiningOp())) {
                 log.nest().nest().trace("Parent CopyOp's output buffer is not defined by a SubViewOp: '{0}'",
                                         copyOp->getLoc());
                 return false;
@@ -686,7 +686,7 @@ bool FuseConcatView::hasCopyOpForAllInputs(VPUIP::ConcatViewOp concatViewOp, vpu
                 return false;
             }
 
-            if (!mlir::isa<VPUIP::SubViewOp>(copyOp.getOutputBuff().getDefiningOp())) {
+            if (!mlir::isa_and_nonnull<VPUIP::SubViewOp>(copyOp.getOutputBuff().getDefiningOp())) {
                 log.nest().nest().trace("Parent distributed CopyOp output buffer is not defined by a SubViewOp: '{0}'",
                                         copyOp->getLoc());
                 return false;
@@ -833,6 +833,10 @@ mlir::LogicalResult FuseConcatView::fuseTwoConcatViewInputs(VPUIP::ConcatViewOp 
 
     VPUX_THROW_WHEN(match.userCopyOp == nullptr, "Cannot get DDR to DDR Copy Op after '{0}'", concatViewOp->getLoc());
     auto outCopySubView = match.userCopyOp.getOutputBuff().getDefiningOp<VPUIP::SubViewOp>();
+    if (outCopySubView == nullptr) {
+        log.nest().trace("Output Copy op '{0}' buffer is not defined by a SubViewOp", match.userCopyOp->getLoc());
+        return mlir::failure();
+    }
 
     auto nextConcatViewOp = mlir::dyn_cast<VPUIP::ConcatViewOp>(*match.userCopyOp.getOutput().getUsers().begin());
     if (nextConcatViewOp == nullptr) {
@@ -1388,13 +1392,27 @@ mlir::LogicalResult RemoveDDRToDDRCopyAfterConcatView::matchAndRewrite(VPUIP::Co
         return mlir::failure();
     }
 
-    // Check if the CopyOp copies to output
-    if (mlir::isa<mlir::BlockArgument>(targetCopyOp.getOutputBuff())) {
+    // The output buffer may be wrapped in pure view ops, e.g. the GenericReshape that FuseConcatView
+    // creates when fusing through a spatial reshape. Look through them before deciding that the Copy
+    // writes a whole buffer and is therefore redundant. Otherwise a Copy that writes into a SubView of
+    // a consumer ConcatView's buffer is erased, and because ConcatView moves no data those bytes are
+    // never written.
+    auto outputBuff = targetCopyOp.getOutputBuff();
+    while (auto* bufferDefOp = outputBuff.getDefiningOp()) {
+        if (!mlir::isa<VPUIP::GenericReshapeOp, VPUIP::PermuteCastOp, VPUIP::QuantizeCastOp, VPUIP::ShapeCastOp>(
+                    bufferDefOp)) {
+            break;
+        }
+        outputBuff = bufferDefOp->getOperand(0);
+    }
+
+    // Views can also wrap a function output buffer, whose final copy must stay.
+    if (mlir::isa<mlir::BlockArgument>(outputBuff)) {
         _log.trace("RemoveDDRToDDRCopyAfterConcatView: Cannot rewrite because it is last copy");
         return mlir::failure();
     }
 
-    VPUIP::SubViewOp outCopySubView = targetCopyOp.getOutputBuff().getDefiningOp<VPUIP::SubViewOp>();
+    VPUIP::SubViewOp outCopySubView = outputBuff.getDefiningOp<VPUIP::SubViewOp>();
     if (outCopySubView != nullptr) {
         _log.nest().trace("Cannot remove copy op with subView");
         return mlir::failure();

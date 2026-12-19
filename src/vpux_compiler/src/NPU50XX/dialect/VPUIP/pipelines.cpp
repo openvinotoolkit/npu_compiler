@@ -198,6 +198,7 @@ void vpux::VPUIP::arch50xx::buildDefaultHWPipeline(mlir::OpPassManager& pm,
             }
 
             pm.addPass(VPUIP::createDispatchedInlinerPass(log));
+            pm.addPass(mlir::createCanonicalizerPass(grc));
         }
     }
 
@@ -260,6 +261,7 @@ void vpux::VPUIP::arch50xx::buildDefaultHWPipeline(mlir::OpPassManager& pm,
             pm.addPass(IE::createRevertTileExecutorNumPass(*debatcherReorderingOptionsPtr, log));
         }
         pm.addPass(VPUIP::createDispatchedInlinerPass(log));
+        pm.addPass(mlir::createCanonicalizerPass(grc));
         pm.addPass(VPURT::createOptimizeSyncTasksPass(log));
         // In case of outlining, add final barrier after legalization in order to avoid duplication of the final barrier
         // attribute.

@@ -505,7 +505,7 @@ bool vpux::VPU::isSegmentedInputCompatible(mlir::Operation* op, mlir::DenseSet<m
     }
 
     // For NCEEltwiseOp, only support SEG IN SEG OUT
-    if (config::getArch(op) > config::ArchKind::NPU40XX && mlir::isa<VPU::NCEEltwiseOp>(op)) {
+    if (mlir::isa<VPU::NCEEltwiseOp>(op)) {
         return true;
     }
 
@@ -734,10 +734,26 @@ std::optional<VPU::DistributionInfo> inferCastedDistribution(mlir::Operation* op
 
 bool areOutputConsumersSOKCompatible(mlir::Operation* op, const VPU::DistributionInfo& distribution);
 
-// A SOC SW consumer expects the data segmented over the channel axis, so the distribution reaching
+// Checks whether the op must use SEGMENTED activation mode when assigned SOK.
+// An unassigned SW op is accepted only when SOK is compatible.
+bool isSOKSegmentedInputConsumer(mlir::Operation* op) {
+    auto clusteredOp = mlir::dyn_cast<VPU::ClusteredOpInterface>(op);
+    if (clusteredOp == nullptr) {
+        return false;
+    }
+
+    const auto strategy = clusteredOp.getMultiClusterStrategy();
+    if (!strategy.has_value()) {
+        return VPU::isSOCSegmentedSWOp(op);
+    }
+
+    return strategy.value() == VPU::MultiClusterStrategy::SplitOverKernel && VPU::isSegmentedInputCompatible(op);
+}
+
+// A SOC consumer expects the data segmented over the channel axis, so the distribution reaching
 // it - after any casts looked through on the way - must still be segmented over C.
 bool isCompatibleLeafConsumer(mlir::Operation* op, const VPU::DistributionInfo& distribution) {
-    if (!isSOCSegmentedSWOp(op)) {
+    if (!isSOKSegmentedInputConsumer(op)) {
         return false;
     }
     return VPU::isSegmentedOverC(VPU::DistributionInfo::getAttrFromClass(op->getContext(), distribution));
@@ -1301,6 +1317,17 @@ std::optional<SmallVector<int64_t>> vpux::VPU::getActivationTensorAlignment(
     if (auto gdnOp = mlir::dyn_cast<VPU::GatedDeltaNetOp>(origOp)) {
         const auto alignment = VPU::getGatedDeltaNetHeadAlignment(gdnOp, operand.get());
         return alignment.empty() ? std::nullopt : std::optional<SmallVector<int64_t>>(alignment);
+    }
+
+    if (auto dequant = mlir::dyn_cast<VPU::DynamicDequantizeOp>(origOp);
+        dequant != nullptr && dequant.getTransposeZp()) {
+        const auto dequantOutputType =
+                outputType != nullptr ? outputType : mlir::cast<vpux::NDTypeInterface>(dequant.getOutput().getType());
+        auto alignment = getOutAlignment(clusteredOp, numClusters, strategy, {}, dequantOutputType);
+        if (dequant.isTransposedZp(operand.get()) && !alignment.empty()) {
+            swapActChannelAndHeight(alignment);
+        }
+        return alignment.empty() ? std::nullopt : std::optional<SmallVector<int64_t>>(std::move(alignment));
     }
 
     auto outputTypeChan = mlir::cast<vpux::NDTypeInterface>(clusteredOp->getResult(0).getType());
@@ -3798,7 +3825,8 @@ vpux::Byte vpux::VPU::getTotalAllocSizeWithDistribution(vpux::NDTypeInterface ty
     SmallVector<Shape> perClusterShapes{};
     if (distribution.getMemoryShapes().size() == 0) {
         const auto boundedShape = getBoundedShape(type);
-        auto optionalPerClusterMemoryShapes = VPU::getPerClusterMemoryShapes(boundedShape, distribution);
+        auto optionalPerClusterMemoryShapes =
+                VPU::getPerClusterMemoryShapes(type.getContext(), boundedShape, distribution);
         VPUX_THROW_UNLESS(optionalPerClusterMemoryShapes.has_value(),
                           "Cannot get per cluster memory shapes. Shape {0}, Unsupported distribution: {1}",
                           type.getShape(), distribution);
@@ -3971,7 +3999,8 @@ bool vpux::VPU::isSegmentedLikeDistributionMode(vpux::NDTypeInterface sourceType
 
     const auto segmentedDistribution = getNonOverlappedDistributedNative(
             getBoundedShape(sourceType), VPU::DistributionMode::SEGMENTED, numTiles,
-            sourceDistribution.getNumClusters(), aligment, sourceDistribution.hasUniformDistributedSegments());
+            sourceDistribution.getNumClusters(), aligment, sourceDistribution.hasUniformDistributedSegments(),
+            sourceType.getContext());
 
     return arePerClusterMemoryShapeAndOffsetsEqual(sourceType, sourceDistribution, segmentedDistribution);
 }
@@ -4057,7 +4086,7 @@ bool VPU::arePerClusterDistributionMemoryShapeAndOffsetsEqual(vpux::NDTypeInterf
     const auto srcShape = getBoundedShape(srcType);
     const auto targetShape = getBoundedShape(targetType);
     if (sourceDistribution.getMemoryShapes().empty()) {
-        auto optionalMemoryShapes = VPU::getPerClusterMemoryShapes(srcShape, sourceDistribution);
+        auto optionalMemoryShapes = VPU::getPerClusterMemoryShapes(srcType.getContext(), srcShape, sourceDistribution);
         if (optionalMemoryShapes.has_value()) {
             sourceMemoryShapes = optionalMemoryShapes.value();
         }
@@ -4069,7 +4098,8 @@ bool VPU::arePerClusterDistributionMemoryShapeAndOffsetsEqual(vpux::NDTypeInterf
     }
 
     if (targetDistribution.getMemoryShapes().empty()) {
-        auto optionalMemoryShapes = VPU::getPerClusterMemoryShapes(targetShape, targetDistribution);
+        auto optionalMemoryShapes =
+                VPU::getPerClusterMemoryShapes(srcType.getContext(), targetShape, targetDistribution);
         if (optionalMemoryShapes.has_value()) {
             targetMemoryShapes = optionalMemoryShapes.value();
         }
@@ -4081,7 +4111,7 @@ bool VPU::arePerClusterDistributionMemoryShapeAndOffsetsEqual(vpux::NDTypeInterf
     }
 
     if (sourceDistribution.getMemoryOffsets().empty()) {
-        sourceMemoryOffsets = VPU::getPerClusterMemoryShapeOffsets(srcShape, sourceDistribution);
+        sourceMemoryOffsets = VPU::getPerClusterMemoryShapeOffsets(srcType.getContext(), srcShape, sourceDistribution);
     } else {
         sourceMemoryOffsets.reserve(sourceDistribution.getMemoryOffsets().size());
         for (auto& shape : sourceDistribution.getMemoryOffsets()) {
@@ -4090,7 +4120,8 @@ bool VPU::arePerClusterDistributionMemoryShapeAndOffsetsEqual(vpux::NDTypeInterf
     }
 
     if (targetDistribution.getMemoryOffsets().empty()) {
-        targetMemoryOffsets = VPU::getPerClusterMemoryShapeOffsets(targetShape, targetDistribution);
+        targetMemoryOffsets =
+                VPU::getPerClusterMemoryShapeOffsets(srcType.getContext(), targetShape, targetDistribution);
     } else {
         targetMemoryOffsets.reserve(targetDistribution.getMemoryOffsets().size());
         for (auto& shape : targetDistribution.getMemoryOffsets()) {
@@ -4196,7 +4227,8 @@ bool vpux::VPU::arePerClusterMemoryShapeAndOffsetsEqual(vpux::NDTypeInterface so
     SmallVector<SmallVector<int64_t>> srcMemoryOffsets{};
     auto explicitMemoryOffsets = sourceDistribution.getMemoryOffsets();
     if (explicitMemoryOffsets.empty()) {
-        srcMemoryOffsets = arrayOfArrayFromShape(VPU::getPerClusterMemoryShapeOffsets(srcShape, sourceDistribution));
+        srcMemoryOffsets = arrayOfArrayFromShape(
+                VPU::getPerClusterMemoryShapeOffsets(sourceType.getContext(), srcShape, sourceDistribution));
     } else {
         srcMemoryOffsets.append(explicitMemoryOffsets.begin(), explicitMemoryOffsets.end());
     }
@@ -4205,7 +4237,7 @@ bool vpux::VPU::arePerClusterMemoryShapeAndOffsetsEqual(vpux::NDTypeInterface so
     SmallVector<SmallVector<int64_t>> srcMemoryShapes{};
     auto explicitMemoryShapes = sourceDistribution.getMemoryShapes();
     if (explicitMemoryShapes.empty()) {
-        auto srcMemoryShapesOpt = VPU::getPerClusterMemoryShapes(srcShape, sourceDistribution);
+        auto srcMemoryShapesOpt = VPU::getPerClusterMemoryShapes(sourceType.getContext(), srcShape, sourceDistribution);
         if (!srcMemoryShapesOpt.has_value()) {
             return false;
         }

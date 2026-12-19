@@ -141,7 +141,7 @@ VPU::DistributionInfo VPU::getSWExplicitDistributionInfo(VPU::SWOpInterface swOp
     VPUX_THROW_WHEN(swOp == nullptr, "Cannot get SW DistributedTensor, is not a SW op");
     if (distributionMode != VPU::DistributionMode::OVERLAPPED) {
         return getNonOverlappedDistributedNative(shape, distributionMode, numTiles, numClusters, alignment,
-                                                 uniformDistributedSegments);
+                                                 uniformDistributedSegments, swOp->getContext());
     }
 
     if (overlapParams.hasNonnullComputeAndMemoryShapesOffsets()) {
@@ -196,15 +196,16 @@ VPU::DistributionInfo VPU::getNCEExplicitDistributionInfo(VPU::NCEOpInterface nc
     auto distributedTensor = DistributionInfo(distributionMode, numTiles, {}, {}, {}, numClusters, alignment,
                                               uniformDistributedSegments, {}, {}, {}, {}, {}, memoryNumTiles);
 
-    auto perClusterComputeShapes = VPU::getPerClusterComputeShapes(shape, distributedTensor);
-    auto perClusterComputeOffsets = VPU::getPerClusterComputeShapeOffsets(shape, distributedTensor);
+    auto perClusterComputeShapes = VPU::getPerClusterComputeShapes(nceOp->getContext(), shape, distributedTensor);
+    auto perClusterComputeOffsets =
+            VPU::getPerClusterComputeShapeOffsets(nceOp->getContext(), shape, distributedTensor);
 
-    auto optionalClusterMemoryShapes = VPU::getPerClusterMemoryShapes(shape, distributedTensor);
+    auto optionalClusterMemoryShapes = VPU::getPerClusterMemoryShapes(nceOp->getContext(), shape, distributedTensor);
 
     VPUX_THROW_UNLESS(optionalClusterMemoryShapes.has_value(),
                       "Cannot get per cluster memory shapes. Unsupported distribution: {0}", distributedTensor);
     const auto& perClusterMemoryShapes = optionalClusterMemoryShapes.value();
-    auto perClusterMemoryOffsets = VPU::getPerClusterMemoryShapeOffsets(shape, distributedTensor);
+    auto perClusterMemoryOffsets = VPU::getPerClusterMemoryShapeOffsets(nceOp->getContext(), shape, distributedTensor);
 
     distributedTensor.setComputeShapes(arrayOfArrayFromShape(perClusterComputeShapes));
     distributedTensor.setComputeOffsets(arrayOfArrayFromShape(perClusterComputeOffsets));
@@ -224,13 +225,15 @@ VPU::DistributionInfoAttr VPU::getConcatExplicitDistributedAttr(
     return vpux::VPU::DistributionInfo::getAttrFromClass(
             ctx,
             getConcatExplicitDistributedNative(shape, distributionMode, numTilesArr, numClusters.getInt(), alignmentArr,
-                                               uniformDistributedSegments ? true : false, overlapParams));
+                                               uniformDistributedSegments ? true : false, overlapParams, ctx));
 }
 
-VPU::DistributionInfo VPU::getConcatExplicitDistributedNative(
-        ShapeRef shape, VPU::DistributionMode distributionMode, ArrayRef<int64_t> numTiles, int64_t numClusters,
-        ArrayRef<int64_t> alignment, bool uniformDistributedSegments,
-        const vpux::VPU::OverlapDistributionParams& overlapParams) {
+VPU::DistributionInfo VPU::getConcatExplicitDistributedNative(ShapeRef shape, VPU::DistributionMode distributionMode,
+                                                              ArrayRef<int64_t> numTiles, int64_t numClusters,
+                                                              ArrayRef<int64_t> alignment,
+                                                              bool uniformDistributedSegments,
+                                                              const vpux::VPU::OverlapDistributionParams& overlapParams,
+                                                              mlir::MLIRContext* ctx) {
     if (distributionMode == DistributionMode::OVERLAPPED) {
         VPUX_THROW_WHEN(overlapParams.getMemoryShapes().empty() || overlapParams.getMemoryOffsets().empty(),
                         "memoryShapes and memoryOffsets cannot be empty.");
@@ -244,11 +247,11 @@ VPU::DistributionInfo VPU::getConcatExplicitDistributedNative(
     auto distributedTensor = VPU::DistributionInfo(distributionMode, numTiles, {}, {}, {}, numClusters, alignment,
                                                    uniformDistributedSegments, {}, {}, {}, {}, {}, std::nullopt);
 
-    auto optionalClusterMemoryShapes = VPU::getPerClusterMemoryShapes(shape, distributedTensor);
+    auto optionalClusterMemoryShapes = VPU::getPerClusterMemoryShapes(ctx, shape, distributedTensor);
     VPUX_THROW_UNLESS(optionalClusterMemoryShapes.has_value(),
                       "Cannot get per cluster memory shapes. Unsupported distribution: {0}", distributedTensor);
     const auto& perClusterMemoryShapes = optionalClusterMemoryShapes.value();
-    auto perClusterMemoryOffsets = VPU::getPerClusterMemoryShapeOffsets(shape, distributedTensor);
+    auto perClusterMemoryOffsets = VPU::getPerClusterMemoryShapeOffsets(ctx, shape, distributedTensor);
 
     distributedTensor.setMemoryShapes(arrayOfArrayFromShape(perClusterMemoryShapes));
     distributedTensor.setMemoryOffsets(arrayOfArrayFromShape(perClusterMemoryOffsets));
@@ -262,17 +265,17 @@ VPU::DistributionInfoAttr vpux::VPU::getConcatExplicitDistributedAttrForNewShape
         VPU::DistributionInfoAttr originDistribution, vpux::ShapeRef newShape, mlir::MLIRContext* ctx) {
     auto distribution = VPU::DistributionInfo::getClassFromAttr(originDistribution);
     return VPU::DistributionInfo::getAttrFromClass(
-            ctx, getConcatExplicitDistributedNativeForNewShape(distribution, newShape));
+            ctx, getConcatExplicitDistributedNativeForNewShape(distribution, newShape, ctx));
 }
 
 VPU::DistributionInfo VPU::getConcatExplicitDistributedNativeForNewShape(
-        const VPU::DistributionInfo& originDistribution, vpux::ShapeRef newShape) {
+        const VPU::DistributionInfo& originDistribution, vpux::ShapeRef newShape, mlir::MLIRContext* ctx) {
     // For non-overlapped mode, use already existing methods that compute per cluster shapes/methods
     if (originDistribution.getDistributionMode() != VPU::DistributionMode::OVERLAPPED) {
         return VPU::getConcatExplicitDistributedNative(
                 newShape, originDistribution.getDistributionMode(), originDistribution.getNumTiles(),
                 originDistribution.getNumClusters(), originDistribution.getAlignment(),
-                originDistribution.hasUniformDistributedSegments(), VPU::OverlapDistributionParams());
+                originDistribution.hasUniformDistributedSegments(), VPU::OverlapDistributionParams(), ctx);
     }
 
     const auto numTiles = originDistribution.getNumTiles();
@@ -310,12 +313,12 @@ VPU::DistributionInfoAttr VPU::getExplicitDistrAttrForSliceLikeOps(
     auto distribution = VPU::DistributionInfo::getClassFromAttr(distributionWithProperAlignment);
 
     return VPU::DistributionInfo::getAttrFromClass(
-            ctx, getExplicitDistrNativeForSliceLikeOps(distribution, sliceShape, originShape));
+            ctx, getExplicitDistrNativeForSliceLikeOps(distribution, sliceShape, originShape, ctx));
 }
 
 VPU::DistributionInfo VPU::getExplicitDistrNativeForSliceLikeOps(
         const VPU::DistributionInfo& distributionWithProperAlignment, ArrayRef<int64_t> sliceShape,
-        ArrayRef<int64_t> originShape) {
+        ArrayRef<int64_t> originShape, mlir::MLIRContext* ctx) {
     const auto mode = distributionWithProperAlignment.getDistributionMode();
 
     // Explicit DistributedAttr can be inferred for Slice in SEGMENTED case or in any case that has full tensor
@@ -358,7 +361,8 @@ VPU::DistributionInfo VPU::getExplicitDistrNativeForSliceLikeOps(
         return getDistribution(newMemoryShapes, distributionWithProperAlignment.getMemoryOffsets());
     }
 
-    const auto memoryShapes = VPU::getPerClusterMemoryShapes(ShapeRef(sliceShape), distributionWithProperAlignment);
+    const auto memoryShapes =
+            VPU::getPerClusterMemoryShapes(ctx, ShapeRef(sliceShape), distributionWithProperAlignment);
     VPUX_THROW_WHEN(
             !memoryShapes.has_value(),
             "Cannot compute memory shapes for the shape of Slice/Subview's output; shape = {0}, distribution ={1}",
@@ -366,7 +370,7 @@ VPU::DistributionInfo VPU::getExplicitDistrNativeForSliceLikeOps(
 
     auto perClusterShapes = arrayOfArrayFromShape(memoryShapes.value());
     auto perClusterOffsets = arrayOfArrayFromShape(
-            VPU::getPerClusterMemoryShapeOffsets(ShapeRef(sliceShape), distributionWithProperAlignment));
+            VPU::getPerClusterMemoryShapeOffsets(ctx, ShapeRef(sliceShape), distributionWithProperAlignment));
 
     return getDistribution(perClusterShapes, perClusterOffsets);
 }
@@ -460,29 +464,30 @@ VPU::DistributionInfoAttr vpux::VPU::getNonOverlappedDistributedAttr(
     auto alignmentArr = alignment ? parseIntArrayAttr<int64_t>(alignment) : SmallVector<int64_t>{};
     return vpux::VPU::DistributionInfo::getAttrFromClass(
             ctx, getNonOverlappedDistributedNative(shape, distrModeAttr.getValue(), numTilesArr, numClusters.getInt(),
-                                                   alignmentArr, uniformDistributedSegments ? true : false));
+                                                   alignmentArr, uniformDistributedSegments ? true : false, ctx));
 }
 
 VPU::DistributionInfo vpux::VPU::getNonOverlappedDistributedNative(ShapeRef shape, VPU::DistributionMode distrMode,
                                                                    ArrayRef<int64_t> numTiles, int64_t numClusters,
                                                                    ArrayRef<int64_t> alignment,
-                                                                   bool uniformDistributedSegments) {
+                                                                   bool uniformDistributedSegments,
+                                                                   mlir::MLIRContext* ctx) {
     VPUX_THROW_WHEN(distrMode == VPU::DistributionMode::OVERLAPPED,
                     "getNonOverlappedDistributedNative: distribution mode is OVERLAPPED");
 
     auto distributedTensor = VPU::DistributionInfo(distrMode, numTiles, {}, {}, {}, numClusters, alignment,
                                                    uniformDistributedSegments, {}, {}, {}, {}, {}, std::nullopt);
 
-    auto optionalClusterMemoryShapes = VPU::getPerClusterMemoryShapes(shape, distributedTensor);
+    auto optionalClusterMemoryShapes = VPU::getPerClusterMemoryShapes(ctx, shape, distributedTensor);
 
     VPUX_THROW_UNLESS(optionalClusterMemoryShapes.has_value(),
                       "Cannot get per cluster memory shapes. Unsupported distribution {0} for shape {1}",
                       distributedTensor, shape);
 
     auto& perClusterMemoryShapes = optionalClusterMemoryShapes.value();
-    auto perClusterMemoryOffsets = VPU::getPerClusterMemoryShapeOffsets(shape, distributedTensor);
-    auto perClusterComputeShapes = VPU::getPerClusterComputeShapes(shape, distributedTensor);
-    auto perClusterComputeOffsets = VPU::getPerClusterComputeShapeOffsets(shape, distributedTensor);
+    auto perClusterMemoryOffsets = VPU::getPerClusterMemoryShapeOffsets(ctx, shape, distributedTensor);
+    auto perClusterComputeShapes = VPU::getPerClusterComputeShapes(ctx, shape, distributedTensor);
+    auto perClusterComputeOffsets = VPU::getPerClusterComputeShapeOffsets(ctx, shape, distributedTensor);
 
     distributedTensor.setMemoryShapes(VPU::arrayOfArrayFromShape(perClusterMemoryShapes));
     distributedTensor.setMemoryOffsets(VPU::arrayOfArrayFromShape(perClusterMemoryOffsets));

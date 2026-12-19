@@ -19,10 +19,142 @@
 
 #include <gtest/gtest.h>
 
+#include <future>
+
 using vpux::config::Platform;
 using namespace vpux;
 
 using MLIR_VPU_VFConfig = vpux::VPU::arch37xx::UnitTest;
+
+TEST_F(MLIR_VPU_VFConfig, ReusesTiledAnalysisAcrossClonedCandidates) {
+    constexpr llvm::StringLiteral inputIR = R"(
+module {
+    func.func @main(%input: tensor<1x16x8x8xf16>) -> tensor<1x16x8x8xf16> {
+        %vf = VPU.VerticalFusion (%input as %arg: tensor<1x16x8x8xf16>)
+                attributes {tilingStrategy = [1, 1, 2, 1]} -> tensor<1x16x8x8xf16> {
+            %output = VPU.SoftMax(%arg) {axisInd = 1 : i64}
+                : tensor<1x16x8x8xf16> -> tensor<1x16x8x8xf16>
+            VPU.Yield %output
+        }
+        return %vf : tensor<1x16x8x8xf16>
+    }
+}
+    )";
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(inputIR, &ctx);
+    ASSERT_NE(module.get(), nullptr);
+    auto func = module.get().lookupSymbol<mlir::func::FuncOp>("main");
+    ASSERT_NE(func, nullptr);
+    auto vfOps = func.getOps<VPU::VerticalFusionOp>();
+    ASSERT_FALSE(vfOps.empty());
+    auto vfOp = *vfOps.begin();
+    mlir::OpBuilder builder(vfOp);
+    auto clone = mlir::cast<VPU::VerticalFusionOp>(builder.clone(*vfOp.getOperation()));
+
+    VPU::VF::v2::VFCacheAnalysis cache(func.getOperation());
+    VPU::VF::v2::VFConfig firstCandidate(vfOp, cache);
+    VPU::VF::v2::VFConfig fallbackCandidate(clone, cache);
+    ASSERT_EQ(firstCandidate.getOperationsForTiling().size(), 1);
+    ASSERT_EQ(fallbackCandidate.getOperationsForTiling().size(), 1);
+    auto* firstOp = firstCandidate.getOperationsForTiling().front();
+    auto* fallbackOp = fallbackCandidate.getOperationsForTiling().front();
+    ASSERT_NE(firstOp, fallbackOp);
+
+    const Shape tileShape{1, 16, 4, 8};
+    TileInfo tile(tileShape);
+    tile.axis = Shape{1, 1, 2, 1};
+    const SmallVector<TileInfo> inputTiles{tile};
+    const auto& types = firstCandidate.getOperationTypes(firstOp, tile, inputTiles);
+    const auto requiredCMX = firstCandidate.getOperationRequiredCMX(firstOp, tile, inputTiles);
+    EXPECT_GT(requiredCMX, Byte(0));
+    EXPECT_EQ(&fallbackCandidate.getOperationTypes(fallbackOp, tile, inputTiles), &types);
+    EXPECT_EQ(fallbackCandidate.getOperationRequiredCMX(fallbackOp, tile, inputTiles), requiredCMX);
+
+    VPU::VF::v2::VFConfig parallelCandidate(clone, cache);
+    SmallVector<std::future<bool>> workers;
+    for (size_t worker = 0; worker < 8; ++worker) {
+        workers.push_back(std::async(std::launch::async, [&]() {
+            for (size_t iteration = 0; iteration < 32; ++iteration) {
+                if (&parallelCandidate.getOperationTypes(fallbackOp, tile, inputTiles) != &types ||
+                    parallelCandidate.getOperationRequiredCMX(fallbackOp, tile, inputTiles) != requiredCMX) {
+                    return false;
+                }
+            }
+            return true;
+        }));
+    }
+    for (auto& worker : workers) {
+        EXPECT_TRUE(worker.get());
+    }
+
+    auto offsetTile = tile;
+    offsetTile.offsets[Dims4D::Act::H] = 4;
+    const SmallVector<TileInfo> offsetInputTiles{offsetTile};
+    EXPECT_NE(&fallbackCandidate.getOperationTypes(fallbackOp, offsetTile, offsetInputTiles), &types);
+    EXPECT_NE(&fallbackCandidate.getOperationTypes(fallbackOp, tile, offsetInputTiles), &types);
+    fallbackOp->setAttr("axisInd", builder.getI64IntegerAttr(3));
+    EXPECT_NE(&fallbackCandidate.getOperationTypes(fallbackOp, tile, inputTiles), &types);
+}
+
+TEST_F(MLIR_VPU_VFConfig, LargestMemoryOpUsesConfiguredOperations) {
+    constexpr llvm::StringLiteral inputIR = R"(
+module {
+    func.func @main(%input: tensor<1x16x8x4xf16>) -> tensor<1x16x4x8xf16> {
+        %vf = VPU.VerticalFusion (%input as %arg: tensor<1x16x8x4xf16>)
+                attributes {tilingStrategy = [1, 1, 2, 1]} -> tensor<1x16x4x8xf16> {
+            %view = VPU.AffineReshape(%arg) {
+                dim_mapping = [[0], [1], [2, 3], [3]], shape_value = [1, 16, 4, 8]
+            } : tensor<1x16x8x4xf16> -> tensor<1x16x4x8xf16>
+            %output = VPU.SoftMax(%view) {axisInd = 1 : i64}
+                : tensor<1x16x4x8xf16> -> tensor<1x16x4x8xf16>
+            VPU.Yield %output
+        }
+        return %vf : tensor<1x16x4x8xf16>
+    }
+}
+    )";
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(inputIR, &ctx);
+    ASSERT_NE(module.get(), nullptr);
+    auto func = module.get().lookupSymbol<mlir::func::FuncOp>("main");
+    ASSERT_NE(func, nullptr);
+    const auto vfOps = func.getOps<VPU::VerticalFusionOp>();
+    ASSERT_FALSE(vfOps.empty());
+    auto vfOp = *vfOps.begin();
+    VPU::VF::v2::VFCacheAnalysis cache(vfOp.getOperation());
+    VPU::VF::v2::VFConfig config(vfOp, cache);
+    auto* originalLargest = config.getLargestOp();
+    ASSERT_NE(originalLargest, nullptr);
+    EXPECT_EQ(originalLargest->getName().getStringRef(), "VPU.AffineReshape");
+
+    ASSERT_EQ(config.getOperationsForTiling().size(), 1);
+    auto* compute = config.getOperationsForTiling().front();
+    ASSERT_TRUE(mlir::isa<VPU::SoftMaxOp>(compute));
+    config.setMemoryCalculation({compute});
+    EXPECT_EQ(config.getLargestOp(), compute);
+    EXPECT_FALSE(config.hasReservedMemoryCalculator());
+    EXPECT_EQ(config.getReservedMemory(nullptr), Byte(0));
+    EXPECT_ANY_THROW(config.setMemoryCalculation({}));
+    EXPECT_ANY_THROW(config.setMemoryCalculation({vfOp.getOperation()}));
+    EXPECT_EQ(config.getLargestOp(), compute);
+
+    config.setMemoryCalculation({compute}, [](auto&, const auto&) {
+        return Byte(64);
+    });
+    VPU::VF::v2::VFConfig copied(config);
+    VPU::VF::v2::VFConfig moved(std::move(copied));
+    VPU::VF::v2::VFConfig copyAssigned(vfOp, cache);
+    copyAssigned = config;
+    VPU::VF::v2::VFConfig moveAssigned(vfOp, cache);
+    moveAssigned = std::move(copyAssigned);
+    for (auto* candidate : {&config, &moved, &moveAssigned}) {
+        EXPECT_EQ(candidate->getLargestOp(), compute);
+        EXPECT_EQ(candidate->getOperationsForMemoryCalculation(), SmallVector<mlir::Operation*>{compute});
+        EXPECT_EQ(candidate->getReservedMemory(nullptr), Byte(64));
+    }
+
+    config.setMemoryCalculation({originalLargest});
+    EXPECT_EQ(config.getLargestOp(), originalLargest);
+    EXPECT_FALSE(config.hasReservedMemoryCalculator());
+}
 
 TEST_F(MLIR_VPU_VFConfig, VF_ConfigSimple) {
     constexpr llvm::StringLiteral inputIR = R"(

@@ -88,6 +88,65 @@ func.func @FuseNormalizeL2PlusMultiplyToRMSWithNonConstantGamma(%arg0: tensor<1x
 
 // -----
 
+// PSU_SWA uses width 5120. Reciprocal underflow is handled at runtime in generic
+// FP16 RMS; both gamma forms must still fuse to SUM modes without rescaling.
+// CHECK-LABEL: @FusePSUWidthWithConstantGammaFP16
+// CHECK-SAME: ([[INPUT:%.+]]: tensor<1x1x5120xf16>)
+func.func @FusePSUWidthWithConstantGammaFP16(%input: tensor<1x1x5120xf16>) -> tensor<1x1x5120xf16> {
+    %gamma = const.Declare tensor<5120xf16> = dense<2.0> : tensor<5120xf16>
+    %norm = IE.NormalizeL2(%input) {axes_value = [-1], eps = 1.1920928955078125e-7 : f64, eps_mode = #IE.eps_mode<ADD>} : tensor<1x1x5120xf16> -> tensor<1x1x5120xf16>
+    %scaled = IE.Multiply(%norm, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1x5120xf16>, tensor<5120xf16> -> tensor<1x1x5120xf16>
+    return %scaled : tensor<1x1x5120xf16>
+
+    // CHECK: [[GAMMA:%.+]] = const.Declare tensor<5120xf16> = dense<2.000000e+00> : tensor<5120xf16>
+    // CHECK-NEXT: [[RMS:%.+]] = IE.RMS([[INPUT]], [[GAMMA]]) {eps = 1.1920928955078125E-7 : f64, eps_mode = #IE.eps_mode<ADD_SUM>} : tensor<1x1x5120xf16>, tensor<5120xf16> -> tensor<1x1x5120xf16>
+    // CHECK-NEXT: return [[RMS]]
+}
+
+// -----
+
+// CHECK-LABEL: @FusePSUWidthWithRuntimeGammaFP16
+// CHECK-SAME: ([[INPUT:%.+]]: tensor<1x1x5120xf16>, [[GAMMA:%.+]]: tensor<5120xf16>)
+func.func @FusePSUWidthWithRuntimeGammaFP16(%input: tensor<1x1x5120xf16>, %gamma: tensor<5120xf16>) -> tensor<1x1x5120xf16> {
+    %norm = IE.NormalizeL2(%input) {axes_value = [-1], eps = 1.1920928955078125e-7 : f64, eps_mode = #IE.eps_mode<MAX>} : tensor<1x1x5120xf16> -> tensor<1x1x5120xf16>
+    %scaled = IE.Multiply(%norm, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1x5120xf16>, tensor<5120xf16> -> tensor<1x1x5120xf16>
+    return %scaled : tensor<1x1x5120xf16>
+
+    // CHECK-NEXT: [[RMS:%.+]] = IE.RMS([[INPUT]], [[GAMMA]]) {eps = 1.1920928955078125E-7 : f64, eps_mode = #IE.eps_mode<MAX_SUM>} : tensor<1x1x5120xf16>, tensor<5120xf16> -> tensor<1x1x5120xf16>
+    // CHECK-NEXT: return [[RMS]]
+}
+
+// -----
+
+// Keep constant gamma and LoRA runtime gamma fused at Muffin's generic width.
+// CHECK-LABEL: @FuseMuffinWidthWithConstantGammaFP16
+// CHECK-SAME: ([[INPUT:%.+]]: tensor<1x1x2048xf16>)
+func.func @FuseMuffinWidthWithConstantGammaFP16(%input: tensor<1x1x2048xf16>) -> tensor<1x1x2048xf16> {
+    %gamma = const.Declare tensor<2048xf16> = dense<2.0> : tensor<2048xf16>
+    %norm = IE.NormalizeL2(%input) {axes_value = [-1], eps = 1.1920928955078125e-7 : f64, eps_mode = #IE.eps_mode<MAX>} : tensor<1x1x2048xf16> -> tensor<1x1x2048xf16>
+    %scaled = IE.Multiply(%norm, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1x2048xf16>, tensor<2048xf16> -> tensor<1x1x2048xf16>
+    return %scaled : tensor<1x1x2048xf16>
+
+    // CHECK: [[GAMMA:%.+]] = const.Declare tensor<2048xf16> = dense<2.000000e+00> : tensor<2048xf16>
+    // CHECK-NEXT: [[RMS:%.+]] = IE.RMS([[INPUT]], [[GAMMA]]) {eps = 1.1920928955078125E-7 : f64, eps_mode = #IE.eps_mode<MAX_SUM>} : tensor<1x1x2048xf16>, tensor<2048xf16> -> tensor<1x1x2048xf16>
+    // CHECK-NEXT: return [[RMS]]
+}
+
+// -----
+
+// CHECK-LABEL: @FuseMuffinWidthWithRuntimeGammaFP16
+// CHECK-SAME: ([[INPUT:%.+]]: tensor<1x1x2048xf16>, [[GAMMA:%.+]]: tensor<2048xf16>)
+func.func @FuseMuffinWidthWithRuntimeGammaFP16(%input: tensor<1x1x2048xf16>, %gamma: tensor<2048xf16>) -> tensor<1x1x2048xf16> {
+    %norm = IE.NormalizeL2(%input) {axes_value = [-1], eps = 1.1920928955078125e-7 : f64, eps_mode = #IE.eps_mode<ADD>} : tensor<1x1x2048xf16> -> tensor<1x1x2048xf16>
+    %scaled = IE.Multiply(%norm, %gamma) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1x2048xf16>, tensor<2048xf16> -> tensor<1x1x2048xf16>
+    return %scaled : tensor<1x1x2048xf16>
+
+    // CHECK-NEXT: [[RMS:%.+]] = IE.RMS([[INPUT]], [[GAMMA]]) {eps = 1.1920928955078125E-7 : f64, eps_mode = #IE.eps_mode<ADD_SUM>} : tensor<1x1x2048xf16>, tensor<2048xf16> -> tensor<1x1x2048xf16>
+    // CHECK-NEXT: return [[RMS]]
+}
+
+// -----
+
 // Any intermediary op between NormalizeL2 and Multiply blocks fusion (fusion requires direct consumer).
 
 // CHECK-LABEL: @NoFuseWhenIntermediaryOpBetweenNormalizeL2AndMultiply

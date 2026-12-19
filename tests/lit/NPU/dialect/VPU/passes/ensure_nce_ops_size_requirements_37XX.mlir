@@ -201,7 +201,7 @@ func.func @NCEPermuteLargeChannels(%arg0: tensor<1x8204x32x32xf16>) -> tensor<1x
 
     // CHECK:       [[FIRST_NCE_PERM:%.+]] = VPU.NCE.Permute([[FIRST_SLICE]])
     // CHECK-SAME:      {dstElemType = !qElemType, dstOrder = #NHWC, expandedChannels = 4104 : i64,
-    // CHECK-SAME:       ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 0.003971099853515625 : f64>}
+    // CHECK-SAME:       ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 0.003971099853515625 : f64>, tiling_loop_index = 0 : i64}
     // CHECK-SAME:      -> tensor<1x4104x32x32x!qElemType, {order = #NHWC}>
 
     // CHECK:       [[SECOND_SLICE:%.+]] = VPU.Slice [[INPUT]] [0, 4104, 0, 0] [1, 4100, 32, 32] :
@@ -209,7 +209,7 @@ func.func @NCEPermuteLargeChannels(%arg0: tensor<1x8204x32x32xf16>) -> tensor<1x
 
     // CHECK:       [[SECOND_NCE_PERM:%.+]] = VPU.NCE.Permute([[SECOND_SLICE]])
     // CHECK-SAME:      {dstElemType = !qElemType, dstOrder = #NHWC, expandedChannels = 4104 : i64,
-    // CHECK-SAME:       ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 0.003971099853515625 : f64>}
+    // CHECK-SAME:       ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 0.003971099853515625 : f64>, tiling_loop_index = 0 : i64}
     // CHECK-SAME:      -> tensor<1x4104x32x32x!qElemType, {order = #NHWC}>
 
     // CHECK:       [[CONCAT:%.+]] = VPU.Concat([[FIRST_NCE_PERM]], [[SECOND_NCE_PERM]]) {

@@ -47,7 +47,13 @@ public:
             return vpux::VPU::MPEMode::DCIM_IC128;
         }
         if (shape.size() == vpux::DimsGroups5D::Act::numDims) {
-            return vpux::VPU::MPEMode::CUBOID_16x16;
+            const auto kernel = vpux::VPU::getKernelSize(mlir::cast<vpux::VPU::NCEMatMulOp>(op));
+            const auto isOneByOneKernel = kernel[vpux::DimsGroups5D::Kernel::Y.ind()] == 1 &&
+                                          kernel[vpux::DimsGroups5D::Kernel::X.ind()] == 1;
+            const auto isSingleSpatialPosition =
+                    shape[vpux::DimsGroups5D::Act::H] == 1 && shape[vpux::DimsGroups5D::Act::W] == 1;
+            return isOneByOneKernel && isSingleSpatialPosition ? vpux::VPU::MPEMode::CUBOID_4x16
+                                                               : vpux::VPU::MPEMode::CUBOID_16x16;
         }
         return MpeModeModel<vpux::VPU::NCEMatMulOp>::getMpeModeImpl(op, inElemType, outElemType, shape);
     }

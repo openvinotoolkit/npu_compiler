@@ -174,13 +174,25 @@ protected:
             auto qbeg = qitr.intervalBegin();
             auto qend = qitr.intervalEnd();
 
-            auto qitrIntervalUsers = qitr.getIntervalUsers();
-            auto newIntervalUsers = qitrIntervalUsers;
+            // erase the current interval //
+            qitrNext = qitr;
+            ++qitrNext;
+            auto qitrIntervalUsers = _intervalTree.extract(qbeg, qend);
+            // Old users are reinserted only if [qbeg, qend] sticks out of the current remainder.
+            const bool keepOldUsers = (qbeg < currRemBeg) || (qend > currRemEnd);
+            IntervalUsersType newIntervalUsers;
+            if (keepOldUsers) {
+                newIntervalUsers = qitrIntervalUsers;
+            } else {
+                newIntervalUsers = std::move(qitrIntervalUsers);
+            }
+            // Read before newIntervalUsers is updated below.
+            const auto& oldIntervalUsers = keepOldUsers ? qitrIntervalUsers : newIntervalUsers;
             IntervalUsersType currIntervalUsers(currInterval);
             if (isCurrIntervalProducer) {
                 // Check if currInterval producer can coexist with already present producers of this interval
                 // Same range can have multiple producers as each can give different view of interval
-                auto canProdCoexist = llvm::all_of(qitrIntervalUsers._producers, [&](const IntervalType& prod) {
+                auto canProdCoexist = llvm::all_of(oldIntervalUsers._producers, [&](const IntervalType& prod) {
                     return Traits::canProducersCoexist(currInterval, prod);
                 });
 
@@ -190,7 +202,7 @@ protected:
                     // coexisting producer. The previous consumers are tracked inside
                     // IntervalUsersType (populated by newProducer), so this avoids a linear
                     // scan over the entire outputDependency container.
-                    for (const auto& prevCons : qitrIntervalUsers._prevUsers) {
+                    for (const auto& prevCons : oldIntervalUsers._prevUsers) {
                         outputDependency(prevCons, currInterval);
                         ++edgeCount;
                     }
@@ -198,11 +210,11 @@ protected:
                     // Add additional producer for this interval
                     newIntervalUsers.addProducer(currInterval);
                 } else {
-                    if (qitrIntervalUsers._consumers.empty()) {
+                    if (oldIntervalUsers._consumers.empty()) {
                         // If previous interval had no consumers just
                         // output the control edge from it to new producer
                         // of this interval
-                        for (auto& prod : qitrIntervalUsers._producers) {
+                        for (auto& prod : oldIntervalUsers._producers) {
                             outputDependency(prod, currInterval);
                             ++edgeCount;
                         }
@@ -210,7 +222,7 @@ protected:
                         // If previous interval had consumers output
                         // control edges from all of them to new producer
                         // of this interval
-                        for (auto& cons : qitrIntervalUsers._consumers) {
+                        for (auto& cons : oldIntervalUsers._consumers) {
                             outputDependency(cons, currInterval);
                             ++edgeCount;
                         }
@@ -221,7 +233,7 @@ protected:
                 }
             } else {
                 // Add edge from interval producer to new user
-                for (auto& prod : qitrIntervalUsers._producers) {
+                for (auto& prod : oldIntervalUsers._producers) {
                     // If range has multiple producers each providing different view of interval
                     // then add edge to new user only from producer with matching interval access
                     if (Traits::sameIntervalAccess(currInterval, prod)) {
@@ -233,11 +245,6 @@ protected:
                 // Update interval owners with new user
                 newIntervalUsers.addConsumer(currInterval);
             }
-
-            // erase the current interval //
-            qitrNext = qitr;
-            ++qitrNext;
-            _intervalTree.erase(qbeg, qend);
 
             // compute the intersecting interval //
             auto interBeg = std::max(currRemBeg, qbeg);
@@ -257,7 +264,7 @@ protected:
 
             if (!rcount) {
                 // no xor intervals //
-                const bool status = _intervalTree.insert(interBeg, interEnd, newIntervalUsers);
+                const bool status = _intervalTree.insert(interBeg, interEnd, std::move(newIntervalUsers));
                 assert(status);
                 std::ignore = status;
             } else {
@@ -278,6 +285,7 @@ protected:
                     if (IntervalUtilsType::isSubset(resultBeg[r], resultEnd[r], currRemBeg, currRemEnd)) {
                         resultVal[r] = &currIntervalUsers;
                     } else {
+                        assert(keepOldUsers);  // old users must not have been moved.
                         assert(IntervalUtilsType::isSubset(resultBeg[r], resultEnd[r], qbeg, qend));
                         resultVal[r] = &qitrIntervalUsers;
                     }
@@ -293,7 +301,7 @@ protected:
                 }
 
                 // insert the intersection part //
-                _intervalTree.insert(interBeg, interEnd, newIntervalUsers);
+                _intervalTree.insert(interBeg, interEnd, std::move(newIntervalUsers));
 
                 // process the interval above the intersection part //
                 if (nextXorIntervalIndex < rcount) {

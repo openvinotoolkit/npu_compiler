@@ -1,4 +1,31 @@
 {
+  "81e48bea209e85d6": {
+    "device": "NPU50XX",
+    "engine": "SCL",
+    "input1_element_type": "f16",
+    "input1_layout": "NHWC",
+    "input1_shape": "(1, 5120, 1, 1)",
+    "input2_element_type": "ui4",
+    "input2_layout": "NHWC",
+    "input2_shape": "(5952, 5120, 1, 1)",
+    "layer_name": "Slice_53420?t_StridedSlice/slice_source/slice_input/slice_1/slice_input/slice_0/slice_input/slice_input/slice_1/slice_0/slice_input/slice_input/slice_0/fc_sliced/as_convolution/output tile [0, 11968, 0, 0]",
+    "num_tiles": 1,
+    "op_type": "VPU.NCE.Convolution",
+    "output_element_type": "f16",
+    "output_layout": "NHWC",
+    "output_shape": "(1, 5952, 1, 1)",
+    "padding": "(0, 0, 0, 0)",
+    "pipeline_mode": "NONE",
+    "spatial_tiling": "NONE",
+    "strategy_cost_cycles": "NONE",
+    "strides": "(1, 1)",
+    "temporal_tiling": {
+      "C": 31,
+      "H": 1,
+      "N": 1,
+      "W": 1
+    }
+  },
   "8f6a9efaa76ee349": {
     "device": "NPU50XX",
     "engine": "SCL",

@@ -66,7 +66,7 @@ struct DefaultHWOptions : public IE::DefaultHWOptionsDialectBase, virtual vpux::
 
     BoolOption enableGroupQuantCorrection{*this, "enable-group-quant-correction",
                                           llvm::cl::desc("Enable GroupQuantCorrection operation"),
-                                          llvm::cl::init(false)};
+                                          llvm::cl::init(true)};
 };
 
 //

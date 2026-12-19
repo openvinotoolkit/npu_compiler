@@ -38,11 +38,11 @@ std::map<LoopType, std::string> getLoopTypeToScenarioMap(bool enableVfUndefinedS
 
 /// Create the per-LoopType scheduling scenario instances keyed by scenario name
 std::map<std::string, std::unique_ptr<VPU::TilingScenarioInterface>> createTilingScenarios(
-        bool enableVfUndefinedScheduler) {
+        bool enableVfUndefinedScheduler, Logger log) {
     std::map<std::string, std::unique_ptr<VPU::TilingScenarioInterface>> scenarios;
     scenarios["UNDEFINED_TILING"] = std::make_unique<VPU::UndefinedTiling>();
     if (enableVfUndefinedScheduler) {
-        scenarios["UNDEFINED_VF"] = std::make_unique<VPU::UndefinedVF>();
+        scenarios["UNDEFINED_VF"] = std::make_unique<VPU::UndefinedVF>(log);
     }
     return scenarios;
 }
@@ -51,11 +51,11 @@ std::map<std::string, std::unique_ptr<VPU::TilingScenarioInterface>> createTilin
 
 ComputeRegionsSchedule vpux::VPU::generateLoopSchedules(const ComputeRegionVec& loopRegions,
                                                         vpux::AddressType memorySize, bool enableVfUndefinedScheduler,
-                                                        Logger log) {
+                                                        Logger log, ArrayRef<VfStrategyRecipe> vfStrategiesSetToUse) {
     ComputeRegionsSchedule computeRegionsSchedule;
 
-    const auto loopTypeToScenarioMap = getLoopTypeToScenarioMap(enableVfUndefinedScheduler);
-    auto tilingScenarios = createTilingScenarios(enableVfUndefinedScheduler);
+    auto loopTypeToScenarioMap = getLoopTypeToScenarioMap(enableVfUndefinedScheduler);
+    auto tilingScenarios = createTilingScenarios(enableVfUndefinedScheduler, log);
 
     for (size_t idx = 0; idx < loopRegions.size(); ++idx) {
         const auto& computeRegion = loopRegions[idx];
@@ -65,8 +65,20 @@ ComputeRegionsSchedule vpux::VPU::generateLoopSchedules(const ComputeRegionVec& 
         if (computeRegion.getLoopType() == LoopType::None) {
             continue;
         }
+        // Only support VF loops for recognized ICInner and U2 decoder regions.
+        // VF loop allocator is not mature enough for generic patterns.
+        // [E#202070] To enable VF loop for all VF regions by default.
+        if (computeRegion.getLoopType() == LoopType::VF && !enableVfUndefinedScheduler) {
+            if (!computeRegion.isICInnerVFRegion && !computeRegion.isDecoderVFRegion) {
+                continue;
+            }
+            loopTypeToScenarioMap.emplace(LoopType::VF, "UNDEFINED_VF");
+            tilingScenarios.try_emplace("UNDEFINED_VF", std::make_unique<VPU::UndefinedVF>(log));
+            log.info("Enable UNDEFINED_VF scenario for {0} VF region {1}",
+                     computeRegion.isDecoderVFRegion ? "U2 decoder" : "ICInner", idx);
+        }
 
-        const auto scenarioIt = loopTypeToScenarioMap.find(computeRegion.getLoopType());
+        auto scenarioIt = loopTypeToScenarioMap.find(computeRegion.getLoopType());
         if (scenarioIt == loopTypeToScenarioMap.end()) {
             continue;
         }
@@ -75,7 +87,12 @@ ComputeRegionsSchedule vpux::VPU::generateLoopSchedules(const ComputeRegionVec& 
         auto scenarioImplIt = tilingScenarios.find(scenarioName);
         VPUX_THROW_WHEN(scenarioImplIt == tilingScenarios.end(), "Temporal tiling scenario '{0}' not found",
                         scenarioName);
-        auto result = scenarioImplIt->second->getScheduleStrategy(computeRegion, memorySize);
+        // Forced strategies only apply to VF regions, whose scenario is the UndefinedVF scheduler.
+        const bool useForcedVfStrategies = computeRegion.getLoopType() == LoopType::VF && !vfStrategiesSetToUse.empty();
+        auto result = useForcedVfStrategies
+                              ? static_cast<VPU::UndefinedVF&>(*scenarioImplIt->second)
+                                        .getScheduleStrategy(computeRegion, memorySize, vfStrategiesSetToUse)
+                              : scenarioImplIt->second->getScheduleStrategy(computeRegion, memorySize);
         if (result.empty()) {
             continue;
         }

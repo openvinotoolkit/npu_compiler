@@ -227,6 +227,10 @@ def VPU_DynamicDequantizeOp :
         Integer element types are accepted via `AnyInteger` in the type constraint;
         the supported bit widths (2/4/8/16) and the input/zp type compatibility
         are enforced by the op verifier.
+
+        transposeZp records packed zero points [1,T,G,1] for input
+        [1,G,T,64] and scale [1,G,T,1]. It is preserved across tiling;
+        input tile coordinates C/H map to zero-point coordinates H/C.
     }];
 
     let arguments = (ins
@@ -235,7 +239,8 @@ def VPU_DynamicDequantizeOp :
         Optional<AnyTypeOf<[RankedTensorOf<[AnyInteger, F8E4M3FN, F8E5M2, F4E2M1FN]>, VPU_DistributedTensor]>>:$zp,
 
         TypeAttr:$dstElemType,
-        OptionalAttr<VPU_MultiClusterStrategyAttr>:$multiClusterStrategy
+        OptionalAttr<VPU_MultiClusterStrategyAttr>:$multiClusterStrategy,
+        OptionalAttr<UnitAttr>:$transposeZp
     );
 
     let results = (outs
@@ -243,6 +248,7 @@ def VPU_DynamicDequantizeOp :
     );
 
     let extraClassDeclaration = [{
+        bool isTransposedZp(mlir::Value operand);
         bool fitIntoCMX(::llvm::ArrayRef<vpux::NDTypeInterface> buffers, Byte reservedMem);
         bool fitIntoCMX(::llvm::ArrayRef<vpux::NDTypeInterface> buffers);
     }] # baseExtraClassDeclaration;

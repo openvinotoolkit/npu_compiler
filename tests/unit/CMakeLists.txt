@@ -33,6 +33,15 @@ set (EXTRA_INCLUDES
     ${PROJECT_SOURCE_DIR}/src/vpux_compiler/include/vpux/compiler/NPU40XX/dialect/NPUReg40XX/firmware_headers/details
 )
 
+# Source JSON of the embedded IC strategy table: the tests check the embedded binary table against it.
+npu_embed_bin_file(
+    TARGET npu_unit_tests_ic_strategy_table_json
+    SOURCE_FILE "${PROJECT_SOURCE_DIR}/artifacts/precomputed_strategy_cache/npu50xx_precomputed_ic_strategy.json"
+    HEADER_FILE "${CMAKE_CURRENT_BINARY_DIR}/generated/ic_strategy_table_json.hpp.inc"
+    VARIABLE_NAME "IC_STRATEGY_TABLE_JSON"
+    MINIMUM_SIZE 16)
+list(APPEND EXTRA_INCLUDES "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
 # Toggle the inclusion of the virtual machine unit tests based on whether the NPU execution engine is enabled, as the virtual machine belongs to this execution engine
 if(ENABLE_NPU_EXECUTION_ENGINE)
     # vm_runtime folder corresponds to the openvino_intel_npu_vm_runtime target.
@@ -105,6 +114,7 @@ ov_add_test_target(
 if(BYTECODE_ARTIFACTS_TARGET)
     add_dependencies(${TARGET_NAME} ${BYTECODE_ARTIFACTS_TARGET})
 endif()
+add_dependencies(${TARGET_NAME} npu_unit_tests_ic_strategy_table_json)
 
 set_target_properties(${TARGET_NAME} PROPERTIES FOLDER "tests")
 

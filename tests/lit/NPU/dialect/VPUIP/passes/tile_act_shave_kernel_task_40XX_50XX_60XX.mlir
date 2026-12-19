@@ -145,7 +145,7 @@ func.func @TileGroupQuantCorrection(%arg0: memref<1x32x1x1xf32, [@CMX_NN, 0]>,
                %arg3 as %zeroPoint: memref<1x32x1x1xui2, [@CMX_NN, 0]>)
         outputs(%output as %out: memref<1x32x1x1xf32, [@CMX_NN, 0]>) on tile 0
         -> memref<1x32x1x1xf32, [@CMX_NN, 0]> {
-        VPUIP.SW.Kernel.run(%actOut, %actIn, %scale, %zeroPoint, %out)
+        VPUIP.SW.Kernel.run {attrs = [[-9223372036854775808, 47]]}(%actOut, %actIn, %scale, %zeroPoint, %out)
             : memref<1x32x1x1xf32, [@CMX_NN, 0]>, memref<1x1x1x64xf32, [@CMX_NN, 0]>,
               memref<1x32x1x1xf32, [@CMX_NN, 0]>, memref<1x32x1x1xui2, [@CMX_NN, 0]>,
               memref<1x32x1x1xf32, [@CMX_NN, 0]>
@@ -181,7 +181,7 @@ module @VPU.SW {
 }
 
 // CHECK-LABEL: @TileGroupQuantCorrectionUnevenChannels
-func.func @TileGroupQuantCorrectionUnevenChannels(%actOut: memref<4x168x1x1xf16>, %actIn: memref<4x1x1x64xf16>, %scale: memref<4x168x1x1xf32>, %zeroPoint: memref<4x168x1x1xui2>) -> !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}> {
+func.func @TileGroupQuantCorrectionUnevenChannels(%actOut: memref<4x168x1x1xf16>, %actIn: memref<4x1x1x64xf16>, %scale: memref<4x168x1x1xf32>, %zeroPoint: memref<4x168x1x1xui2>) -> !VPUIP.DistributedBuffer<1x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}> {
     %actOutBuf = VPURT.AllocDistributed -> !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
     %actOutCmx = VPUIP.Copy inputs(%actOut : memref<4x168x1x1xf16>) outputs(%actOutBuf : !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>) -> !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
     %actInBuf = VPURT.AllocDistributed -> !VPUIP.DistributedBuffer<4x1x1x64xf16, #NCHW, @CMX_NN, {mode = "DUPLICATED", num_clusters = 3 : i64}>
@@ -190,17 +190,17 @@ func.func @TileGroupQuantCorrectionUnevenChannels(%actOut: memref<4x168x1x1xf16>
     %scaleCmx = VPUIP.Copy inputs(%scale : memref<4x168x1x1xf32>) outputs(%scaleBuf : !VPUIP.DistributedBuffer<4x168x1x1xf32, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>) -> !VPUIP.DistributedBuffer<4x168x1x1xf32, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
     %zeroPointBuf = VPURT.AllocDistributed -> !VPUIP.DistributedBuffer<4x168x1x1xui2, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
     %zeroPointCmx = VPUIP.Copy inputs(%zeroPoint : memref<4x168x1x1xui2>) outputs(%zeroPointBuf : !VPUIP.DistributedBuffer<4x168x1x1xui2, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>) -> !VPUIP.DistributedBuffer<4x168x1x1xui2, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
-    %output = VPURT.AllocDistributed -> !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
+    %output = VPURT.AllocDistributed -> !VPUIP.DistributedBuffer<1x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
     %result = VPUIP.SW.Kernel {resultSegmentSizes = array<i32: 1, 0, 0>} @VPU.SW::@builtin_GroupQuantCorrection
         inputs(%actOutCmx as %arg0: !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>,
                %actInCmx as %arg1: !VPUIP.DistributedBuffer<4x1x1x64xf16, #NCHW, @CMX_NN, {mode = "DUPLICATED", num_clusters = 3 : i64}>,
              %scaleCmx as %arg2: !VPUIP.DistributedBuffer<4x168x1x1xf32, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>,
              %zeroPointCmx as %arg3: !VPUIP.DistributedBuffer<4x168x1x1xui2, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>)
-         outputs(%output as %arg4: !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>) on tile 0
-         -> !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}> {
-         VPUIP.SW.Kernel.run {attrs = []}(%arg0, %arg1, %arg2, %arg3, %arg4) : !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>, !VPUIP.DistributedBuffer<4x1x1x64xf16, #NCHW, @CMX_NN, {mode = "DUPLICATED", num_clusters = 3 : i64}>, !VPUIP.DistributedBuffer<4x168x1x1xf32, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>, !VPUIP.DistributedBuffer<4x168x1x1xui2, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>, !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
+         outputs(%output as %arg4: !VPUIP.DistributedBuffer<1x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>) on tile 0
+         -> !VPUIP.DistributedBuffer<1x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}> {
+         VPUIP.SW.Kernel.run {attrs = [[-9223372036854775808, 47]]}(%arg0, %arg1, %arg2, %arg3, %arg4) : !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>, !VPUIP.DistributedBuffer<4x1x1x64xf16, #NCHW, @CMX_NN, {mode = "DUPLICATED", num_clusters = 3 : i64}>, !VPUIP.DistributedBuffer<4x168x1x1xf32, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>, !VPUIP.DistributedBuffer<4x168x1x1xui2, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>, !VPUIP.DistributedBuffer<1x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
     }
-    return %result : !VPUIP.DistributedBuffer<4x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
+    return %result : !VPUIP.DistributedBuffer<1x168x1x1xf16, #NCHW, @CMX_NN, {mode = "SEGMENTED", num_tiles = [1, 3, 1, 1], num_clusters = 3 : i64, alignment = [1, 16, 1, 1]}>
 
     // CHECK: [[ACT_OUT:%.+]] = VPUIP.Copy
     // CHECK: [[ACT_OUT_1:%.+]] = VPUIP.SubView [[ACT_OUT]] [0, 96, 0, 0] [4, 72, 1, 1] {{.*}}explicit_output_shapes = {{.*}}4, 32, 1, 1{{.*}}4, 8, 1, 1
@@ -214,8 +214,8 @@ func.func @TileGroupQuantCorrectionUnevenChannels(%actOut: memref<4x168x1x1xf16>
     // CHECK: [[ZP_1:%.+]] = VPUIP.SubView [[ZP]] [0, 96, 0, 0] [4, 72, 1, 1]
     // CHECK: [[ZP_0:%.+]] = VPUIP.SubView [[ZP]] [0, 0, 0, 0] [4, 96, 1, 1]
     // CHECK: [[OUTPUT:%.+]] = VPURT.AllocDistributed
-    // CHECK: [[OUTPUT_1:%.+]] = VPUIP.SubView [[OUTPUT]] [0, 96, 0, 0] [4, 72, 1, 1]
-    // CHECK: [[OUTPUT_0:%.+]] = VPUIP.SubView [[OUTPUT]] [0, 0, 0, 0] [4, 96, 1, 1]
+    // CHECK: [[OUTPUT_1:%.+]] = VPUIP.SubView [[OUTPUT]] [0, 96, 0, 0] [1, 72, 1, 1]
+    // CHECK: [[OUTPUT_0:%.+]] = VPUIP.SubView [[OUTPUT]] [0, 0, 0, 0] [1, 96, 1, 1]
     // CHECK-NOT: VPUIP.Copy
     // CHECK: [[GQC:%.+]]:2 = VPUIP.SW.Kernel
     // CHECK-SAME: @VPU.SW::@builtin_GroupQuantCorrection inputs([[ACT_OUT_0]] as

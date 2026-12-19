@@ -26,6 +26,7 @@
 #include <mlir/Transforms/CSE.h>
 #include <mlir/Transforms/GreedyPatternRewriteDriver.h>
 
+#include <cmath>
 #include <queue>
 
 namespace vpux::IE {
@@ -158,6 +159,16 @@ inline float rescaleCoefficient(IE::FakeQuantizeOp* fakeQuantOp) {
     // E#171515: max(inHigh-inLow, outHigh-outLow) / levels) / 0.5f)
     auto [inLow, inHigh, outLow, outHigh] = getFqValues(*fakeQuantOp);
     scale = (std::max(inHigh - inLow, outHigh - outLow) / levels) / 0.5f;
+
+    // Round up to a power of two so that the inserted 1/scale and scale Multiply constants are exact in FP16
+    // and cancel exactly. Otherwise their FP16 product can exceed 1 and push values near FP16 max to +Inf.
+    // Keep the original factor if the rounded one does not fit FP16.
+    if (std::isfinite(scale) && scale > 0.0f) {
+        const float pow2Scale = std::exp2(std::ceil(std::log2(scale)));
+        if (pow2Scale <= FP16_MAXIMUM) {
+            scale = pow2Scale;
+        }
+    }
     return scale;
 }
 
