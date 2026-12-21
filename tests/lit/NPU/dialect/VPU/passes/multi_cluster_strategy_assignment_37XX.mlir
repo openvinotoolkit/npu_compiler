@@ -3590,3 +3590,305 @@ func.func @PReluBroadcastSlopeAssignedSOK(%arg0: tensor<1x4x2x3xf16>) -> tensor<
     // CHECK-SAME:             : tensor<1x4x2x3xf16>, tensor<1x1x1x3xf16> -> tensor<1x4x2x3xf16>
     // CHECK:        return [[PRELU]] : tensor<1x4x2x3xf16>
 }
+
+// -----
+
+!qElemType = !quant.uniform<u8:f16, 0.019999999552965164:128>
+!qElemType1 = !quant.uniform<i8:f16, 1.000000e+00>
+!qElemType2 = !quant.uniform<i8:f16, 0.019999999552965164>
+!qElemType3 = !quant.uniform<u8:f16, 1.000000e-01:128>
+!qElemType4 = !quant.uniform<u8:f16, 5.000000e-02:128>
+!qElemType5 = !quant.uniform<u8:f16, 0.079999998504040284:128>
+!qElemType6 = !quant.uniform<u8:f16, 1.000000e+00>
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+#NWCH = affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>
+
+
+func.func @C24TerminalNWCHMaxPoolNoHKSwitch(%arg0: tensor<1x16x84x56x!qElemType4, {order = #NHWC}>, %arg1: tensor<1x16x84x56x!qElemType4, {order = #NHWC}>) -> (tensor<1x24x56x56xui8>, tensor<1x192x28x28xf16>) {
+  %cst = const.Declare tensor<32x144x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<32x144x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reorder<#NHWC>]
+  %cst_0 = const.Declare tensor<192x32x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<192x32x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reorder<#NHWC>]
+  %cst_3 = const.Declare tensor<144x32x1x1x!qElemType2, {order = #NHWC}> = dense<1> : tensor<144x24x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.Reorder<#NHWC>, #const.PadWithZero<[0, 0, 0, 0], [0, 8, 0, 0]>]
+  %cst_4 = const.Declare tensor<192x1x1x4xsi32> = dense<1> : tensor<192x1x1x4xsi32>
+  %cst_5 = const.Declare tensor<192x16x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<192x1x3x3xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reshape<[192, 9, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 7, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_6 = const.Declare tensor<192x1x1x4xsi32> = dense<1> : tensor<192x1x1x4xsi32>
+  %cst_7 = const.Declare tensor<32x1x1x4xsi32> = dense<1> : tensor<32x1x1x4xsi32>
+  %cst_8 = const.Declare tensor<144x1x1x4xsi32> = dense<1> : tensor<144x1x1x4xsi32>
+  %cst_9 = const.Declare tensor<144x16x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<144x1x3x3xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reshape<[144, 9, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 7, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_10 = const.Declare tensor<144x1x1x4xsi32> = dense<1> : tensor<144x1x1x4xsi32>
+  %cst_11 = const.Declare tensor<64x1x1x4xsi32> = dense<1> : tensor<64x1x1x4xsi32>
+  %cst_12 = const.Declare tensor<48x1x1x4xsi32> = dense<1> : tensor<48x1x1x4xsi32>
+  %cst_13 = const.Declare tensor<48x16x1x1xf16, {order = #NHWC}> = dense<8.000000e-02> : tensor<1x1x1x1xf32>, [#const.Reshape<[1, 1, 1, 1]>, #const.CastElemType<f16>, #const.Reorder<#NHWC>, #const.Broadcast<0 : i64, 48 : i64>, #const.Reorder<#NCHW>, #const.Reshape<[48, 1, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 15, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_16 = const.Declare tensor<64x48x1x1xf16, {order = #NHWC}> = dense<1.0> : tensor<64x48x1x1xf16, {order = #NHWC}>, [#const.Sparsify<false>]
+  %cst_17 = const.Declare tensor<64x1x1x128xi1> = dense<1.0> : tensor<64x48x1x1xf16, {order = #NHWC}>, [#const.GetSparsityMap]
+  %0 = VPU.GroupSparseTensor(%cst_16, %cst_17) {is_weights, sparsity_compression = #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<64xi64>, alignment = 16 : i64>} -> !VPU.SparseTensor<data=tensor<64x48x1x1xf16, {order = #NHWC}>, sparsity_map=tensor<64x1x1x128xi1>, is_weights, #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<64xi64>, alignment = 16 : i64>>
+  %output_20 = VPU.NCE.Eltwise(%arg0, %arg1) {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, quant_mult = [25600], quant_shift = [30], quant_post_shift = 0 : i64, in1_quant_mult = [26214], in2_quant_mult = [26214], fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>} -> tensor<1x16x84x56x!qElemType5, {order = #NHWC}>
+  %13 = VPU.QuantizeCast(%output_20) {dstElemType = !qElemType6} : tensor<1x16x84x56x!qElemType5, {order = #NHWC}> -> tensor<1x16x84x56x!qElemType6, {order = #NHWC}>
+  %14 = VPU.NCE.AveragePool(%13) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 0 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, quant_mult = [16384], quant_shift = [14], quant_post_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, strides = [1, 1]} -> tensor<1x16x84x56xf16, {order = #NHWC}>
+  %15 = VPU.ShapeCast {shape = [1, 16, 56, 84]} inputs(%output_20 : tensor<1x16x84x56x!qElemType5, {order = #NHWC}>) -> tensor<1x16x56x84x!qElemType5, {order = #NHWC}>
+  %output_21 = VPU.NCE.MaxPool(%15) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x56x84x!qElemType5, {order = #NWCH}>
+  %16 = VPU.LayoutCast(%output_21) {dst_order = #NHWC} : tensor<1x16x56x84x!qElemType5, {order = #NWCH}> -> tensor<1x16x56x84x!qElemType5, {order = #NHWC}>
+  %output_22 = VPU.NCE.MaxPool(%16) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x56x84x!qElemType5, {order = #NWCH}>
+  %17 = VPU.PermuteCast(%output_22) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x16x56x84x!qElemType5, {order = #NWCH}> -> tensor<1x84x16x56x!qElemType5>
+  %18 = VPU.ShapeCast {shape = [1, 24, 56, 56]} inputs(%17 : tensor<1x84x16x56x!qElemType5>) -> tensor<1x24x56x56x!qElemType5>
+  %19 = VPU.QuantizeCast(%18) {dstElemType = ui8} : tensor<1x24x56x56x!qElemType5> -> tensor<1x24x56x56xui8>
+  %20 = VPU.ShapeCast {shape = [1, 48, 56, 28]} inputs(%14 : tensor<1x16x84x56xf16, {order = #NHWC}>) -> tensor<1x48x56x28xf16, {order = #NHWC}>
+  %output_23 = VPU.NCE.DepthConvolution(%20, %cst_13, %cst_12) rawFilterShape [48, 1, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x48x56x28xf16, {order = #NHWC}>
+  %output_24 = VPU.NCE.Convolution(%output_23, %0, %cst_11) rawFilterShape [64, 48, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x48x56x28xf16, {order = #NHWC}>, !VPU.SparseTensor<data=tensor<64x48x1x1xf16, {order = #NHWC}>, sparsity_map=tensor<64x1x1x128xi1>, is_weights, #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<64xi64>, alignment = 16 : i64>>, tensor<64x1x1x4xsi32> -> tensor<1x64x56x28xf16, {order = #NHWC}>
+  %21 = VPU.ShapeCast {shape = [1, 32, 56, 56]} inputs(%output_24 : tensor<1x64x56x28xf16, {order = #NHWC}>) -> tensor<1x32x56x56xf16, {order = #NHWC}>
+  %output_25 = VPU.NCE.Convolution(%21, %cst_3, %cst_10) rawFilterShape [144, 32, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 0 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 2.500000e-01 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x32x56x56xf16, {order = #NHWC}>, tensor<144x32x1x1x!qElemType2, {order = #NHWC}>, tensor<144x1x1x4xsi32> -> tensor<1x144x56x56x!qElemType5, {order = #NHWC}>
+  %output_26 = VPU.NCE.DepthConvolution(%output_25, %cst_9, %cst_8) rawFilterShape [144, 1, 3, 3] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 0 : i64, top = 1 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [2, 2]} -> tensor<1x144x28x28x!qElemType5, {order = #NHWC}>
+  %output_27 = VPU.NCE.Convolution(%output_26, %cst, %cst_7) rawFilterShape [32, 144, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x144x28x28x!qElemType5, {order = #NHWC}>, tensor<32x144x1x1x!qElemType, {order = #NHWC}>, tensor<32x1x1x4xsi32> -> tensor<1x32x28x28x!qElemType5, {order = #NHWC}>
+  %output_28 = VPU.NCE.Convolution(%output_27, %cst_0, %cst_6) rawFilterShape [192, 32, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x32x28x28x!qElemType5, {order = #NHWC}>, tensor<192x32x1x1x!qElemType, {order = #NHWC}>, tensor<192x1x1x4xsi32> -> tensor<1x192x28x28x!qElemType5, {order = #NHWC}>
+  %output_29 = VPU.NCE.DepthConvolution(%output_28, %cst_5, %cst_4) rawFilterShape [192, 1, 3, 3] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 1 : i64, top = 1 : i64, bottom = 1 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x192x28x28xf16>
+  return %19, %output_29 : tensor<1x24x56x56xui8>, tensor<1x192x28x28xf16>
+    // CHECK-LABEL: func.func @C24TerminalNWCHMaxPoolNoHKSwitch
+    // CHECK:       [[MP0:%.+]] = VPU.NCE.MaxPool
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>
+    // CHECK-NOT:   multiClusterStrategy = #VPU.multi_cluster_strategy<HKSwitch>
+    // CHECK:       [[LC:%.+]] = VPU.LayoutCast([[MP0]])
+    // CHECK:       [[MP1:%.+]] = VPU.NCE.MaxPool([[LC]])
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>
+    // CHECK-NOT:   multiClusterStrategy = #VPU.multi_cluster_strategy<HKSwitch>
+    // CHECK:       VPU.PermuteCast([[MP1]])
+}
+
+// -----
+
+!qElemType = !quant.uniform<u8:f16, 0.019999999552965164:128>
+!qElemType1 = !quant.uniform<i8:f16, 1.000000e+00>
+!qElemType2 = !quant.uniform<i8:f16, 0.019999999552965164>
+!qElemType3 = !quant.uniform<u8:f16, 1.000000e-01:128>
+!qElemType4 = !quant.uniform<u8:f16, 5.000000e-02:128>
+!qElemType5 = !quant.uniform<u8:f16, 0.079999998504040284:128>
+!qElemType6 = !quant.uniform<u8:f16, 1.000000e+00>
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+#NWCH = affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>
+
+func.func @C40TerminalNWCHMaxPoolControlSOH(%arg0: tensor<1x16x98x80x!qElemType4, {order = #NHWC}>, %arg1: tensor<1x16x98x80x!qElemType4, {order = #NHWC}>) -> (tensor<1x40x56x56xui8>, tensor<1x192x28x28xf16>) {
+  %cst = const.Declare tensor<32x240x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<32x240x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reorder<#NHWC>]
+  %cst_0 = const.Declare tensor<192x32x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<192x32x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reorder<#NHWC>]
+  %cst_1 = const.Declare tensor<192x1x1x4xsi32> = dense<1> : tensor<192x1x1x4xsi32>
+  %cst_2 = const.Declare tensor<192x16x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<192x1x3x3xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reshape<[192, 9, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 7, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_3 = const.Declare tensor<192x1x1x4xsi32> = dense<1> : tensor<192x1x1x4xsi32>
+  %cst_4 = const.Declare tensor<32x1x1x4xsi32> = dense<1> : tensor<32x1x1x4xsi32>
+  %cst_5 = const.Declare tensor<240x1x1x4xsi32> = dense<1> : tensor<240x1x1x4xsi32>
+  %cst_6 = const.Declare tensor<240x16x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<240x1x3x3xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reshape<[240, 9, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 7, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_7 = const.Declare tensor<240x1x1x4xsi32> = dense<1> : tensor<240x1x1x4xsi32>
+  %cst_8 = const.Declare tensor<80x1x1x4xsi32> = dense<1> : tensor<80x1x1x4xsi32>
+  %cst_9 = const.Declare tensor<80x16x1x1xf16, {order = #NHWC}> = dense<8.000000e-02> : tensor<1x1x1x1xf32>, [#const.Reshape<[1, 1, 1, 1]>, #const.CastElemType<f16>, #const.Reorder<#NHWC>, #const.Broadcast<0 : i64, 80 : i64>, #const.Reorder<#NCHW>, #const.Reshape<[80, 1, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 15, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_11 = const.Declare tensor<240x48x1x1x!qElemType2, {order = #NHWC}> = dense<1> : tensor<240x40x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.Reorder<#NHWC>, #const.PadWithZero<[0, 0, 0, 0], [0, 8, 0, 0]>]
+  %cst_12 = const.Declare tensor<48x48x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<48x48x1x1xui8, {order = #NHWC}>, [#const.CastElemType<!qElemType>, #const.Sparsify<false>]
+  %cst_13 = const.Declare tensor<48x1x1x128xi1> = dense<1> : tensor<48x48x1x1xui8, {order = #NHWC}>, [#const.CastElemType<!qElemType>, #const.GetSparsityMap]
+  %output_15 = VPU.NCE.Eltwise(%arg0, %arg1) {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, quant_mult = [25600], quant_shift = [30], quant_post_shift = 0 : i64, in1_quant_mult = [26214], in2_quant_mult = [26214], fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>} -> tensor<1x16x98x80x!qElemType5, {order = #NHWC}>
+  %11 = VPU.QuantizeCast(%output_15) {dstElemType = !qElemType6} : tensor<1x16x98x80x!qElemType5, {order = #NHWC}> -> tensor<1x16x98x80x!qElemType6, {order = #NHWC}>
+  %12 = VPU.NCE.AveragePool(%11) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 0 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, quant_mult = [16384], quant_shift = [14], quant_post_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, strides = [1, 1]} -> tensor<1x16x98x80xf16, {order = #NHWC}>
+  %13 = VPU.ShapeCast {shape = [1, 16, 56, 140]} inputs(%output_15 : tensor<1x16x98x80x!qElemType5, {order = #NHWC}>) -> tensor<1x16x56x140x!qElemType5, {order = #NHWC}>
+  %output_16 = VPU.NCE.MaxPool(%13) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x56x140x!qElemType5, {order = #NWCH}>
+  %14 = VPU.LayoutCast(%output_16) {dst_order = #NHWC} : tensor<1x16x56x140x!qElemType5, {order = #NWCH}> -> tensor<1x16x56x140x!qElemType5, {order = #NHWC}>
+  %output_17 = VPU.NCE.MaxPool(%14) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x56x140x!qElemType5, {order = #NWCH}>
+  %15 = VPU.PermuteCast(%output_17) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x16x56x140x!qElemType5, {order = #NWCH}> -> tensor<1x140x16x56x!qElemType5>
+  %16 = VPU.ShapeCast {shape = [1, 40, 56, 56]} inputs(%15 : tensor<1x140x16x56x!qElemType5>) -> tensor<1x40x56x56x!qElemType5>
+  %17 = VPU.QuantizeCast(%16) {dstElemType = ui8} : tensor<1x40x56x56x!qElemType5> -> tensor<1x40x56x56xui8>
+  %18 = VPU.ShapeCast {shape = [1, 80, 56, 28]} inputs(%12 : tensor<1x16x98x80xf16, {order = #NHWC}>) -> tensor<1x80x56x28xf16, {order = #NHWC}>
+  %output_18 = VPU.NCE.DepthConvolution(%18, %cst_9, %cst_8) rawFilterShape [80, 1, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x80x56x28xf16, {order = #NHWC}>
+  %19 = VPU.ShapeCast {shape = [1, 40, 56, 56]} inputs(%output_18 : tensor<1x80x56x28xf16, {order = #NHWC}>) -> tensor<1x40x56x56xf16, {order = #NHWC}>
+  %20 = VPU.Expand(%19) {pads_begin = [0, 0, 0, 0], pads_end = [0, 8, 0, 0]} : tensor<1x40x56x56xf16, {order = #NHWC}> -> tensor<1x48x56x56xf16, {order = #NHWC}>
+  %output_19 = VPU.NCE.Convolution(%20, %cst_11, %cst_7) rawFilterShape [240, 48, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 0 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 2.500000e-01 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x48x56x56xf16, {order = #NHWC}>, tensor<240x48x1x1x!qElemType2, {order = #NHWC}>, tensor<240x1x1x4xsi32> -> tensor<1x240x56x56x!qElemType5, {order = #NHWC}>
+  %output_20 = VPU.NCE.DepthConvolution(%output_19, %cst_6, %cst_5) rawFilterShape [240, 1, 3, 3] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 0 : i64, top = 1 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [2, 2]} -> tensor<1x240x28x28x!qElemType5, {order = #NHWC}>
+  %output_21 = VPU.NCE.Convolution(%output_20, %cst, %cst_4) rawFilterShape [32, 240, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x240x28x28x!qElemType5, {order = #NHWC}>, tensor<32x240x1x1x!qElemType, {order = #NHWC}>, tensor<32x1x1x4xsi32> -> tensor<1x32x28x28x!qElemType5, {order = #NHWC}>
+  %output_22 = VPU.NCE.Convolution(%output_21, %cst_0, %cst_3) rawFilterShape [192, 32, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x32x28x28x!qElemType5, {order = #NHWC}>, tensor<192x32x1x1x!qElemType, {order = #NHWC}>, tensor<192x1x1x4xsi32> -> tensor<1x192x28x28x!qElemType5, {order = #NHWC}>
+  %output_23 = VPU.NCE.DepthConvolution(%output_22, %cst_2, %cst_1) rawFilterShape [192, 1, 3, 3] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 1 : i64, top = 1 : i64, bottom = 1 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x192x28x28xf16>
+  return %17, %output_23 : tensor<1x40x56x56xui8>, tensor<1x192x28x28xf16>
+    // CHECK-LABEL: func.func @C40TerminalNWCHMaxPoolControlSOH
+    // CHECK:       [[MP0:%.+]] = VPU.NCE.MaxPool
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>
+    // CHECK:       [[LC:%.+]] = VPU.LayoutCast([[MP0]])
+    // CHECK:       [[MP1:%.+]] = VPU.NCE.MaxPool([[LC]])
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>
+    // CHECK-NOT:   multiClusterStrategy = #VPU.multi_cluster_strategy<HKSwitch>
+    // CHECK:       VPU.PermuteCast([[MP1]])
+}
+
+// -----
+
+!qElemType = !quant.uniform<u8:f16, 0.019999999552965164:128>
+!qElemType1 = !quant.uniform<i8:f16, 1.000000e+00>
+!qElemType2 = !quant.uniform<i8:f16, 0.019999999552965164>
+!qElemType3 = !quant.uniform<u8:f16, 1.000000e-01:128>
+!qElemType4 = !quant.uniform<u8:f16, 5.000000e-02:128>
+!qElemType5 = !quant.uniform<u8:f16, 0.079999998504040284:128>
+!qElemType6 = !quant.uniform<u8:f16, 1.000000e+00>
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+#NWCH = affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>
+
+
+func.func @C24AlignedNWCHMaxPoolAllowsHKSwitch(%arg0: tensor<1x16x96x64x!qElemType4, {order = #NHWC}>, %arg1: tensor<1x16x96x64x!qElemType4, {order = #NHWC}>) -> (tensor<1x24x64x64xui8>, tensor<1x192x32x32xf16>) {
+  %cst = const.Declare tensor<32x144x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<32x144x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reorder<#NHWC>]
+  %cst_0 = const.Declare tensor<192x32x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<192x32x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reorder<#NHWC>]
+  %cst_3 = const.Declare tensor<144x32x1x1x!qElemType2, {order = #NHWC}> = dense<1> : tensor<144x24x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.Reorder<#NHWC>, #const.PadWithZero<[0, 0, 0, 0], [0, 8, 0, 0]>]
+  %cst_4 = const.Declare tensor<192x1x1x4xsi32> = dense<1> : tensor<192x1x1x4xsi32>
+  %cst_5 = const.Declare tensor<192x16x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<192x1x3x3xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reshape<[192, 9, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 7, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_6 = const.Declare tensor<192x1x1x4xsi32> = dense<1> : tensor<192x1x1x4xsi32>
+  %cst_7 = const.Declare tensor<32x1x1x4xsi32> = dense<1> : tensor<32x1x1x4xsi32>
+  %cst_8 = const.Declare tensor<144x1x1x4xsi32> = dense<1> : tensor<144x1x1x4xsi32>
+  %cst_9 = const.Declare tensor<144x16x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<144x1x3x3xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reshape<[144, 9, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 7, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_10 = const.Declare tensor<144x1x1x4xsi32> = dense<1> : tensor<144x1x1x4xsi32>
+  %cst_11 = const.Declare tensor<64x1x1x4xsi32> = dense<1> : tensor<64x1x1x4xsi32>
+  %cst_12 = const.Declare tensor<48x1x1x4xsi32> = dense<1> : tensor<48x1x1x4xsi32>
+  %cst_13 = const.Declare tensor<48x16x1x1xf16, {order = #NHWC}> = dense<8.000000e-02> : tensor<1x1x1x1xf32>, [#const.Reshape<[1, 1, 1, 1]>, #const.CastElemType<f16>, #const.Reorder<#NHWC>, #const.Broadcast<0 : i64, 48 : i64>, #const.Reorder<#NCHW>, #const.Reshape<[48, 1, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 15, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_16 = const.Declare tensor<64x48x1x1xf16, {order = #NHWC}> = dense<1.0> : tensor<64x48x1x1xf16, {order = #NHWC}>, [#const.Sparsify<false>]
+  %cst_17 = const.Declare tensor<64x1x1x128xi1> = dense<1.0> : tensor<64x48x1x1xf16, {order = #NHWC}>, [#const.GetSparsityMap]
+  %0 = VPU.GroupSparseTensor(%cst_16, %cst_17) {is_weights, sparsity_compression = #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<64xi64>, alignment = 16 : i64>} -> !VPU.SparseTensor<data=tensor<64x48x1x1xf16, {order = #NHWC}>, sparsity_map=tensor<64x1x1x128xi1>, is_weights, #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<64xi64>, alignment = 16 : i64>>
+  %output_20 = VPU.NCE.Eltwise(%arg0, %arg1) {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, quant_mult = [25600], quant_shift = [30], quant_post_shift = 0 : i64, in1_quant_mult = [26214], in2_quant_mult = [26214], fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>} -> tensor<1x16x96x64x!qElemType5, {order = #NHWC}>
+  %13 = VPU.QuantizeCast(%output_20) {dstElemType = !qElemType6} : tensor<1x16x96x64x!qElemType5, {order = #NHWC}> -> tensor<1x16x96x64x!qElemType6, {order = #NHWC}>
+  %14 = VPU.NCE.AveragePool(%13) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 0 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, quant_mult = [16384], quant_shift = [14], quant_post_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, strides = [1, 1]} -> tensor<1x16x96x64xf16, {order = #NHWC}>
+  %15 = VPU.ShapeCast {shape = [1, 16, 64, 96]} inputs(%output_20 : tensor<1x16x96x64x!qElemType5, {order = #NHWC}>) -> tensor<1x16x64x96x!qElemType5, {order = #NHWC}>
+  %output_21 = VPU.NCE.MaxPool(%15) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x64x96x!qElemType5, {order = #NWCH}>
+  %16 = VPU.LayoutCast(%output_21) {dst_order = #NHWC} : tensor<1x16x64x96x!qElemType5, {order = #NWCH}> -> tensor<1x16x64x96x!qElemType5, {order = #NHWC}>
+  %output_22 = VPU.NCE.MaxPool(%16) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x64x96x!qElemType5, {order = #NWCH}>
+  %17 = VPU.PermuteCast(%output_22) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x16x64x96x!qElemType5, {order = #NWCH}> -> tensor<1x96x16x64x!qElemType5>
+  %18 = VPU.ShapeCast {shape = [1, 24, 64, 64]} inputs(%17 : tensor<1x96x16x64x!qElemType5>) -> tensor<1x24x64x64x!qElemType5>
+  %19 = VPU.QuantizeCast(%18) {dstElemType = ui8} : tensor<1x24x64x64x!qElemType5> -> tensor<1x24x64x64xui8>
+  %20 = VPU.ShapeCast {shape = [1, 48, 64, 32]} inputs(%14 : tensor<1x16x96x64xf16, {order = #NHWC}>) -> tensor<1x48x64x32xf16, {order = #NHWC}>
+  %output_23 = VPU.NCE.DepthConvolution(%20, %cst_13, %cst_12) rawFilterShape [48, 1, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x48x64x32xf16, {order = #NHWC}>
+  %output_24 = VPU.NCE.Convolution(%output_23, %0, %cst_11) rawFilterShape [64, 48, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x48x64x32xf16, {order = #NHWC}>, !VPU.SparseTensor<data=tensor<64x48x1x1xf16, {order = #NHWC}>, sparsity_map=tensor<64x1x1x128xi1>, is_weights, #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<64xi64>, alignment = 16 : i64>>, tensor<64x1x1x4xsi32> -> tensor<1x64x64x32xf16, {order = #NHWC}>
+  %21 = VPU.ShapeCast {shape = [1, 32, 64, 64]} inputs(%output_24 : tensor<1x64x64x32xf16, {order = #NHWC}>) -> tensor<1x32x64x64xf16, {order = #NHWC}>
+  %output_25 = VPU.NCE.Convolution(%21, %cst_3, %cst_10) rawFilterShape [144, 32, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 0 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 2.500000e-01 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x32x64x64xf16, {order = #NHWC}>, tensor<144x32x1x1x!qElemType2, {order = #NHWC}>, tensor<144x1x1x4xsi32> -> tensor<1x144x64x64x!qElemType5, {order = #NHWC}>
+  %output_26 = VPU.NCE.DepthConvolution(%output_25, %cst_9, %cst_8) rawFilterShape [144, 1, 3, 3] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 0 : i64, top = 1 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [2, 2]} -> tensor<1x144x32x32x!qElemType5, {order = #NHWC}>
+  %output_27 = VPU.NCE.Convolution(%output_26, %cst, %cst_7) rawFilterShape [32, 144, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x144x32x32x!qElemType5, {order = #NHWC}>, tensor<32x144x1x1x!qElemType, {order = #NHWC}>, tensor<32x1x1x4xsi32> -> tensor<1x32x32x32x!qElemType5, {order = #NHWC}>
+  %output_28 = VPU.NCE.Convolution(%output_27, %cst_0, %cst_6) rawFilterShape [192, 32, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x32x32x32x!qElemType5, {order = #NHWC}>, tensor<192x32x1x1x!qElemType, {order = #NHWC}>, tensor<192x1x1x4xsi32> -> tensor<1x192x32x32x!qElemType5, {order = #NHWC}>
+  %output_29 = VPU.NCE.DepthConvolution(%output_28, %cst_5, %cst_4) rawFilterShape [192, 1, 3, 3] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 1 : i64, top = 1 : i64, bottom = 1 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x192x32x32xf16>
+  return %19, %output_29 : tensor<1x24x64x64xui8>, tensor<1x192x32x32xf16>
+    // CHECK-LABEL: func.func @C24AlignedNWCHMaxPoolAllowsHKSwitch
+    // CHECK:       [[MP0:%.+]] = VPU.NCE.MaxPool
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>
+    // CHECK:       [[LC:%.+]] = VPU.LayoutCast([[MP0]])
+    // CHECK:       [[MP1:%.+]] = VPU.NCE.MaxPool([[LC]])
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<HKSwitch>
+    // CHECK:       VPU.PermuteCast([[MP1]])
+}
+
+// -----
+
+!qElemType = !quant.uniform<u8:f16, 0.019999999552965164:128>
+!qElemType1 = !quant.uniform<i8:f16, 1.000000e+00>
+!qElemType2 = !quant.uniform<i8:f16, 0.019999999552965164>
+!qElemType3 = !quant.uniform<u8:f16, 1.000000e-01:128>
+!qElemType4 = !quant.uniform<u8:f16, 5.000000e-02:128>
+!qElemType5 = !quant.uniform<u8:f16, 0.079999998504040284:128>
+!qElemType6 = !quant.uniform<u8:f16, 1.000000e+00>
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+#NWCH = affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>
+
+func.func @C8TerminalNWCHMaxPoolNoHKSwitch(%arg0: tensor<1x16x49x32x!qElemType4, {order = #NHWC}>, %arg1: tensor<1x16x49x32x!qElemType4, {order = #NHWC}>) -> (tensor<1x8x56x56xui8>, tensor<1x192x28x28xf16>) {
+  %cst = const.Declare tensor<32x48x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<32x48x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reorder<#NHWC>]
+  %cst_0 = const.Declare tensor<192x32x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<192x32x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reorder<#NHWC>]
+  %cst_3 = const.Declare tensor<48x16x1x1x!qElemType2, {order = #NHWC}> = dense<1> : tensor<48x8x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.Reorder<#NHWC>, #const.PadWithZero<[0, 0, 0, 0], [0, 8, 0, 0]>]
+  %cst_4 = const.Declare tensor<192x1x1x4xsi32> = dense<1> : tensor<192x1x1x4xsi32>
+  %cst_5 = const.Declare tensor<192x16x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<192x1x3x3xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reshape<[192, 9, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 7, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_6 = const.Declare tensor<192x1x1x4xsi32> = dense<1> : tensor<192x1x1x4xsi32>
+  %cst_7 = const.Declare tensor<32x1x1x4xsi32> = dense<1> : tensor<32x1x1x4xsi32>
+  %cst_8 = const.Declare tensor<48x1x1x4xsi32> = dense<1> : tensor<48x1x1x4xsi32>
+  %cst_9 = const.Declare tensor<48x16x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<48x1x3x3xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reshape<[48, 9, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 7, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_10 = const.Declare tensor<48x1x1x4xsi32> = dense<1> : tensor<48x1x1x4xsi32>
+  %cst_11 = const.Declare tensor<32x1x1x4xsi32> = dense<1> : tensor<32x1x1x4xsi32>
+  %cst_12 = const.Declare tensor<16x1x1x4xsi32> = dense<1> : tensor<16x1x1x4xsi32>
+  %cst_13 = const.Declare tensor<16x16x1x1xf16, {order = #NHWC}> = dense<8.000000e-02> : tensor<1x1x1x1xf32>, [#const.Reshape<[1, 1, 1, 1]>, #const.CastElemType<f16>, #const.Reorder<#NHWC>, #const.Broadcast<0 : i64, 16 : i64>, #const.Reorder<#NCHW>, #const.Reshape<[16, 1, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 15, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_16 = const.Declare tensor<32x16x1x1xf16, {order = #NHWC}> = dense<1.0> : tensor<32x16x1x1xf16, {order = #NHWC}>, [#const.Sparsify<false>]
+  %cst_17 = const.Declare tensor<32x1x1x128xi1> = dense<1.0> : tensor<32x16x1x1xf16, {order = #NHWC}>, [#const.GetSparsityMap]
+  %0 = VPU.GroupSparseTensor(%cst_16, %cst_17) {is_weights, sparsity_compression = #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<32xi64>, alignment = 16 : i64>} -> !VPU.SparseTensor<data=tensor<32x16x1x1xf16, {order = #NHWC}>, sparsity_map=tensor<32x1x1x128xi1>, is_weights, #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<32xi64>, alignment = 16 : i64>>
+  %output_20 = VPU.NCE.Eltwise(%arg0, %arg1) {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, quant_mult = [25600], quant_shift = [30], quant_post_shift = 0 : i64, in1_quant_mult = [26214], in2_quant_mult = [26214], fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>} -> tensor<1x16x49x32x!qElemType5, {order = #NHWC}>
+  %13 = VPU.QuantizeCast(%output_20) {dstElemType = !qElemType6} : tensor<1x16x49x32x!qElemType5, {order = #NHWC}> -> tensor<1x16x49x32x!qElemType6, {order = #NHWC}>
+  %14 = VPU.NCE.AveragePool(%13) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 0 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, quant_mult = [16384], quant_shift = [14], quant_post_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, strides = [1, 1]} -> tensor<1x16x49x32xf16, {order = #NHWC}>
+  %15 = VPU.ShapeCast {shape = [1, 16, 56, 28]} inputs(%output_20 : tensor<1x16x49x32x!qElemType5, {order = #NHWC}>) -> tensor<1x16x56x28x!qElemType5, {order = #NHWC}>
+  %output_21 = VPU.NCE.MaxPool(%15) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x56x28x!qElemType5, {order = #NWCH}>
+  %16 = VPU.LayoutCast(%output_21) {dst_order = #NHWC} : tensor<1x16x56x28x!qElemType5, {order = #NWCH}> -> tensor<1x16x56x28x!qElemType5, {order = #NHWC}>
+  %output_22 = VPU.NCE.MaxPool(%16) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x56x28x!qElemType5, {order = #NWCH}>
+  %17 = VPU.PermuteCast(%output_22) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x16x56x28x!qElemType5, {order = #NWCH}> -> tensor<1x28x16x56x!qElemType5>
+  %18 = VPU.ShapeCast {shape = [1, 8, 56, 56]} inputs(%17 : tensor<1x28x16x56x!qElemType5>) -> tensor<1x8x56x56x!qElemType5>
+  %19 = VPU.QuantizeCast(%18) {dstElemType = ui8} : tensor<1x8x56x56x!qElemType5> -> tensor<1x8x56x56xui8>
+  %20 = VPU.ShapeCast {shape = [1, 16, 56, 28]} inputs(%14 : tensor<1x16x49x32xf16, {order = #NHWC}>) -> tensor<1x16x56x28xf16, {order = #NHWC}>
+  %output_23 = VPU.NCE.DepthConvolution(%20, %cst_13, %cst_12) rawFilterShape [16, 1, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x56x28xf16, {order = #NHWC}>
+  %output_24 = VPU.NCE.Convolution(%output_23, %0, %cst_11) rawFilterShape [32, 16, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x16x56x28xf16, {order = #NHWC}>, !VPU.SparseTensor<data=tensor<32x16x1x1xf16, {order = #NHWC}>, sparsity_map=tensor<32x1x1x128xi1>, is_weights, #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<32xi64>, alignment = 16 : i64>>, tensor<32x1x1x4xsi32> -> tensor<1x32x56x28xf16, {order = #NHWC}>
+  %21 = VPU.ShapeCast {shape = [1, 16, 56, 56]} inputs(%output_24 : tensor<1x32x56x28xf16, {order = #NHWC}>) -> tensor<1x16x56x56xf16, {order = #NHWC}>
+  %output_25 = VPU.NCE.Convolution(%21, %cst_3, %cst_10) rawFilterShape [48, 16, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 0 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 2.500000e-01 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x16x56x56xf16, {order = #NHWC}>, tensor<48x16x1x1x!qElemType2, {order = #NHWC}>, tensor<48x1x1x4xsi32> -> tensor<1x48x56x56x!qElemType5, {order = #NHWC}>
+  %output_26 = VPU.NCE.DepthConvolution(%output_25, %cst_9, %cst_8) rawFilterShape [48, 1, 3, 3] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 0 : i64, top = 1 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [2, 2]} -> tensor<1x48x28x28x!qElemType5, {order = #NHWC}>
+  %output_27 = VPU.NCE.Convolution(%output_26, %cst, %cst_7) rawFilterShape [32, 48, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x48x28x28x!qElemType5, {order = #NHWC}>, tensor<32x48x1x1x!qElemType, {order = #NHWC}>, tensor<32x1x1x4xsi32> -> tensor<1x32x28x28x!qElemType5, {order = #NHWC}>
+  %output_28 = VPU.NCE.Convolution(%output_27, %cst_0, %cst_6) rawFilterShape [192, 32, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x32x28x28x!qElemType5, {order = #NHWC}>, tensor<192x32x1x1x!qElemType, {order = #NHWC}>, tensor<192x1x1x4xsi32> -> tensor<1x192x28x28x!qElemType5, {order = #NHWC}>
+  %output_29 = VPU.NCE.DepthConvolution(%output_28, %cst_5, %cst_4) rawFilterShape [192, 1, 3, 3] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 1 : i64, top = 1 : i64, bottom = 1 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x192x28x28xf16>
+  return %19, %output_29 : tensor<1x8x56x56xui8>, tensor<1x192x28x28xf16>
+    // CHECK-LABEL: func.func @C8TerminalNWCHMaxPoolNoHKSwitch
+    // CHECK:       [[MP0:%.+]] = VPU.NCE.MaxPool
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>
+    // CHECK-NOT:   multiClusterStrategy = #VPU.multi_cluster_strategy<HKSwitch>
+    // CHECK:       [[LC:%.+]] = VPU.LayoutCast([[MP0]])
+    // CHECK:       [[MP1:%.+]] = VPU.NCE.MaxPool([[LC]])
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>
+    // CHECK-NOT:   multiClusterStrategy = #VPU.multi_cluster_strategy<HKSwitch>
+    // CHECK:       VPU.PermuteCast([[MP1]])
+}
+
+// -----
+
+!qElemType = !quant.uniform<u8:f16, 0.019999999552965164:128>
+!qElemType1 = !quant.uniform<i8:f16, 1.000000e+00>
+!qElemType2 = !quant.uniform<i8:f16, 0.019999999552965164>
+!qElemType3 = !quant.uniform<u8:f16, 1.000000e-01:128>
+!qElemType4 = !quant.uniform<u8:f16, 5.000000e-02:128>
+!qElemType5 = !quant.uniform<u8:f16, 0.079999998504040284:128>
+!qElemType6 = !quant.uniform<u8:f16, 1.000000e+00>
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+#NWCH = affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>
+
+func.func @C24H28TerminalNWCHMaxPoolNoHKSwitch(%arg0: tensor<1x16x42x28x!qElemType4, {order = #NHWC}>, %arg1: tensor<1x16x42x28x!qElemType4, {order = #NHWC}>) -> (tensor<1x24x28x28xui8>, tensor<1x192x14x14xf16>) {
+  %cst = const.Declare tensor<32x144x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<32x144x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reorder<#NHWC>]
+  %cst_0 = const.Declare tensor<192x32x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<192x32x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reorder<#NHWC>]
+  %cst_3 = const.Declare tensor<144x32x1x1x!qElemType2, {order = #NHWC}> = dense<1> : tensor<144x24x1x1xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.Reorder<#NHWC>, #const.PadWithZero<[0, 0, 0, 0], [0, 8, 0, 0]>]
+  %cst_4 = const.Declare tensor<192x1x1x4xsi32> = dense<1> : tensor<192x1x1x4xsi32>
+  %cst_5 = const.Declare tensor<192x16x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<192x1x3x3xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reshape<[192, 9, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 7, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_6 = const.Declare tensor<192x1x1x4xsi32> = dense<1> : tensor<192x1x1x4xsi32>
+  %cst_7 = const.Declare tensor<32x1x1x4xsi32> = dense<1> : tensor<32x1x1x4xsi32>
+  %cst_8 = const.Declare tensor<144x1x1x4xsi32> = dense<1> : tensor<144x1x1x4xsi32>
+  %cst_9 = const.Declare tensor<144x16x1x1x!qElemType, {order = #NHWC}> = dense<1> : tensor<144x1x3x3xsi8>, [#const.CastElemType<si8>, #const.CastElemType<!qElemType1>, #const.CastElemType<!qElemType2>, #const.ConvertElemType<!qElemType>, #const.Reshape<[144, 9, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 7, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_10 = const.Declare tensor<144x1x1x4xsi32> = dense<1> : tensor<144x1x1x4xsi32>
+  %cst_11 = const.Declare tensor<64x1x1x4xsi32> = dense<1> : tensor<64x1x1x4xsi32>
+  %cst_12 = const.Declare tensor<48x1x1x4xsi32> = dense<1> : tensor<48x1x1x4xsi32>
+  %cst_13 = const.Declare tensor<48x16x1x1xf16, {order = #NHWC}> = dense<8.000000e-02> : tensor<1x1x1x1xf32>, [#const.Reshape<[1, 1, 1, 1]>, #const.CastElemType<f16>, #const.Reorder<#NHWC>, #const.Broadcast<0 : i64, 48 : i64>, #const.Reorder<#NCHW>, #const.Reshape<[48, 1, 1, 1]>, #const.PadWithZero<[0, 0, 0, 0], [0, 15, 0, 0]>, #const.Reorder<#NHWC>]
+  %cst_16 = const.Declare tensor<64x48x1x1xf16, {order = #NHWC}> = dense<1.0> : tensor<64x48x1x1xf16, {order = #NHWC}>, [#const.Sparsify<false>]
+  %cst_17 = const.Declare tensor<64x1x1x128xi1> = dense<1.0> : tensor<64x48x1x1xf16, {order = #NHWC}>, [#const.GetSparsityMap]
+  %0 = VPU.GroupSparseTensor(%cst_16, %cst_17) {is_weights, sparsity_compression = #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<64xi64>, alignment = 16 : i64>} -> !VPU.SparseTensor<data=tensor<64x48x1x1xf16, {order = #NHWC}>, sparsity_map=tensor<64x1x1x128xi1>, is_weights, #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<64xi64>, alignment = 16 : i64>>
+  %output_20 = VPU.NCE.Eltwise(%arg0, %arg1) {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, op_type = #VPU.eltwise_type<ADD>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, quant_mult = [25600], quant_shift = [30], quant_post_shift = 0 : i64, in1_quant_mult = [26214], in2_quant_mult = [26214], fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>} -> tensor<1x16x42x28x!qElemType5, {order = #NHWC}>
+  %13 = VPU.QuantizeCast(%output_20) {dstElemType = !qElemType6} : tensor<1x16x42x28x!qElemType5, {order = #NHWC}> -> tensor<1x16x42x28x!qElemType6, {order = #NHWC}>
+  %14 = VPU.NCE.AveragePool(%13) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 0 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, quant_mult = [16384], quant_shift = [14], quant_post_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, strides = [1, 1]} -> tensor<1x16x42x28xf16, {order = #NHWC}>
+  %15 = VPU.ShapeCast {shape = [1, 16, 28, 42]} inputs(%output_20 : tensor<1x16x42x28x!qElemType5, {order = #NHWC}>) -> tensor<1x16x28x42x!qElemType5, {order = #NHWC}>
+  %output_21 = VPU.NCE.MaxPool(%15) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x28x42x!qElemType5, {order = #NWCH}>
+  %16 = VPU.LayoutCast(%output_21) {dst_order = #NHWC} : tensor<1x16x28x42x!qElemType5, {order = #NWCH}> -> tensor<1x16x28x42x!qElemType5, {order = #NHWC}>
+  %output_22 = VPU.NCE.MaxPool(%16) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x28x42x!qElemType5, {order = #NWCH}>
+  %17 = VPU.PermuteCast(%output_22) {dst_order = #NCHW, mem_perm = #NCHW} : tensor<1x16x28x42x!qElemType5, {order = #NWCH}> -> tensor<1x42x16x28x!qElemType5>
+  %18 = VPU.ShapeCast {shape = [1, 24, 28, 28]} inputs(%17 : tensor<1x42x16x28x!qElemType5>) -> tensor<1x24x28x28x!qElemType5>
+  %19 = VPU.QuantizeCast(%18) {dstElemType = ui8} : tensor<1x24x28x28x!qElemType5> -> tensor<1x24x28x28xui8>
+  %20 = VPU.ShapeCast {shape = [1, 48, 28, 14]} inputs(%14 : tensor<1x16x42x28xf16, {order = #NHWC}>) -> tensor<1x48x28x14xf16, {order = #NHWC}>
+  %output_23 = VPU.NCE.DepthConvolution(%20, %cst_13, %cst_12) rawFilterShape [48, 1, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x48x28x14xf16, {order = #NHWC}>
+  %output_24 = VPU.NCE.Convolution(%output_23, %0, %cst_11) rawFilterShape [64, 48, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x48x28x14xf16, {order = #NHWC}>, !VPU.SparseTensor<data=tensor<64x48x1x1xf16, {order = #NHWC}>, sparsity_map=tensor<64x1x1x128xi1>, is_weights, #VPU.SparsityCompression<axis = 0 : i64, numElems = dense<1> : tensor<64xi64>, alignment = 16 : i64>>, tensor<64x1x1x4xsi32> -> tensor<1x64x28x14xf16, {order = #NHWC}>
+  %21 = VPU.ShapeCast {shape = [1, 32, 28, 28]} inputs(%output_24 : tensor<1x64x28x14xf16, {order = #NHWC}>) -> tensor<1x32x28x28xf16, {order = #NHWC}>
+  %output_25 = VPU.NCE.Convolution(%21, %cst_3, %cst_10) rawFilterShape [144, 32, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 0 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 2.500000e-01 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x32x28x28xf16, {order = #NHWC}>, tensor<144x32x1x1x!qElemType2, {order = #NHWC}>, tensor<144x1x1x4xsi32> -> tensor<1x144x28x28x!qElemType5, {order = #NHWC}>
+  %output_26 = VPU.NCE.DepthConvolution(%output_25, %cst_9, %cst_8) rawFilterShape [144, 1, 3, 3] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 0 : i64, top = 1 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [2, 2]} -> tensor<1x144x14x14x!qElemType5, {order = #NHWC}>
+  %output_27 = VPU.NCE.Convolution(%output_26, %cst, %cst_7) rawFilterShape [32, 144, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x144x14x14x!qElemType5, {order = #NHWC}>, tensor<32x144x1x1x!qElemType, {order = #NHWC}>, tensor<32x1x1x4xsi32> -> tensor<1x32x14x14x!qElemType5, {order = #NHWC}>
+  %output_28 = VPU.NCE.Convolution(%output_27, %cst_0, %cst_6) rawFilterShape [192, 32, 1, 1] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} : tensor<1x32x14x14x!qElemType5, {order = #NHWC}>, tensor<192x32x1x1x!qElemType, {order = #NHWC}>, tensor<192x1x1x4xsi32> -> tensor<1x192x14x14x!qElemType5, {order = #NHWC}>
+  %output_29 = VPU.NCE.DepthConvolution(%output_28, %cst_5, %cst_4) rawFilterShape [192, 1, 3, 3] {mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, weight_zp = 128 : i64, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 1 : i64, top = 1 : i64, bottom = 1 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = -2147483648 : i64, clamp_high = 2147483647 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x192x14x14xf16>
+  return %19, %output_29 : tensor<1x24x28x28xui8>, tensor<1x192x14x14xf16>
+    // CHECK-LABEL: func.func @C24H28TerminalNWCHMaxPoolNoHKSwitch
+    // CHECK:       [[MP0:%.+]] = VPU.NCE.MaxPool
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>
+    // CHECK-NOT:   multiClusterStrategy = #VPU.multi_cluster_strategy<HKSwitch>
+    // CHECK:       [[LC:%.+]] = VPU.LayoutCast([[MP0]])
+    // CHECK:       [[MP1:%.+]] = VPU.NCE.MaxPool([[LC]])
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverHeight>
+    // CHECK-NOT:   multiClusterStrategy = #VPU.multi_cluster_strategy<HKSwitch>
+    // CHECK:       VPU.PermuteCast([[MP1]])
+}
