@@ -11,6 +11,7 @@
 #include "vpux/compiler/dialect/VPU/utils/const_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/cost_model/cost_model.hpp"
 #include "vpux/compiler/dialect/VPU/utils/cost_model/layer_vpunn_cost.hpp"
+#include "vpux/compiler/dialect/VPU/utils/distributed_tensor_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/generate_tiling.hpp"
 #include "vpux/compiler/dialect/VPU/utils/tile_utils.hpp"
 #include "vpux/compiler/dialect/config/IR/resources.hpp"
@@ -19,6 +20,7 @@
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/TypeSwitch.h>
+#include <climits>
 #include "mlir/IR/Iterators.h"
 
 using namespace vpux;
@@ -39,6 +41,41 @@ bool hasLargeMulticastedOutputWithMultipleUsers(VPU::ClusteredOpInterface op) {
     const auto cmxSize = VPU::getTotalCMXSize(op.getOperation());
     return static_cast<double>(outputSize.count()) >
            HK_SWITCH_MAX_OUTPUT_CMX_RATIO * static_cast<double>(cmxSize.count());
+}
+
+bool hasUnalignedHKSwitchClusterOffset(VPU::ClusteredOpInterface clusteredOp, int64_t numClusters) {
+    if (clusteredOp->getNumResults() == 0) {
+        return false;
+    }
+    const auto output = clusteredOp->getResult(0);
+    const auto outputType = mlir::cast<vpux::NDTypeInterface>(output.getType());
+    const auto order = outputType.getDimsOrder();
+    if (order != DimsOrder::NWCH || order.numDims() == 0 || order.dimAt(order.numDims() - 1) != Dims4D::Act::H) {
+        return false;
+    }
+
+    const auto distTypeIf = VPU::getDistributedOutputTypeFromOp(clusteredOp, outputType, numClusters,
+                                                                VPU::MultiClusterStrategy::HKSwitch);
+    const auto distType = mlir::dyn_cast_or_null<VPU::DistributedTensorType>(distTypeIf);
+    if (distType == nullptr) {
+        return false;
+    }
+
+    const auto offsets = distType.getPerClusterComputeShapeOffsets();
+    const auto strides = outputType.getStrides();
+    constexpr int64_t kAlignBits = 16 * CHAR_BIT;
+
+    for (const auto& offset : offsets) {
+        int64_t bitOffset = 0;
+        for (size_t axis = 0; axis < offset.size(); ++axis) {
+            const auto dim = Dim(axis);
+            bitOffset += offset[dim] * strides[dim].count();
+        }
+        if ((bitOffset % kAlignBits) != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Cost calculations read strategies from IR, so temporarily copy the map's strategies to the operations.
@@ -150,6 +187,12 @@ bool SubgraphOptimizer::isValidStrategy(VPU::ClusteredOpInterface clusteredOp, V
         case MultiClusterStrategy::HKSwitch: {
             isCompatible = op.isOperationSplitOverHeightCompatible(/*vpux::TileInfo=*/vpux::TileInfo(ShapeRef())) &&
                            op.doesLayerFitIntoCMX(MultiClusterStrategy::HKSwitch, _siblingsOpsAnalysis, Byte(0));
+            if (isCompatible && hasUnalignedHKSwitchClusterOffset(op, numTiles)) {
+                _log.debug("[Subgraph Optimizer] Skip HKSwitch for {0}: NWCH output has "
+                           "non-16B-aligned per-cluster offset",
+                           op->getLoc());
+                isCompatible = false;
+            }
             if (isCompatible && hasLargeMulticastedOutputWithMultipleUsers(op)) {
                 _log.trace("[Subgraph Optimizer] Skip HKSwitch for {0}: large multicasted output with multiple users",
                            op->getLoc());
