@@ -312,3 +312,157 @@ func.func @HandleLargeStridesConvolutionWithUpdatedStrides(%arg0: tensor<1x16x9x
 
     // CHECK:           return [[CONV]] : tensor<1x1280x1x1xf16>
 }
+
+// -----
+
+// CHECK-LABEL: @HandleLargeStridesAvgPoolStridesLargerThanInput
+// CHECK-SAME:      [[INPUT:%.+]]: tensor<2x3x32x2xf16>
+func.func @HandleLargeStridesAvgPoolStridesLargerThanInput(%arg0: tensor<2x3x32x2xf16>) -> tensor<2x3x1x1xf16> {
+    %avg_pool = IE.AvgPool(%arg0) {
+        kernel_size = [2, 2],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [33, 33]
+    } : tensor<2x3x32x2xf16> -> tensor<2x3x1x1xf16>
+
+    return %avg_pool : tensor<2x3x1x1xf16>
+
+    // CHECK:       [[SLICE:%.+]] = IE.Slice [[INPUT]] [0, 0, 0, 0] [2, 3, 2, 2] : tensor<2x3x32x2xf16> to tensor<2x3x2x2xf16>
+    // CHECK:       [[AVGPOOL:%.+]] = IE.AvgPool([[SLICE]])
+    // CHECK-SAME:      kernel_size = [2, 2]
+    // CHECK-SAME:      pads_begin = [0, 0]
+    // CHECK-SAME:      pads_end = [0, 0]
+    // CHECK-SAME:      strides = [1, 1]
+    // CHECK-SAME:      : tensor<2x3x2x2xf16> -> tensor<2x3x1x1xf16>
+    // CHECK:       return [[AVGPOOL]] : tensor<2x3x1x1xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @HandleLargeStridesAvgPoolStridesLargerThanInputOneKernelAxisCovers
+// CHECK-SAME:      [[INPUT:%.+]]: tensor<2x16x32x12xf16>
+func.func @HandleLargeStridesAvgPoolStridesLargerThanInputOneKernelAxisCovers(%arg0: tensor<2x16x32x12xf16>) -> tensor<2x16x1x1xf16> {
+    %avg_pool = IE.AvgPool(%arg0) {
+        kernel_size = [2, 12],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [33, 33]
+    } : tensor<2x16x32x12xf16> -> tensor<2x16x1x1xf16>
+
+    return %avg_pool : tensor<2x16x1x1xf16>
+
+    // CHECK:       [[SLICE:%.+]] = IE.Slice [[INPUT]] [0, 0, 0, 0] [2, 16, 2, 12] : tensor<2x16x32x12xf16> to tensor<2x16x2x12xf16>
+    // CHECK:       [[AVGPOOL:%.+]] = IE.AvgPool([[SLICE]])
+    // CHECK-SAME:      kernel_size = [2, 12]
+    // CHECK-SAME:      strides = [1, 1]
+    // CHECK-SAME:      : tensor<2x16x2x12xf16> -> tensor<2x16x1x1xf16>
+    // CHECK:       return [[AVGPOOL]] : tensor<2x16x1x1xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @HandleLargeStridesAvgPoolStridesLargerThanInputWithPadsBegin
+// CHECK-SAME:      [[INPUT:%.+]]: tensor<2x1x1x32xf16>
+func.func @HandleLargeStridesAvgPoolStridesLargerThanInputWithPadsBegin(%arg0: tensor<2x1x1x32xf16>) -> tensor<2x1x1x1xf16> {
+    %avg_pool = IE.AvgPool(%arg0) {
+        kernel_size = [2, 2],
+        pads_begin = [1, 1],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [33, 33]
+    } : tensor<2x1x1x32xf16> -> tensor<2x1x1x1xf16>
+
+    return %avg_pool : tensor<2x1x1x1xf16>
+
+    // CHECK:       [[SLICE:%.+]] = IE.Slice [[INPUT]] [0, 0, 0, 0] [2, 1, 1, 1] : tensor<2x1x1x32xf16> to tensor<2x1x1x1xf16>
+    // CHECK:       [[AVGPOOL:%.+]] = IE.AvgPool([[SLICE]])
+    // CHECK-SAME:      kernel_size = [2, 2]
+    // CHECK-SAME:      pads_begin = [1, 1]
+    // CHECK-SAME:      pads_end = [0, 0]
+    // CHECK-SAME:      strides = [1, 1]
+    // CHECK-SAME:      : tensor<2x1x1x1xf16> -> tensor<2x1x1x1xf16>
+    // CHECK:       return [[AVGPOOL]] : tensor<2x1x1x1xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @HandleLargeStridesAvgPoolStridesLargerThanInputWithFQ
+// CHECK-SAME:      [[INPUT:%.+]]: tensor<2x3x32x2xf16>
+func.func @HandleLargeStridesAvgPoolStridesLargerThanInputWithFQ(%arg0: tensor<2x3x32x2xf16>) -> tensor<2x3x1x1xf16> {
+    %low = const.Declare tensor<1x1x1x1xf16> = dense<0.0> : tensor<1x1x1x1xf16>
+    %high = const.Declare tensor<1x1x1x1xf16> = dense<1.0> : tensor<1x1x1x1xf16>
+    %fq_in = IE.FakeQuantize(%arg0, %low, %high, %low, %high) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>, levels_or_low_fp_type = 256}
+        : tensor<2x3x32x2xf16>, tensor<1x1x1x1xf16>, tensor<1x1x1x1xf16>, tensor<1x1x1x1xf16>, tensor<1x1x1x1xf16> -> tensor<2x3x32x2xf16>
+    %avg_pool = IE.AvgPool(%fq_in) {
+        kernel_size = [2, 2],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [33, 33]
+    } : tensor<2x3x32x2xf16> -> tensor<2x3x1x1xf16>
+    %fq_out = IE.FakeQuantize(%avg_pool, %low, %high, %low, %high) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>, levels_or_low_fp_type = 256}
+        : tensor<2x3x1x1xf16>, tensor<1x1x1x1xf16>, tensor<1x1x1x1xf16>, tensor<1x1x1x1xf16>, tensor<1x1x1x1xf16> -> tensor<2x3x1x1xf16>
+
+    return %fq_out : tensor<2x3x1x1xf16>
+
+    // CHECK:       [[FQ_IN:%.+]] = IE.FakeQuantize([[INPUT]]
+    // CHECK:       [[SLICE:%.+]] = IE.Slice [[FQ_IN]] [0, 0, 0, 0] [2, 3, 2, 2] : tensor<2x3x32x2xf16> to tensor<2x3x2x2xf16>
+    // CHECK:       [[FQ_SLICE:%.+]] = IE.FakeQuantize([[SLICE]]
+    // CHECK:       [[AVGPOOL:%.+]] = IE.AvgPool([[FQ_SLICE]])
+    // CHECK-SAME:      strides = [1, 1]
+    // CHECK-SAME:      : tensor<2x3x2x2xf16> -> tensor<2x3x1x1xf16>
+    // CHECK:       IE.FakeQuantize([[AVGPOOL]]
+}
+
+// -----
+
+// CHECK-LABEL: @HandleLargeStridesAvgPoolStridesEqualToInput
+// CHECK-SAME:      [[INPUT:%.+]]: tensor<2x16x40x40xf16>
+func.func @HandleLargeStridesAvgPoolStridesEqualToInput(%arg0: tensor<2x16x40x40xf16>) -> tensor<2x16x1x1xf16> {
+    %avg_pool = IE.AvgPool(%arg0) {
+        kernel_size = [2, 2],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [40, 40]
+    } : tensor<2x16x40x40xf16> -> tensor<2x16x1x1xf16>
+
+    return %avg_pool : tensor<2x16x1x1xf16>
+
+    // CHECK-NOT:   IE.MaxPool
+    // CHECK:       [[SLICE:%.+]] = IE.Slice [[INPUT]] [0, 0, 0, 0] [2, 16, 2, 2] : tensor<2x16x40x40xf16> to tensor<2x16x2x2xf16>
+    // CHECK:       [[AVGPOOL:%.+]] = IE.AvgPool([[SLICE]])
+    // CHECK-SAME:      strides = [1, 1]
+    // CHECK-SAME:      : tensor<2x16x2x2xf16> -> tensor<2x16x1x1xf16>
+    // CHECK:       return [[AVGPOOL]] : tensor<2x16x1x1xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @HandleLargeStridesAvgPoolDoNotPropagateOutputFQWithMultipleUsers
+// CHECK-SAME:      [[INPUT:%.+]]: tensor<1x16x32x32xf16>
+func.func @HandleLargeStridesAvgPoolDoNotPropagateOutputFQWithMultipleUsers(%arg0: tensor<1x16x32x32xf16>) -> (tensor<1x16x1x1xf16>, tensor<1x16x1x1xf16>) {
+    %low = const.Declare tensor<1x1x1x1xf16> = dense<0.0> : tensor<1x1x1x1xf16>
+    %high = const.Declare tensor<1x1x1x1xf16> = dense<1.0> : tensor<1x1x1x1xf16>
+    %avg_pool = IE.AvgPool(%arg0) {
+        kernel_size = [2, 2],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [33, 33]
+    } : tensor<1x16x32x32xf16> -> tensor<1x16x1x1xf16>
+    %sigmoid = IE.Sigmoid(%avg_pool) : tensor<1x16x1x1xf16> -> tensor<1x16x1x1xf16>
+    %fq = IE.FakeQuantize(%avg_pool, %low, %high, %low, %high) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>, levels_or_low_fp_type = 256}
+        : tensor<1x16x1x1xf16>, tensor<1x1x1x1xf16>, tensor<1x1x1x1xf16>, tensor<1x1x1x1xf16>, tensor<1x1x1x1xf16> -> tensor<1x16x1x1xf16>
+
+    return %sigmoid, %fq : tensor<1x16x1x1xf16>, tensor<1x16x1x1xf16>
+
+    // CHECK:       [[SLICE:%.+]] = IE.Slice [[INPUT]] [0, 0, 0, 0] [1, 16, 2, 2] : tensor<1x16x32x32xf16> to tensor<1x16x2x2xf16>
+    // CHECK:       [[AVGPOOL:%.+]] = IE.AvgPool([[SLICE]])
+    // CHECK-SAME:      strides = [1, 1]
+    // CHECK:       [[SIGMOID:%.+]] = IE.Sigmoid([[AVGPOOL]])
+    // CHECK:       [[FQ:%.+]] = IE.FakeQuantize([[AVGPOOL]]
+    // CHECK:       return [[SIGMOID]], [[FQ]]
+}
