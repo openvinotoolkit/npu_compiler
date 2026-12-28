@@ -61,6 +61,13 @@ mlir::LogicalResult vpux::IE::AddOp::verify() {
 }
 
 mlir::OpFoldResult vpux::IE::AddOp::fold(FoldAdaptor adaptor) {
+    // Folding to the first input would silently drop a fused post-op or clamp,
+    // which can change the result even when the second input is zero
+    // (for example a clamp whose minimum is above zero).
+    if (getPostOpAttr() != nullptr || getClampAttr() != nullptr) {
+        return nullptr;
+    }
+
     auto operands = adaptor.getOperands();
     VPUX_THROW_UNLESS(operands.size() == 2 || operands.size() == 3, "Wrong number of operands : {0}", operands.size());
 

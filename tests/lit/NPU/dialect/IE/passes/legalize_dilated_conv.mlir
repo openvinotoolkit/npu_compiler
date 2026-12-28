@@ -459,3 +459,65 @@ func.func @LegalizeDilatedGroupConvolutionForceSplit(%arg0: tensor<1x2048x64x64x
 
     // CHECK: return [[ADD_7]]
 }
+
+// -----
+
+// All kernel taps fall into the padding along W, no bias: the result is a zero constant.
+// CHECK-LABEL: @LegalizeDilatedConvolutionAllTapsInPaddingW
+func.func @LegalizeDilatedConvolutionAllTapsInPaddingW(%arg0: tensor<1x1x8x8xf32>) -> tensor<1x1x8x8xf32> {
+    %filter = const.Declare tensor<1x1x1x2xf32> = dense<1.0> : tensor<1x1x1x2xf32>
+    %0 = IE.Convolution(%arg0, %filter) {dilations = [1, 20], pads_begin = [0, 10], pads_end = [0, 10], strides = [1, 1]} : tensor<1x1x8x8xf32>, tensor<1x1x1x2xf32> -> tensor<1x1x8x8xf32>
+    return %0 : tensor<1x1x8x8xf32>
+
+    // CHECK-NOT: IE.Convolution
+    // CHECK: [[ZEROS:%.+]] = const.Declare tensor<1x1x8x8xf32> = dense<0.000000e+00> : tensor<1x1x8x8xf32>
+    // CHECK: return [[ZEROS]] : tensor<1x1x8x8xf32>
+}
+
+// -----
+
+// All kernel taps fall into the padding along H, with bias: the result is the per-channel
+// bias broadcast over the output shape.
+// CHECK-LABEL: @LegalizeDilatedConvolutionAllTapsInPaddingHWithBias
+func.func @LegalizeDilatedConvolutionAllTapsInPaddingHWithBias(%arg0: tensor<1x1x8x8xf32>) -> tensor<1x2x8x8xf32> {
+    %filter = const.Declare tensor<2x1x2x1xf32> = dense<1.0> : tensor<2x1x2x1xf32>
+    %bias = const.Declare tensor<1x2x1x1xf32> = dense<1.25> : tensor<1x2x1x1xf32>
+    %0 = IE.Convolution(%arg0, %filter, %bias) {dilations = [20, 1], pads_begin = [10, 0], pads_end = [10, 0], strides = [1, 1]} : tensor<1x1x8x8xf32>, tensor<2x1x2x1xf32>, tensor<1x2x1x1xf32> -> tensor<1x2x8x8xf32>
+    return %0 : tensor<1x2x8x8xf32>
+
+    // CHECK-NOT: IE.Convolution
+    // CHECK-DAG: [[BIAS:%.+]] = const.Declare tensor<1x2x1x1xf32> = dense<1.250000e+00> : tensor<1x2x1x1xf32>
+    // CHECK-DAG: [[ZEROS:%.+]] = const.Declare tensor<1x2x8x8xf32> = dense<0.000000e+00> : tensor<1x2x8x8xf32>
+    // CHECK: [[ADD:%.+]] = IE.Add([[ZEROS]], [[BIAS]]) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x2x8x8xf32>, tensor<1x2x1x1xf32> -> tensor<1x2x8x8xf32>
+    // CHECK: return [[ADD]] : tensor<1x2x8x8xf32>
+}
+
+// -----
+
+// All kernel taps fall into the padding, with bias and a fused post-op: the post-op must
+// be preserved on the replacement Add.
+// CHECK-LABEL: @LegalizeDilatedConvolutionAllTapsInPaddingWithBiasAndPostOp
+func.func @LegalizeDilatedConvolutionAllTapsInPaddingWithBiasAndPostOp(%arg0: tensor<1x1x8x8xf32>) -> tensor<1x1x8x8xf32> {
+    %filter = const.Declare tensor<1x1x1x2xf32> = dense<1.0> : tensor<1x1x1x2xf32>
+    %bias = const.Declare tensor<1x1x1x1xf32> = dense<-1.25> : tensor<1x1x1x1xf32>
+    %0 = IE.Convolution(%arg0, %filter, %bias) {dilations = [1, 20], pads_begin = [0, 10], pads_end = [0, 10], strides = [1, 1], post_op = #IE.Relu<>} : tensor<1x1x8x8xf32>, tensor<1x1x1x2xf32>, tensor<1x1x1x1xf32> -> tensor<1x1x8x8xf32>
+    return %0 : tensor<1x1x8x8xf32>
+
+    // CHECK-NOT: IE.Convolution
+    // CHECK: [[ADD:%.+]] = IE.Add({{%.+}}, {{%.+}}) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>, post_op = #IE.Relu<>} : tensor<1x1x8x8xf32>, tensor<1x1x1x1xf32> -> tensor<1x1x8x8xf32>
+    // CHECK: return [[ADD]] : tensor<1x1x8x8xf32>
+}
+
+// -----
+
+// Partially overlapping: one tap column lands inside the input, so the convolution must
+// stay on the existing split path and must not be replaced by a constant.
+// CHECK-LABEL: @LegalizeDilatedConvolutionPartiallyOverlapping
+func.func @LegalizeDilatedConvolutionPartiallyOverlapping(%arg0: tensor<1x1x8x8xf32>) -> tensor<1x1x8x8xf32> {
+    %filter = const.Declare tensor<1x1x1x2xf32> = dense<1.0> : tensor<1x1x1x2xf32>
+    %0 = IE.Convolution(%arg0, %filter) {dilations = [1, 20], pads_begin = [0, 4], pads_end = [0, 16], strides = [1, 1]} : tensor<1x1x8x8xf32>, tensor<1x1x1x2xf32> -> tensor<1x1x8x8xf32>
+    return %0 : tensor<1x1x8x8xf32>
+
+    // CHECK: IE.Convolution
+    // CHECK-NOT: dense<0.000000e+00> : tensor<1x1x8x8xf32>
+}
