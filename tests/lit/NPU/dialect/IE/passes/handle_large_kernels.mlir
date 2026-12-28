@@ -298,10 +298,10 @@ func.func @HandleLargeKernelsMaxPoolWithPadNeedAndMultiSplit(%arg0 : tensor<1x20
     // CHECK-SAME:      per_axis = #IE.Concat<axis = 3 : i64>
     // CHECK-SAME:      : tensor<1x2048x23x23xf16>, tensor<1x2048x23x1xf16> -> tensor<1x2048x23x24xf16>
     // CHECK:       [[SLICE1:%.+]] = IE.Slice [[CONCAT]]
-    // CHECK-SAME:      [0, 0, 0, 0] [1, 2048, 1, 23] : tensor<1x2048x23x24xf16> to tensor<1x2048x1x23xf16>
+    // CHECK-SAME:      [0, 0, 0, 0] [1, 2048, 1, 24] : tensor<1x2048x23x24xf16> to tensor<1x2048x1x24xf16>
     // CHECK:       IE.Concat([[CONCAT]], [[SLICE1]])
     // CHECK-SAME:      per_axis = #IE.Concat<axis = 2 : i64>
-    // CHECK-SAME:      : tensor<1x2048x23x24xf16>, tensor<1x2048x1x23xf16> -> tensor<1x2048x24x24xf16>
+    // CHECK-SAME:      : tensor<1x2048x23x24xf16>, tensor<1x2048x1x24xf16> -> tensor<1x2048x24x24xf16>
     // CHECK:       IE.MaxPool
     // CHECK-SAME:      kernel_size = [8, 8]
     // CHECK-SAME:      pads_begin = [0, 0]
@@ -350,10 +350,10 @@ func.func @HandleLargeKernelsMaxPoolWithPadNeedAndMultiSplitAsymmetric(%arg0 : t
     // CHECK-SAME:      per_axis = #IE.Concat<axis = 3 : i64>
     // CHECK-SAME:      : tensor<1x16x43x43xf16>, tensor<1x16x43x1xf16> -> tensor<1x16x43x44xf16>
     // CHECK:       [[SLICE2:%.+]] = IE.Slice [[CONCAT1]]
-    // CHECK-SAME:       [0, 0, 0, 0] [1, 16, 1, 43] : tensor<1x16x43x44xf16> to tensor<1x16x1x43xf16>
+    // CHECK-SAME:       [0, 0, 0, 0] [1, 16, 1, 44] : tensor<1x16x43x44xf16> to tensor<1x16x1x44xf16>
     // CHECK:       [[CONCAT2:%.+]] = IE.Concat([[CONCAT1]], [[SLICE2]])
     // CHECK-SAME:      per_axis = #IE.Concat<axis = 2 : i64>
-    // CHECK-SAME:      : tensor<1x16x43x44xf16>, tensor<1x16x1x43xf16> -> tensor<1x16x44x44xf16>
+    // CHECK-SAME:      : tensor<1x16x43x44xf16>, tensor<1x16x1x44xf16> -> tensor<1x16x44x44xf16>
     // CHECK:       IE.MaxPool
     // CHECK-SAME:      kernel_size = [4, 4]
     // CHECK-SAME:      pads_begin = [0, 0]
