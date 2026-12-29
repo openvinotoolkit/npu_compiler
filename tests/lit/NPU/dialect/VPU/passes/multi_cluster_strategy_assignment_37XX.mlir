@@ -3924,6 +3924,30 @@ func.func @C48ReorderNWCHMaxPoolNoHKSwitch(%arg0: tensor<1x48x32x32x!qElemType>)
 #NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
 #NWCH = affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>
 
+func.func @C144H32W16ReorderNWCHMaxPoolNoHKSwitch(%arg0: tensor<1x144x32x16x!qElemType>) -> tensor<1x144x32x16x!qElemType> {
+  %0 = VPU.PermuteCast(%arg0) {dst_order = #NHWC, mem_perm = #NCHW} : tensor<1x144x32x16x!qElemType> -> tensor<1x16x144x32x!qElemType, {order = #NHWC}>
+  %output = VPU.NCE.MaxPool(%0) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x16x144x32x!qElemType, {order = #NWCH}>
+  %1 = VPU.PermuteCast(%output) {dst_order = #NHWC, mem_perm = #NCHW} : tensor<1x16x144x32x!qElemType, {order = #NWCH}> -> tensor<1x144x32x16x!qElemType, {order = #NHWC}>
+  %output_0 = VPU.NCE.MaxPool(%1) {kernel_size = [3, 3], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 1 : i64, right = 1 : i64, top = 1 : i64, bottom = 1 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x144x32x16x!qElemType>
+  return %output_0 : tensor<1x144x32x16x!qElemType>
+
+    // CHECK-LABEL: func.func @C144H32W16ReorderNWCHMaxPoolNoHKSwitch
+    // CHECK:       [[MP0:%.+]] = VPU.NCE.MaxPool
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<Clustering>
+    // CHECK-SAME:  -> tensor<1x16x144x32x!qElemType, {order = #NWCH}>
+    // CHECK-NOT:   multiClusterStrategy = #VPU.multi_cluster_strategy<HKSwitch>
+    // CHECK:       [[PC:%.+]] = VPU.PermuteCast([[MP0]])
+    // CHECK:       VPU.NCE.MaxPool([[PC]])
+    // CHECK-SAME:  multiClusterStrategy = #VPU.multi_cluster_strategy<SplitOverKernel>
+}
+
+// -----
+
+!qElemType = !quant.uniform<u8:f16, 0.019999999552965164:128>
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+#NWCH = affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>
+
 func.func @C64ReorderNWCHMaxPoolAllowsHKSwitch(%arg0: tensor<1x64x32x32x!qElemType>) -> tensor<1x64x32x32x!qElemType> {
   %0 = VPU.PermuteCast(%arg0) {dst_order = #NHWC, mem_perm = #NCHW} : tensor<1x64x32x32x!qElemType> -> tensor<1x32x64x32x!qElemType, {order = #NHWC}>
   %output = VPU.NCE.MaxPool(%0) {kernel_size = [1, 1], mpe_engine = #VPU.MPEEngine37XX<mode = <SCL>, activation_zp = 128 : i64>, pad = #VPU.Padding<left = 0 : i64, right = 0 : i64, top = 0 : i64, bottom = 0 : i64>, ppe = #VPU.PPEInt<mode = <NOOP>, clamp_low = 0 : i64, clamp_high = 255 : i64, lrelu_mult = 1 : i64, lrelu_shift = 0 : i64, fp_prelu_alpha = 1.000000e+00 : f64>, resultSegmentSizes = array<i32: 1, 0, 0, 0>, strides = [1, 1]} -> tensor<1x32x64x32x!qElemType, {order = #NWCH}>
