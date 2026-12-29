@@ -150,3 +150,49 @@ func.func @DoNotReshapeInputForMaxPoolWithDifferentKnernelAndStrideOnH(%arg0 : t
 
     // CHECK: return [[MAXPOOL]] : tensor<1x128x199x1xf16>
 }
+
+// -----
+
+// The only pooling window covers the first seven of twelve elements.
+// CHECK-LABEL: @KeepPartialMaxPoolWindowOnWidth
+// CHECK-SAME:    [[ARG_0:%[^:]+]]: tensor<1x64x1x12xf16>
+func.func @KeepPartialMaxPoolWindowOnWidth(%arg0 : tensor<1x64x1x12xf16>) -> (tensor<1x64x1x1xf16>) {
+    %max_pool = IE.MaxPool(%arg0) {
+        kernel_size = [1, 7],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [1, 7]
+    } : tensor<1x64x1x12xf16> -> tensor<1x64x1x1xf16>
+
+    return %max_pool : tensor<1x64x1x1xf16>
+    // CHECK-NOT:   IE.AffineReshape
+    // CHECK:       [[POOL:%.+]] = IE.MaxPool([[ARG_0]])
+    // CHECK-SAME:  kernel_size = [1, 7]
+    // CHECK-SAME:  strides = [1, 7]
+    // CHECK-SAME:  tensor<1x64x1x12xf16> -> tensor<1x64x1x1xf16>
+    // CHECK:       return [[POOL]]
+}
+
+// -----
+
+// The only pooling window covers the first seven of twelve elements.
+// CHECK-LABEL: @KeepPartialMaxPoolWindowOnHeight
+// CHECK-SAME:    [[ARG_0:%[^:]+]]: tensor<1x64x12x1xf16>
+func.func @KeepPartialMaxPoolWindowOnHeight(%arg0 : tensor<1x64x12x1xf16>) -> (tensor<1x64x1x1xf16>) {
+    %max_pool = IE.MaxPool(%arg0) {
+        kernel_size = [7, 1],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [7, 1]
+    } : tensor<1x64x12x1xf16> -> tensor<1x64x1x1xf16>
+
+    return %max_pool : tensor<1x64x1x1xf16>
+    // CHECK-NOT:   IE.AffineReshape
+    // CHECK:       [[POOL:%.+]] = IE.MaxPool([[ARG_0]])
+    // CHECK-SAME:  kernel_size = [7, 1]
+    // CHECK-SAME:  strides = [7, 1]
+    // CHECK-SAME:  tensor<1x64x12x1xf16> -> tensor<1x64x1x1xf16>
+    // CHECK:       return [[POOL]]
+}
