@@ -75,6 +75,7 @@ bool ReshapeMaxPoolOutput1x1::isLegalOpToConvert(IE::MaxPoolOp& origOp) const {
     // A single output can leave part of the input outside the only valid window.
     if (kernelShape[Dims4D::Kernel::Y.ind()] != inputShape[Dims4D::Act::H] ||
         kernelShape[Dims4D::Kernel::X.ind()] != inputShape[Dims4D::Act::W]) {
+        _log.trace("MaxPool kernel {0} does not match the spatial dimensions of input {1}", kernelShape, inputShape);
         return false;
     }
 

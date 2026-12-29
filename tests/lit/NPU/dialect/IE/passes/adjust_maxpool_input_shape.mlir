@@ -196,3 +196,27 @@ func.func @KeepPartialMaxPoolWindowOnHeight(%arg0 : tensor<1x64x12x1xf16>) -> (t
     // CHECK-SAME:  tensor<1x64x12x1xf16> -> tensor<1x64x1x1xf16>
     // CHECK:       return [[POOL]]
 }
+
+// -----
+
+// A kernel covering the entire row can still use the reshape optimization.
+// CHECK-LABEL: @ReshapeFullMaxPoolWindowOnWidth
+// CHECK-SAME:    [[ARG_0:%[^:]+]]: tensor<1x64x1x12xf16>
+func.func @ReshapeFullMaxPoolWindowOnWidth(%arg0 : tensor<1x64x1x12xf16>) -> (tensor<1x64x1x1xf16>) {
+    %max_pool = IE.MaxPool(%arg0) {
+        kernel_size = [1, 12],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [1, 1]
+    } : tensor<1x64x1x12xf16> -> tensor<1x64x1x1xf16>
+
+    return %max_pool : tensor<1x64x1x1xf16>
+    // CHECK:       [[RESHAPE:%.+]] = IE.AffineReshape([[ARG_0]])
+    // CHECK-SAME:  tensor<1x64x1x12xf16> -> tensor<1x64x4x3xf16>
+    // CHECK:       [[POOL:%.+]] = IE.MaxPool([[RESHAPE]])
+    // CHECK-SAME:  kernel_size = [4, 3]
+    // CHECK-SAME:  strides = [1, 1]
+    // CHECK-SAME:  tensor<1x64x4x3xf16> -> tensor<1x64x1x1xf16>
+    // CHECK:       return [[POOL]]
+}
