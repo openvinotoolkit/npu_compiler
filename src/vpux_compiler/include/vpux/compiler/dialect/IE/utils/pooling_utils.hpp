@@ -9,11 +9,15 @@
 #include "vpux/compiler/dialect/IE/IR/ops/pooling.hpp"
 #include "vpux/compiler/utils/attributes.hpp"
 #include "vpux/utils/core/numeric.hpp"
+#include "vpux/utils/logger/logger.hpp"
 
 #include <mlir/IR/PatternMatch.h>
 
 namespace vpux {
 namespace IE {
+
+// The other spatial axis must have unit length, kernel and stride.
+bool canReshapeStridedMaxPool(IE::MaxPoolOp origOp, int64_t length, int64_t kernel, int64_t stride, const Logger& log);
 
 template <typename ConcreteOp>
 bool isEltwisePooling(ConcreteOp poolingOp) {

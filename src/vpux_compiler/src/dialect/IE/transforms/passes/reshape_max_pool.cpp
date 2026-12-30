@@ -9,6 +9,7 @@
 #include "vpux/compiler/dialect/IE/IR/ops/pooling.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/shape_manipulation.hpp"
 #include "vpux/compiler/dialect/IE/transforms/passes.hpp"
+#include "vpux/compiler/dialect/IE/utils/pooling_utils.hpp"
 #include "vpux/compiler/dialect/VPU/utils/nce_invariant.hpp"
 #include "vpux/compiler/utils/attributes.hpp"
 #include "vpux/compiler/utils/rewriter.hpp"
@@ -61,16 +62,13 @@ private:
 mlir::LogicalResult MaxPoolConverter::matchAndRewrite(IE::MaxPoolOp origOp, mlir::PatternRewriter& rewriter) const {
     _log.trace("Got '{0}' at '{1}'", origOp->getName(), origOp->getLoc());
     const auto inShape = getShape(origOp.getInput());
-    if (inShape[Dims4D::Act::C] < VPU::NCEInvariant::VPU_DIMENSION_LIMIT) {
-        return mlir::failure();
-    }
     if (origOp.getScale() != nullptr) {
         return mlir::failure();
     }
     if (inShape.size() != 4) {
         return mlir::failure();
     }
-    if (inShape[Dims4D::Act::W] != 1) {
+    if (inShape[Dims4D::Act::W] != 1 || inShape[Dims4D::Act::C] <= 0) {
         return mlir::failure();
     }
     const auto outShape = getShape(origOp.getOutput());
@@ -78,11 +76,11 @@ mlir::LogicalResult MaxPoolConverter::matchAndRewrite(IE::MaxPoolOp origOp, mlir
         return mlir::failure();
     }
     const auto kernel = parseIntArrayAttr<int64_t>(origOp.getKernelSize());
-    if (kernel.back() != 1) {
+    if (kernel.size() != 2 || kernel.back() != 1) {
         return mlir::failure();
     }
     const auto strides = parseIntArrayAttr<int64_t>(origOp.getStrides());
-    if (strides.back() != 1) {
+    if (strides.size() != 2 || strides.back() != 1) {
         return mlir::failure();
     }
 
@@ -91,7 +89,14 @@ mlir::LogicalResult MaxPoolConverter::matchAndRewrite(IE::MaxPoolOp origOp, mlir
     int64_t paddedC = inShape[C];
     int64_t divisor = 1;
 
-    if (inShape[C] % VPU::NCEInvariant::VPU_CHANNEL_ALIGNMENT == 0) {
+    const bool transposeOnly = inShape[C] < VPU::NCEInvariant::VPU_DIMENSION_LIMIT;
+    if (transposeOnly) {
+        // Swap the axes and leave channels intact. AdjustMaxPoolInputShape will then
+        // use its horizontal path, whose windows stay contiguous after reshaping.
+        if (!IE::canReshapeStridedMaxPool(origOp, inShape[H], kernel[0], strides[0], _log)) {
+            return mlir::failure();
+        }
+    } else if (inShape[C] % VPU::NCEInvariant::VPU_CHANNEL_ALIGNMENT == 0) {
         // For 16-aligned C: find a divisor (with optional padding) where both new_C and new_W are 16-aligned.
         // This avoids producing non-aligned W dimensions that cause costly scatter DMA downstream.
         const auto maxChannelAlignment = VPU::NCEInvariant::VPU_CHANNEL_ALIGNMENT *
@@ -127,7 +132,7 @@ mlir::LogicalResult MaxPoolConverter::matchAndRewrite(IE::MaxPoolOp origOp, mlir
         }
     }
 
-    if (divisor == 1 || paddedC % divisor != 0) {
+    if (!transposeOnly && (divisor == 1 || paddedC % divisor != 0)) {
         return mlir::failure();
     }
 
@@ -150,37 +155,29 @@ mlir::LogicalResult MaxPoolConverter::matchAndRewrite(IE::MaxPoolOp origOp, mlir
                                             getIntArrayAttr(ctx, padsBegin), getIntArrayAttr(ctx, padsEnd));
     }
 
-    const SmallVector<int64_t> newInputShape = {
-            inShape[N],
-            paddedC / divisor,
-            inShape[W] * divisor,
-            inShape[H],
-    };
-    const auto inputShapeAttr = getIntArrayAttr(ctx, newInputShape);
-    auto reshapeInResult = rewriter.createOrFold<IE::ReshapeOp>(appendLoc(origOp->getLoc(), "reshape_in"), reshapeInput,
-                                                                inputShapeAttr);
+    // With divisor 1 the transposed tensor is already in the desired layout.
+    mlir::Value poolInput = reshapeInput;
+    if (!transposeOnly) {
+        const SmallVector<int64_t> newInputShape = {inShape[N], paddedC / divisor, inShape[W] * divisor, inShape[H]};
+        poolInput = rewriter.createOrFold<IE::ReshapeOp>(appendLoc(origOp->getLoc(), "reshape_in"), reshapeInput,
+                                                         getIntArrayAttr(ctx, newInputShape));
+    }
 
     const auto newKernel = getIntArrayAttr(ctx, SmallVector<int64_t>{kernel[1], kernel[0]});
     const auto newStrides = getIntArrayAttr(ctx, SmallVector<int64_t>{strides[1], strides[0]});
-    auto maxpool =
-            IE::MaxPoolOp::create(rewriter, origOp.getLoc(), reshapeInResult, origOp.getScale(), newKernel, newStrides,
-                                  origOp.getPadsBeginAttr(), origOp.getPadsEndAttr(), origOp.getRoundingType(),
-                                  origOp.getPostOpAttr(), origOp.getClampAttr(), origOp.getStaticScaleAttr(),
-                                  origOp.getOutputPaddingAttr(), origOp.getInputPaddingAttr());
+    auto maxpool = IE::MaxPoolOp::create(rewriter, origOp.getLoc(), poolInput, origOp.getScale(), newKernel, newStrides,
+                                         origOp.getPadsBeginAttr(), origOp.getPadsEndAttr(), origOp.getRoundingType(),
+                                         origOp.getPostOpAttr(), origOp.getClampAttr(), origOp.getStaticScaleAttr(),
+                                         origOp.getOutputPaddingAttr(), origOp.getInputPaddingAttr());
 
-    // Reshape output back
-    const SmallVector<int64_t> newOutputShape = {
-            outShape[N],
-            paddedC,
-            outShape[W],
-            outShape[H],
-    };
-    const auto outputShapeAttr = getIntArrayAttr(ctx, newOutputShape);
-    auto reshapeOutResult = rewriter.createOrFold<IE::ReshapeOp>(appendLoc(origOp->getLoc(), "reshape_out"),
-                                                                 maxpool->getResult(0), outputShapeAttr);
+    mlir::Value transposeInput = maxpool->getResult(0);
+    if (!transposeOnly) {
+        const SmallVector<int64_t> newOutputShape = {outShape[N], paddedC, outShape[W], outShape[H]};
+        transposeInput = rewriter.createOrFold<IE::ReshapeOp>(appendLoc(origOp->getLoc(), "reshape_out"),
+                                                              transposeInput, getIntArrayAttr(ctx, newOutputShape));
+    }
 
-    // If we padded, slice back to original C before transpose to avoid transposing padded data
-    mlir::Value transposeInput = reshapeOutResult;
+    // Slice back to the original channel count before transposing.
     if (paddedC != inShape[C]) {
         SmallVector<int64_t> offsets(4, 0);
         const SmallVector<int64_t> sizes = {
@@ -189,7 +186,7 @@ mlir::LogicalResult MaxPoolConverter::matchAndRewrite(IE::MaxPoolOp origOp, mlir
                 outShape[W],
                 outShape[H],
         };
-        transposeInput = IE::SliceOp::create(rewriter, appendLoc(origOp->getLoc(), "slice_channels"), reshapeOutResult,
+        transposeInput = IE::SliceOp::create(rewriter, appendLoc(origOp->getLoc(), "slice_channels"), transposeInput,
                                              getIntArrayAttr(ctx, offsets), getIntArrayAttr(ctx, sizes));
     }
 
