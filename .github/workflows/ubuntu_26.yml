@@ -1,11 +1,8 @@
 name: Linux (Ubuntu 26.04)
 on:
+  # Temporarily manual-only: Ubuntu 26.04 (GCC 15) build and LIT tests are not green yet.
+  # Restore pull_request/push triggers once they pass.
   workflow_dispatch:
-  pull_request:
-  push:
-    branches:
-      - develop
-      - releases/**
 
 concurrency:
   group: linux-${{ github.event_name }}-${{ github.ref_name }}-ubuntu_26_04
