@@ -371,6 +371,31 @@ func.func @ReshapeGroupConv(%arg0: tensor<1024x1x16x32xf16>) -> tensor<1024x1x16
 
 // -----
 
+// CHECK-LABEL: @ReshapeGroupConvWithBias
+// CHECK-SAME: [[INPUT:%.+]]: tensor<2x1x1x256xf16>
+func.func @ReshapeGroupConvWithBias(%arg0: tensor<2x1x1x256xf16>) -> tensor<2x1x1x256xf16> {
+    %filter = const.Declare tensor<1x1x1x1xf16> = dense<-1.0> : tensor<1x1x1x1xf16>
+    %bias = const.Declare tensor<1x1x1x1xf16> = dense<1.0> : tensor<1x1x1x1xf16>
+    %grp_conv = IE.GroupConvolution(%arg0, %filter, %bias) {
+        dilations = [1, 1], groups = 1 : i64,
+        pads_begin = [0, 0], pads_end = [0, 0],
+        strides = [1, 1]
+        } : tensor<2x1x1x256xf16>, tensor<1x1x1x1xf16>, tensor<1x1x1x1xf16> -> tensor<2x1x1x256xf16>
+
+    return %grp_conv: tensor<2x1x1x256xf16>
+
+    // CHECK-DAG: [[FILTER:%.+]] = const.Declare tensor<2x1x1x1xf16> = dense<-1.000000e+00> : tensor<1x1x1x1xf16>, [#const.Broadcast<0 : i64, 2 : i64>]
+    // CHECK-DAG: [[BIAS:%.+]] = const.Declare tensor<1x2x1x1xf16> = dense<1.000000e+00> : tensor<1x1x1x1xf16>, [#const.Broadcast<1 : i64, 2 : i64>]
+    // CHECK-DAG: [[SHAPECAST_IN:%.+]] = IE.ShapeCast {shape = [1, 2, 1, 256]} inputs([[INPUT]] : tensor<2x1x1x256xf16>) -> tensor<1x2x1x256xf16>
+    // CHECK: [[GRP_CONV:%.+]] = IE.GroupConvolution([[SHAPECAST_IN]], [[FILTER]], [[BIAS]]) {
+    // CHECK-SAME:                  dilations = [1, 1], groups = 2 : i64, pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]
+    // CHECK-SAME:                  } : tensor<1x2x1x256xf16>, tensor<2x1x1x1xf16>, tensor<1x2x1x1xf16> -> tensor<1x2x1x256xf16>
+    // CHECK: [[SHAPECAST_OUT:%.+]] = IE.ShapeCast {shape = [2, 1, 1, 256]} inputs([[GRP_CONV]] : tensor<1x2x1x256xf16>) -> tensor<2x1x1x256xf16>
+    // CHECK: return [[SHAPECAST_OUT]] : tensor<2x1x1x256xf16>
+}
+
+// -----
+
 // CHECK-LABEL: @ReshapeMultiply
 // CHECK-SAME: [[INPUT:%.+]]: tensor<1024x1x16x32xf16>
 func.func @ReshapeMultiply(%arg0: tensor<1024x1x16x32xf16>) -> tensor<1024x1x16x32xf16> {
