@@ -509,12 +509,30 @@ bool isLegalGeneric(ConcreteOp op) {
     return false;
 }
 
+template <class ConcreteOp>
+bool hasUnitStrideAndZeroPad(ConcreteOp op, const Dim& dim) {
+    const auto strides = parseIntArrayAttr<int64_t>(op.getStrides());
+    const auto padsBegin = parseIntArrayAttr<int64_t>(op.getPadsBegin());
+    const auto padsEnd = parseIntArrayAttr<int64_t>(op.getPadsEnd());
+
+    if (dim == Dims4D::Act::H) {
+        return strides[Dims4D::Strides::Y.ind()] == 1 && padsBegin[Dims4D::PadsBegin::Top.ind()] == 0 &&
+               padsEnd[Dims4D::PadsEnd::Bottom.ind()] == 0;
+    }
+    if (dim == Dims4D::Act::W) {
+        return strides[Dims4D::Strides::X.ind()] == 1 && padsBegin[Dims4D::PadsBegin::Left.ind()] == 0 &&
+               padsEnd[Dims4D::PadsEnd::Right.ind()] == 0;
+    }
+    return false;
+}
+
 bool isLegalConvOp(IE::ConvolutionOp op) {
     if (isLegalGeneric(op)) {
         return true;
     }
     auto transposedDim = getDimEqualsToOne({op.getInput()});
-    return !transposedDim.has_value() || !isEqualToOne(op.getFilter(), transposedDim.value());
+    return !transposedDim.has_value() || !isEqualToOne(op.getFilter(), transposedDim.value()) ||
+           !hasUnitStrideAndZeroPad(op, transposedDim.value());
 }
 
 bool isLegalGroupConvOp(IE::GroupConvolutionOp op) {
@@ -522,8 +540,9 @@ bool isLegalGroupConvOp(IE::GroupConvolutionOp op) {
         return true;
     }
     auto transposedDim = getDimEqualsToOne({op.getInput()});
-    return (!transposedDim.has_value() || !isEqualToOne(op.getFilter(), transposedDim.value())) &&
-           !isEqualToOne(op.getInput(), Dims4D::Act::C);
+    const bool canTranspose = transposedDim.has_value() && isEqualToOne(op.getFilter(), transposedDim.value()) &&
+                              hasUnitStrideAndZeroPad(op, transposedDim.value());
+    return !canTranspose && !isEqualToOne(op.getInput(), Dims4D::Act::C);
 }
 
 template <class ConcreteOp>
@@ -537,7 +556,7 @@ bool isLegalPoolOp(ConcreteOp op) {
     }
 
     auto transposedDim = getDimEqualsToOne({op.getInput()});
-    if (!transposedDim.has_value()) {
+    if (!transposedDim.has_value() || !hasUnitStrideAndZeroPad(op, transposedDim.value())) {
         return true;
     }
     const auto kernelSize = parseIntArrayAttr<int64_t>(op.getKernelSize());

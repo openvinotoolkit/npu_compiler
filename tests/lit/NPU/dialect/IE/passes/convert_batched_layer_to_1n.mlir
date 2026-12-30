@@ -691,3 +691,154 @@ func.func @ConvertIdentityAvgPoolWithWEqOne(%arg0: tensor<4x145x384x1x!qElemType
 
     // CHECK:       return [[OUT_TRANSPOSE]] : tensor<4x145x384x1xf16>
 }
+
+// -----
+
+// CHECK-LABEL: @NoChangesMaxPoolWithStrideGtOneH
+// CHECK-SAME:    [[ARG0:%.+]]: tensor<2x16x1x3xf16>
+func.func @NoChangesMaxPoolWithStrideGtOneH(%arg0: tensor<2x16x1x3xf16>) -> tensor<2x16x1x1xf16> {
+    %0 = IE.MaxPool(%arg0) {
+        kernel_size = [1, 1],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [3, 3]
+    } : tensor<2x16x1x3xf16> -> tensor<2x16x1x1xf16>
+
+    return %0 : tensor<2x16x1x1xf16>
+
+    // CHECK-NOT: IE.Transpose
+    // CHECK:     [[MAXPOOL:%.+]] = IE.MaxPool([[ARG0]]) {kernel_size = [1, 1], pads_begin = [0, 0], pads_end = [0, 0],
+    // CHECK-SAME:                                     rounding_type = #IE.rounding_type<FLOOR>, strides = [3, 3]} : tensor<2x16x1x3xf16> -> tensor<2x16x1x1xf16>
+    // CHECK:     return [[MAXPOOL]] : tensor<2x16x1x1xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @NoChangesMaxPoolWithStrideGtOneW
+// CHECK-SAME:    [[ARG0:%.+]]: tensor<2x16x2x1xf16>
+func.func @NoChangesMaxPoolWithStrideGtOneW(%arg0: tensor<2x16x2x1xf16>) -> tensor<2x16x2x1xf16> {
+    %0 = IE.MaxPool(%arg0) {
+        kernel_size = [1, 1],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [1, 2]
+    } : tensor<2x16x2x1xf16> -> tensor<2x16x2x1xf16>
+
+    return %0 : tensor<2x16x2x1xf16>
+
+    // CHECK-NOT: IE.Transpose
+    // CHECK:     [[MAXPOOL:%.+]] = IE.MaxPool([[ARG0]]) {kernel_size = [1, 1], pads_begin = [0, 0], pads_end = [0, 0],
+    // CHECK-SAME:                                     rounding_type = #IE.rounding_type<FLOOR>, strides = [1, 2]} : tensor<2x16x2x1xf16> -> tensor<2x16x2x1xf16>
+    // CHECK:     return [[MAXPOOL]] : tensor<2x16x2x1xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @NoChangesConvWithStrideGtOneH
+// CHECK-SAME:    [[ARG0:%.+]]: tensor<2x8x1x15xf16>
+// CHECK-SAME:    [[ARG1:%.+]]: tensor<16x8x1x2xf16>
+func.func @NoChangesConvWithStrideGtOneH(%arg0: tensor<2x8x1x15xf16>, %arg1: tensor<16x8x1x2xf16>) -> tensor<2x16x1x14xf16> {
+    %0 = IE.Convolution(%arg0, %arg1) {
+        dilations = [1, 1],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        strides = [2, 1]
+    } : tensor<2x8x1x15xf16>, tensor<16x8x1x2xf16> -> tensor<2x16x1x14xf16>
+
+    return %0 : tensor<2x16x1x14xf16>
+
+    // CHECK-NOT: IE.Transpose
+    // CHECK:     [[CONV:%.+]] = IE.Convolution([[ARG0]], [[ARG1]]) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [2, 1]} : tensor<2x8x1x15xf16>, tensor<16x8x1x2xf16> -> tensor<2x16x1x14xf16>
+    // CHECK:     return [[CONV]] : tensor<2x16x1x14xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @NoChangesConvWithNonZeroPadW
+// CHECK-SAME:    [[ARG0:%.+]]: tensor<2x8x4x1xf16>
+// CHECK-SAME:    [[ARG1:%.+]]: tensor<16x8x2x1xf16>
+func.func @NoChangesConvWithNonZeroPadW(%arg0: tensor<2x8x4x1xf16>, %arg1: tensor<16x8x2x1xf16>) -> tensor<2x16x3x3xf16> {
+    %0 = IE.Convolution(%arg0, %arg1) {
+        dilations = [1, 1],
+        pads_begin = [0, 1],
+        pads_end = [0, 1],
+        strides = [1, 1]
+    } : tensor<2x8x4x1xf16>, tensor<16x8x2x1xf16> -> tensor<2x16x3x3xf16>
+
+    return %0 : tensor<2x16x3x3xf16>
+
+    // CHECK-NOT: IE.Transpose
+    // CHECK:     [[CONV:%.+]] = IE.Convolution([[ARG0]], [[ARG1]]) {dilations = [1, 1], pads_begin = [0, 1], pads_end = [0, 1], strides = [1, 1]} : tensor<2x8x4x1xf16>, tensor<16x8x2x1xf16> -> tensor<2x16x3x3xf16>
+    // CHECK:     return [[CONV]] : tensor<2x16x3x3xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @NoChangesGroupConvWithStrideGtOneH
+// CHECK-SAME:    [[ARG0:%.+]]: tensor<2x8x1x15xf16>
+// CHECK-SAME:    [[ARG1:%.+]]: tensor<8x4x1x2xf16>
+func.func @NoChangesGroupConvWithStrideGtOneH(%arg0: tensor<2x8x1x15xf16>, %arg1: tensor<8x4x1x2xf16>) -> tensor<2x8x1x14xf16> {
+    %0 = IE.GroupConvolution(%arg0, %arg1) {
+        dilations = [1, 1],
+        groups = 2 : i64,
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        strides = [2, 1]
+    } : tensor<2x8x1x15xf16>, tensor<8x4x1x2xf16> -> tensor<2x8x1x14xf16>
+
+    return %0 : tensor<2x8x1x14xf16>
+
+    // CHECK-NOT: IE.Transpose
+    // CHECK:     [[GCONV:%.+]] = IE.GroupConvolution([[ARG0]], [[ARG1]]) {dilations = [1, 1], groups = 2 : i64, pads_begin = [0, 0], pads_end = [0, 0], strides = [2, 1]} : tensor<2x8x1x15xf16>, tensor<8x4x1x2xf16> -> tensor<2x8x1x14xf16>
+    // CHECK:     return [[GCONV]] : tensor<2x8x1x14xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @NoChangesAvgPoolWithStrideGtOneH
+// CHECK-SAME:    [[ARG0:%.+]]: tensor<2x16x1x3xf16>
+func.func @NoChangesAvgPoolWithStrideGtOneH(%arg0: tensor<2x16x1x3xf16>) -> tensor<2x16x1x1xf16> {
+    %0 = IE.AvgPool(%arg0) {
+        exclude_pads,
+        kernel_size = [1, 1],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [3, 3]
+    } : tensor<2x16x1x3xf16> -> tensor<2x16x1x1xf16>
+
+    return %0 : tensor<2x16x1x1xf16>
+
+    // CHECK-NOT: IE.Transpose
+    // CHECK:     [[AVGPOOL:%.+]] = IE.AvgPool([[ARG0]]) {exclude_pads, kernel_size = [1, 1], pads_begin = [0, 0], pads_end = [0, 0],
+    // CHECK-SAME:                                     rounding_type = #IE.rounding_type<FLOOR>, strides = [3, 3]} : tensor<2x16x1x3xf16> -> tensor<2x16x1x1xf16>
+    // CHECK:     return [[AVGPOOL]] : tensor<2x16x1x1xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @ReshapeGroupConvWithUnitCAndStrideGtOneH
+// CHECK-SAME:    [[INPUT:%.+]]: tensor<2x1x1x15xf16>
+func.func @ReshapeGroupConvWithUnitCAndStrideGtOneH(%arg0: tensor<2x1x1x15xf16>) -> tensor<2x1x1x14xf16> {
+    %cst = const.Declare tensor<1x1x1x2xf16> = dense<1.0> : tensor<1x1x1x2xf16>
+    %grp_conv = IE.GroupConvolution(%arg0, %cst) {
+        dilations = [1, 1],
+        groups = 1 : i64,
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        strides = [2, 1]
+    } : tensor<2x1x1x15xf16>, tensor<1x1x1x2xf16> -> tensor<2x1x1x14xf16>
+
+    return %grp_conv : tensor<2x1x1x14xf16>
+
+    // CHECK-NOT: IE.Transpose
+    // CHECK-DAG: [[CST:%.+]] = const.Declare tensor<2x1x1x2xf16> = dense<1.000000e+00> : tensor<1x1x1x2xf16>, [#const.Broadcast<0 : i64, 2 : i64>]
+    // CHECK-DAG: [[SHAPECAST_IN:%.+]] = IE.ShapeCast {shape = [1, 2, 1, 15]} inputs([[INPUT]] : tensor<2x1x1x15xf16>) -> tensor<1x2x1x15xf16>
+    // CHECK:     [[GRP_CONV:%.+]] = IE.GroupConvolution([[SHAPECAST_IN]], [[CST]]) {
+    // CHECK-SAME:                    dilations = [1, 1], groups = 2 : i64, pads_begin = [0, 0], pads_end = [0, 0], strides = [2, 1]
+    // CHECK-SAME:                    } : tensor<1x2x1x15xf16>, tensor<2x1x1x2xf16> -> tensor<1x2x1x14xf16>
+    // CHECK:     [[SHAPECAST_OUT:%.+]] = IE.ShapeCast {shape = [2, 1, 1, 14]} inputs([[GRP_CONV]] : tensor<1x2x1x14xf16>) -> tensor<2x1x1x14xf16>
+    // CHECK:     return [[SHAPECAST_OUT]] : tensor<2x1x1x14xf16>
+}
