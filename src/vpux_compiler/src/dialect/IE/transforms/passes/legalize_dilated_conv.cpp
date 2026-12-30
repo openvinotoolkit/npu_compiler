@@ -360,7 +360,53 @@ mlir::LogicalResult ConvGeneralRewriter<ConcreteOp>::matchAndRewrite(ConcreteOp 
         kernelSizesY.push_back(std::min(subKernelSizeY, kernelY - ky));
     }
 
-    // 1. Slice Filters and Expand
+    // 1. Get activation slice parameters and padding parameters.
+    // This is computed before slicing the filter so that the degenerate case below can
+    // return early without leaving dead slice operations in the IR.
+    auto activationSliceAndPaddingParameters =
+            getActivationSliceAndPaddingParameters(kernelOffsetsX, kernelSizesX, kernelOffsetsY, kernelSizesY, padStart,
+                                                   padEnd, inputShape, outputShape, dilations, strides);
+
+    if (activationSliceAndPaddingParameters.empty()) {
+        // Every sub-kernel span lies entirely in the padding along X or along Y, so every
+        // kernel tap of every output position reads zero padding and the convolution result
+        // does not depend on the input: it is the bias broadcast per output channel, or zero
+        // when there is no bias. Replace the convolution with that constant result instead
+        // of failing. Only do this when the shapes are static (so the geometry above is
+        // provable), the output is a plain float type matching the bias element type (a
+        // quantized output would need zero-point and requantization handling), and no
+        // input/output tensor padding is in play (the padded channel count may exceed the
+        // bias channel count).
+        const auto outputType = mlir::cast<NDTypeInterface>(origOp->getResult(0).getType());
+        const auto outputElemType = outputType.getElementType();
+        const bool hasBias = origOp.getBias() != nullptr;
+        const bool biasTypeMatches =
+                !hasBias ||
+                mlir::cast<NDTypeInterface>(origOp.getBias().getType()).getElementType() == outputElemType;
+        VPUX_THROW_UNLESS(!inputShape.isDynamic() && !outputShape.isDynamic() &&
+                                  mlir::isa<mlir::FloatType>(outputElemType) && biasTypeMatches &&
+                                  origOp.getInputPaddingAttr() == nullptr &&
+                                  origOp.getOutputPaddingAttr() == nullptr,
+                          "dilated convolution with all taps in padding is not supported for dynamic shapes, "
+                          "non-float output, mismatched bias type, or padded tensor types");
+
+        auto zeros = Const::createZerosConst(rewriter, takeOpLoc(origOp, "all_padding_zeros"),
+                                             mlir::RankedTensorType::get(outputShape.raw(), outputElemType));
+        if (!hasBias && origOp.getPostOpAttr() == nullptr && origOp.getClampAttr() == nullptr) {
+            rewriter.replaceOp(origOp, zeros);
+            return mlir::success();
+        }
+
+        const auto broadcastType =
+                vpux::IE::AutoBroadcastTypeAttr::get(ctx, IE::AutoBroadcastType::NUMPY);
+        auto add = IE::AddOp::create(rewriter, takeOpLoc(origOp, "all_padding_bias"), zeros,
+                                     hasBias ? origOp.getBias() : zeros, broadcastType, origOp.getPostOpAttr(),
+                                     origOp.getClampAttr(), /*output_padding=*/nullptr, /*input_padding=*/nullptr);
+        rewriter.replaceOp(origOp, add->getResult(0));
+        return mlir::success();
+    }
+
+    // 2. Slice Filters and Expand
     SmallVector<mlir::Value> slicedFilters;
     const auto IC = filterShape[Dims4D::Filter::IC];
     const auto OC = filterShape[Dims4D::Filter::OC];
@@ -391,13 +437,7 @@ mlir::LogicalResult ConvGeneralRewriter<ConcreteOp>::matchAndRewrite(ConcreteOp 
         }
     }
 
-    // 2. get activation slice parameters and padding parameters
-    auto activationSliceAndPaddingParameters =
-            getActivationSliceAndPaddingParameters(kernelOffsetsX, kernelSizesX, kernelOffsetsY, kernelSizesY, padStart,
-                                                   padEnd, inputShape, outputShape, dilations, strides);
-    VPUX_THROW_UNLESS(activationSliceAndPaddingParameters.size() > 0, "no any activation slice");
-
-    // 3. slice activation and create new convolution
+    // 3. Slice activation and create new convolution
     SmallVector<mlir::Value> newConvs;
     bool biasAdded = false;
     mlir::Value zeroBias;
