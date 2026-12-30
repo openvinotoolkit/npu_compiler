@@ -77,7 +77,10 @@ mlir::LogicalResult generalSplitter(mlir::Operation* origOp, mlir::PatternRewrit
     const int64_t sliceW = (W + padBegin[1] + padEnd[1] - KX) / strides[1] + 1;
 
     const auto inputFQ = origOp->getOperand(0).getDefiningOp<IE::FakeQuantizeOp>();
-    const auto outputFQ = mlir::dyn_cast<IE::FakeQuantizeOp>(*(origOp->getResult(0).user_begin()));
+    // The output FQ is applied to the replaced result, so it must not be propagated if there are other users
+    const auto outputFQ = origOp->getResult(0).hasOneUse()
+                                  ? mlir::dyn_cast<IE::FakeQuantizeOp>(*(origOp->getResult(0).user_begin()))
+                                  : IE::FakeQuantizeOp(nullptr);
 
     Shape offsets(inputShape.size());
     SmallVector<mlir::Value> hSliced;
@@ -274,25 +277,6 @@ mlir::LogicalResult AvgPoolGeneralRewriter::matchAndRewrite(IE::AvgPoolOp origOp
     _log.trace("[{0}] Got AvgPool layer at '{1}'", getDebugName(), origOp->getLoc());
 
     const auto kernelSz = parseIntArrayAttr<int64_t>(origOp.getKernelSize());
-    const auto inputShape = getShape(origOp->getOperand(0));
-    const auto origStrides = parseIntArrayAttr<int64_t>(origOp.getStrides());
-    auto padX = parseIntArrayAttr<int64_t>(origOp.getPadsBegin())[Dims4D::PadsBegin::Left.ind()] +
-                parseIntArrayAttr<int64_t>(origOp.getPadsEnd())[Dims4D::PadsEnd::Right.ind()];
-    auto padY = parseIntArrayAttr<int64_t>(origOp.getPadsBegin())[Dims4D::PadsBegin::Top.ind()] +
-                parseIntArrayAttr<int64_t>(origOp.getPadsEnd())[Dims4D::PadsEnd::Bottom.ind()];
-    // There are some cases that stride size bigger than activation setSize(including padding).
-    // It's no need to slice the op and the stride attr should be set to (1, 1).
-    if ((origStrides[Dims4D::Strides::X.ind()] >= inputShape[Dims4D::Act::W] + padX) &&
-        (origStrides[Dims4D::Strides::Y.ind()] >= inputShape[Dims4D::Act::H] + padY)) {
-        const auto newStrides = SmallVector<int64_t>{1, 1};
-        const auto newStridesAttr = getIntArrayAttr(getContext(), newStrides);
-        rewriter.replaceOpWithNewOp<IE::AvgPoolOp>(
-                origOp, origOp.getType(), origOp.getInput(), origOp.getScale(), origOp.getKernelSize(), newStridesAttr,
-                origOp.getPadsBegin(), origOp.getPadsEnd(), origOp.getRoundingTypeAttr(), origOp.getExcludePadsAttr(),
-                origOp.getPostOpAttr(), origOp.getClampAttr(), origOp.getStaticScaleAttr(),
-                origOp.getOutputPaddingAttr(), origOp.getInputPaddingAttr());
-        return mlir::success();
-    }
 
     return generalSplitter(
             origOp, rewriter, origOp.getStrides(), ArrayRef({kernelSz[1], kernelSz[0]}), origOp.getPadsBegin(),
@@ -554,9 +538,17 @@ mlir::LogicalResult AvgPoolMPOptimizationRewriter::matchAndRewrite(IE::AvgPoolOp
     auto padY = parseIntArrayAttr<int64_t>(origOp.getPadsBegin())[Dims4D::PadsBegin::Top.ind()] +
                 parseIntArrayAttr<int64_t>(origOp.getPadsEnd())[Dims4D::PadsEnd::Bottom.ind()];
     // There are some cases that stride size bigger than activation setSize(including padding).
-    // It's no need to slice the op and the stride attr should be set to (1, 1).
     if ((origStrides[Dims4D::Strides::X.ind()] >= inputShape[Dims4D::Act::W] + padX) &&
         (origStrides[Dims4D::Strides::Y.ind()] >= inputShape[Dims4D::Act::H] + padY)) {
+        // If the kernel is smaller than the activation, stride (1, 1) would produce a larger output. Leave such ops to
+        // AvgPoolGeneralRewriter, which slices out the only window that is used (static shapes only).
+        const auto kernelSize = parseIntArrayAttr<int64_t>(origOp.getKernelSize());
+        if (inputShape.isStatic() && (kernelSize[Dims4D::Kernel::X.ind()] < inputShape[Dims4D::Act::W] + padX ||
+                                      kernelSize[Dims4D::Kernel::Y.ind()] < inputShape[Dims4D::Act::H] + padY)) {
+            return mlir::failure();
+        }
+
+        // Otherwise it's no need to slice the op and the stride attr should be set to (1, 1).
         const auto newStrides = SmallVector<int64_t>{1, 1};
         const auto newStridesAttr = getIntArrayAttr(getContext(), newStrides);
         rewriter.replaceOpWithNewOp<IE::AvgPoolOp>(
