@@ -249,6 +249,14 @@ std::vector<DMAReductionTestParams> dmaReductionTestValues = {
          /*elementType=*/"f16",
          /*expectedReducedDims=*/{2, 3, 25088},
          /*expectedReducedStrides=*/{50176, 25088, 100352}},
+        {// 4 bit, odd inner dim padded to a byte per row: 3 nibbles at a 4 nibble row stride. The odd
+         // inner dim is not a reason to reject the layout, the row stride is byte aligned.
+         /*dims=*/{2, 3},
+         /*strides=*/{4, 1},
+         /*dimsOrder=*/0x12,
+         /*elementType=*/"i4",
+         /*expectedReducedDims=*/{2, 2},
+         /*expectedReducedStrides=*/{4, 2}},
 };
 
 INSTANTIATE_TEST_SUITE_P(ArbitraryTest, DMAReductionTest, testing::ValuesIn(dmaReductionTestValues));
@@ -349,3 +357,42 @@ std::vector<DMAReductionTestParams> EXPECT_THROW_DmaReductionTestValues = {
 
 INSTANTIATE_TEST_SUITE_P(ArbitraryTest, DMAReductionTestExpectFail,
                          testing::ValuesIn(EXPECT_THROW_DmaReductionTestValues));
+
+// The rejection of non byte aligned sub-byte strides has to be diagnosable: it is the point where
+// the compiler gives up on a strided i4/u4 transfer (e.g. group-wise 4 bit weights, see
+// openvinotoolkit/openvino#40409), so the message has to name the offending dim, its size and the
+// stride. Otherwise the only information surfaced to the user is the generic
+// "Non byte aligned stride value".
+TEST(DMAReductionSubByteStrideTest, NonByteAlignedStrideIsReported) {
+    auto registry = vpux::createDialectRegistry();
+    mlir::MLIRContext ctx(registry);
+
+    const auto dims = SmallVector<int64_t>{1, 2, 3, 4};
+    // i4 tensor whose every step is 3 nibbles (12 bits) instead of whole bytes, i.e. the planes of
+    // the tensor start mid byte. No byte addressed DMA can express this, so the innermost reduced
+    // stride (12 bits) is the one reported.
+    const auto strides = SmallVector<int64_t>{72, 36, 12, 3};
+    const auto shape = Shape(dims);
+    const auto dimsOrder = DimsOrder::fromCode(0x1234);
+    const auto orderAttr = mlir::AffineMapAttr::get(dimsOrder.toAffineMap(&ctx));
+    const auto stridesAttr = getIntArrayAttr(&ctx, strides);
+    const auto layout = vpux::MemRefAttr::get(orderAttr, stridesAttr,
+                                              /*allocSize=*/nullptr, &ctx);
+    const auto elemType = mlir::IntegerType::get(&ctx, 4, mlir::IntegerType::SignednessSemantics::Signed);
+    const auto memSpace = IndexedSymbolAttr::get(&ctx, DDR_NAME);
+    const auto memrefType = mlir::MemRefType::get(shape.raw(), elemType, layout, memSpace);
+    const auto ndType = mlir::cast<vpux::NDTypeInterface>(memrefType);
+
+    try {
+        reduceDimsForDma(to_small_vector(ndType.getMemShape()), to_small_vector(ndType.getMemStrides()),
+                         ndType.getElemTypeSize().count(), false);
+        ADD_FAILURE() << "Expected a non byte aligned i4 stride to be rejected";
+    } catch (const vpux::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("Non byte aligned stride value"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("element type of 4 bits"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("reduced dim 0 of 2"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("stride 12 bits"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("1 byte(s) and 4 bit(s)"), std::string::npos) << msg;
+    }
+}

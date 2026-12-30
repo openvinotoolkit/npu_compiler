@@ -191,23 +191,31 @@ DMAPattern reduceDimsForDma(SmallVector<int64_t> memShape, SmallVector<vpux::Mem
     // Innermost dim is special
     reducedDims.front() = Bit(reducedDims.front() * elemSize).to<Byte>().count();
 
-    VPUX_THROW_WHEN(std::any_of(std::begin(reducedBitStrides), std::prev(std::end(reducedBitStrides)),
-                                [](auto bitStride) {
-                                    return bitStride.count() % CHAR_BIT != 0;
-                                }),
-                    "Non byte aligned stride value");
+    // The DMA engines address memory in bytes, so every stride of the reduced pattern has to be a
+    // multiple of CHAR_BIT (dim[0] is exempt: the step between two adjacent innermost elements is
+    // expressed through the byte aligned size of dim[0] instead). Each stride recorded above is a
+    // stride of the tensor itself, or the stride of its bounding box used to flush the outermost
+    // loop, and reducing only removes loop levels: a finer pattern would keep the offending stride,
+    // a coarser one has to keep it to stay correct. So a rejection means the layout cannot be
+    // described by a byte addressed DMA at all, not that the reduction chose badly: for a sub-byte
+    // element type an odd number of nibbles as stride makes consecutive planes start mid byte, and
+    // rounding it would emit a descriptor that fetches wrong data. Such a layout has to be padded
+    // before the DMA is created.
+    for (const auto idx : irange(reducedBitStrides.size() - 1)) {
+        const auto bitStride = reducedBitStrides[idx].count();
+        VPUX_THROW_WHEN(bitStride % CHAR_BIT != 0,
+                        "Non byte aligned stride value: element type of {0} bits, reduced dim {1} of {2} has size "
+                        "{3} element(s) and stride {4} bits ({5} byte(s) and {6} bit(s)). Sub-byte element types "
+                        "require byte aligned strides, such a layout cannot be lowered to a DMA descriptor.",
+                        elemSize, idx, reducedBitStrides.size(), reducedDims[idx], bitStride,
+                        bitStride / CHAR_BIT, bitStride % CHAR_BIT);
+    }
 
     // Align all strides to byte size
     auto reducedStrides = to_small_vector(reducedBitStrides | vpux::transformed(alignToByteBoundary) |
                                           vpux::transformed([](auto bitStride) {
                                               return checked_cast<int64_t>(bitStride.template to<Byte>().count());
                                           }));
-
-    // Validate byte alignment for strides
-    for (auto idx : irange(reducedBitStrides.size() - 1)) {
-        VPUX_THROW_WHEN(reducedBitStrides[idx].count() % CHAR_BIT,
-                        "Non byte aligned stride value '{0}' at index '{1}'.", reducedBitStrides[idx].count(), idx);
-    }
 
     // Reverse the arrays such that we keep the same logical order of dimensions as memrefs
     std::reverse(reducedDims.begin(), reducedDims.end());
