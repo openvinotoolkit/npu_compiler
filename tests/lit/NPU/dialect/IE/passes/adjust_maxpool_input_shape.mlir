@@ -19,10 +19,31 @@ func.func @ReshapeInputForMaxPool(%arg0 : tensor<1x512x512x1xf16>) -> (tensor<1x
 
     return %max_pool : tensor<1x512x1x1xf16>
     // CHECK:       [[RESHAPE0:%.+]] = IE.AffineReshape([[ARG_0]])
-    // CHECK-SAME{LITERAL}:  {dim_mapping = [[0], [1], [2], [2, 3]], shape_value = [1, 512, 32, 16]} : tensor<1x512x512x1xf16> -> tensor<1x512x32x16xf16>
+    // CHECK-SAME{LITERAL}:  {dim_mapping = [[0], [1], [2, 3], [3]], shape_value = [1, 512, 32, 16]} : tensor<1x512x512x1xf16> -> tensor<1x512x32x16xf16>
     // CHECK:       IE.MaxPool
     // CHECK-SAME{LITERAL}:  {kernel_size = [32, 16], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [1, 1]}
     // CHECK-SAME:  tensor<1x512x32x16xf16> -> tensor<1x512x1x1xf16>
+}
+
+// -----
+
+// CHECK-LABEL: @ReshapeSingleRow19
+// CHECK-SAME:    [[ARG_0:%[^:]+]]: tensor<1x64x1x19xf16>
+func.func @ReshapeSingleRow19(%arg0 : tensor<1x64x1x19xf16>) -> (tensor<1x64x1x1xf16>) {
+    %max_pool = IE.MaxPool(%arg0) {
+        kernel_size = [1, 19],
+        pads_begin = [0, 0],
+        pads_end = [0, 0],
+        rounding_type = #IE.rounding_type<FLOOR>,
+        strides = [1, 1]
+    } : tensor<1x64x1x19xf16> -> tensor<1x64x1x1xf16>
+
+    return %max_pool : tensor<1x64x1x1xf16>
+    // CHECK:       [[RESHAPE0:%.+]] = IE.AffineReshape([[ARG_0]])
+    // CHECK-SAME{LITERAL}:  {dim_mapping = [[0], [1], [2], [2, 3]], shape_value = [1, 64, 19, 1]} : tensor<1x64x1x19xf16> -> tensor<1x64x19x1xf16>
+    // CHECK:       IE.MaxPool
+    // CHECK-SAME{LITERAL}:  {kernel_size = [19, 1], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [1, 1]}
+    // CHECK-SAME:  tensor<1x64x19x1xf16> -> tensor<1x64x1x1xf16>
 }
 
 // -----
