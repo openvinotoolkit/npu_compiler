@@ -42,7 +42,8 @@ void skipCompilationCallbackImplNPU3720(std::stringstream& skip, ov::AnyMap conf
         // excludePad remain, should not validate ConvertIEToVPUNCEPass for AvgPool
         if (excludePad) {
             std::vector<size_t> ones{1, 1};
-            if ((padBegin != ones) || (padEnd != ones) || (strides != ones)) {
+            const ov::Strides twos{2, 2};
+            if ((padBegin != ones) || (padEnd != ones) || ((strides != ones) && (strides != twos))) {
                 skip << "AVGPool convert to NCE with excludePad, invalid conversion";
             }
         }
@@ -813,6 +814,22 @@ const auto avgPool_excludePad = ::testing::Combine(
                 static_shapes_to_test_representation(std::vector<ov::Shape>{{1, 16, 28, 28}})),  // inputShapes
         ::testing::Values(test_utils::TARGET_DEVICE));
 
+// Stride 2 with even input sizes: the last output row/column does not reach the end padding (issue
+// openvinotoolkit/openvino#41066). Odd sizes are kept as a control case where the end padding is used.
+const auto avgPool_excludePad_stride2 =
+        ::testing::Combine(::testing::Combine(::testing::Values(PoolingTypes::AVG),                //
+                                              ::testing::ValuesIn<std::vector<size_t>>({{3, 3}}),  // kernels
+                                              ::testing::ValuesIn<ov::Strides>({{2, 2}}),          // strides
+                                              ::testing::ValuesIn<std::vector<size_t>>({{1, 1}}),  // padBegins
+                                              ::testing::ValuesIn<std::vector<size_t>>({{1, 1}}),  // padEnds
+                                              ::testing::Values(ov::op::RoundingType::FLOOR),      //
+                                              ::testing::Values(ov::op::PadType::EXPLICIT),        //
+                                              ::testing::Values(true)),                            // excludePad
+                           ::testing::Values(ov::element::f16),                                    // netPrc
+                           ::testing::ValuesIn(static_shapes_to_test_representation(std::vector<std::vector<ov::Shape>>{
+                                   {{1, 16, 12, 12}}, {{1, 16, 16, 16}}, {{1, 16, 11, 11}}})),  // inputShapes
+                           ::testing::Values(test_utils::TARGET_DEVICE));
+
 /* ======================================== NPU 3720 ============================================================= */
 
 /* ==== Custom tests scenario extra added for 3720 ===== */
@@ -1261,6 +1278,8 @@ INSTANTIATE_TEST_SUITE_P_WITH_DISABLE_OPTION(smoke_AvgPooling_LargePrimeKernels,
 /* ============= AvgPooling / Exclude_Pad Handling ============= */
 INSTANTIATE_TEST_SUITE_P_WITH_DISABLE_OPTION(smoke_avgPool_excludePad, PoolingLayerTest_NPU3720, avgPool_excludePad,
                                              PoolingLayerTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_avgPool_excludePad_stride2, PoolingLayerTest_NPU3720, avgPool_excludePad_stride2,
+                         PoolingLayerTest::getTestCaseName);
 
 // Max pool ported tests from VPU3720
 INSTANTIATE_TEST_SUITE_P_WITH_DISABLE_OPTION(smoke_Pooling_LargeSize1, PoolingLayerTest_NPU3720, pool_LargeSize1,
@@ -1355,6 +1374,8 @@ INSTANTIATE_TEST_SUITE_P_WITH_DISABLE_OPTION(smoke_AvgPooling_LargePrimeKernels,
 /* ============= AvgPooling / Exclude_Pad Handling ============= */
 INSTANTIATE_TEST_SUITE_P_WITH_DISABLE_OPTION(smoke_avgPool_excludePad, PoolingLayerTest_NPU4000, avgPool_excludePad,
                                              PoolingLayerTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_avgPool_excludePad_stride2, PoolingLayerTest_NPU4000, avgPool_excludePad_stride2,
+                         PoolingLayerTest::getTestCaseName);
 
 // Max pool ported tests from NPU4000
 INSTANTIATE_TEST_SUITE_P_WITH_DISABLE_OPTION(smoke_Pooling_LargeSize1, PoolingLayerTest_NPU4000, pool_LargeSize1,
