@@ -123,7 +123,7 @@ mlir::LogicalResult ReshapeMaxPoolOutput1x1::matchAndRewrite(IE::MaxPoolOp origO
 
     SmallVector<SmallVector<int64_t>> inDimMapping{{Dims4D::Act::N.ind()}, {Dims4D::Act::C.ind()}};
 
-    if (inputShape[Dims4D::Act::H] > inputShape[Dims4D::Act::W]) {
+    if (inputShape[Dims4D::Act::H] == 1) {
         inDimMapping.push_back({Dims4D::Act::H.ind()});
         inDimMapping.push_back({Dims4D::Act::H.ind(), Dims4D::Act::W.ind()});
     } else {
