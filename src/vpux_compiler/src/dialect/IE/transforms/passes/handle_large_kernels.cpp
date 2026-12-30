@@ -579,8 +579,8 @@ mlir::Value GeneralMaxPoolRewriter::handlePoolWithPadding(IE::MaxPoolOp origOp, 
                                                           mlir::PatternRewriter& rewriter) const {
     auto* ctx = origOp->getContext();
 
-    const auto inShape = mlir::cast<vpux::NDTypeInterface>(origOp.getInput().getType()).getShape();
     auto paddingActivation = [&](mlir::Value input, const int64_t padSize, const Dim padDim, StringRef locSuffix) {
+        const auto inShape = getShape(input);
         auto offsets = SmallVector<int64_t>(inShape.size(), 0);
         auto sliceShape = to_small_vector(inShape.raw());
         sliceShape[padDim.ind()] = padSize;
