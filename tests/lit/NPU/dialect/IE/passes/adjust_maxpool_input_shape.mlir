@@ -108,9 +108,10 @@ func.func @DoNotReshapeInputForMaxPoolWithDifferentKnernelAndStrideOnW(%arg0 : t
 
 // -----
 
-// CHECK-LABEL: @ReshapeInputForMaxPoolWithSameKnernelAndStrideOnH
+// Running this pass alone must not split a column into interleaved windows.
+// CHECK-LABEL: @KeepVerticalMaxPoolWithoutTranspose
 // CHECK-SAME:    [[ARG_0:%[^:]+]]: tensor<1x128x1000x1xf16>
-func.func @ReshapeInputForMaxPoolWithSameKnernelAndStrideOnH(%arg0 : tensor<1x128x1000x1xf16>) -> (tensor<1x128x200x1xf16>) {
+func.func @KeepVerticalMaxPoolWithoutTranspose(%arg0 : tensor<1x128x1000x1xf16>) -> (tensor<1x128x200x1xf16>) {
     %max_pool = IE.MaxPool(%arg0) {
         kernel_size = [5, 1],
         pads_begin = [0, 0],
@@ -120,14 +121,12 @@ func.func @ReshapeInputForMaxPoolWithSameKnernelAndStrideOnH(%arg0 : tensor<1x12
     } : tensor<1x128x1000x1xf16> -> tensor<1x128x200x1xf16>
 
     return %max_pool : tensor<1x128x200x1xf16>
-    // CHECK:       [[RESHAPE0:%.+]] = IE.AffineReshape([[ARG_0]])
-    // CHECK-SAME{LITERAL}:  {dim_mapping = [[0], [1], [2, 3], [3]], shape_value = [1, 128, 250, 4]} : tensor<1x128x1000x1xf16> -> tensor<1x128x250x4xf16>
-    // CHECK:       [[MAXPOOL:%.+]] = IE.MaxPool([[RESHAPE0]])
-    // CHECK-SAME{LITERAL}:  {kernel_size = [5, 1], pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<FLOOR>, strides = [5, 1]} : tensor<1x128x250x4xf16> -> tensor<1x128x50x4xf16>
-    // CHECK:       [[RESHAPE1:%.+]] = IE.AffineReshape([[MAXPOOL]])
-    // CHECK-SAME{LITERAL}:  {dim_mapping = [[0], [1], [2], [2, 3]], shape_value = [1, 128, 200, 1]} : tensor<1x128x50x4xf16> -> tensor<1x128x200x1xf16>
-
-    // CHECK: return [[RESHAPE1]] : tensor<1x128x200x1xf16>
+    // CHECK-NOT:   IE.AffineReshape
+    // CHECK:       [[MAXPOOL:%.+]] = IE.MaxPool([[ARG_0]])
+    // CHECK-SAME:  kernel_size = [5, 1]
+    // CHECK-SAME:  strides = [5, 1]
+    // CHECK-SAME:  tensor<1x128x1000x1xf16> -> tensor<1x128x200x1xf16>
+    // CHECK:       return [[MAXPOOL]]
 }
 
 // -----

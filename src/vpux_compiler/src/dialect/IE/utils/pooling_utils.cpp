@@ -7,6 +7,7 @@
 #include "vpux/compiler/dialect/IE/IR/ops/shape_manipulation.hpp"
 #include "vpux/compiler/dialect/IE/IR/ops/specialized.hpp"
 #include "vpux/compiler/dialect/VPU/interfaces/strategies.hpp"
+#include "vpux/compiler/dialect/VPU/utils/nce_invariant.hpp"
 #include "vpux/compiler/utils/factors.hpp"
 #include "vpux/compiler/utils/rewriter.hpp"
 
@@ -15,6 +16,31 @@
 #include <numeric>
 
 using namespace vpux;
+
+bool IE::canReshapeStridedMaxPool(IE::MaxPoolOp origOp, int64_t length, int64_t kernel, int64_t stride,
+                                  const Logger& log) {
+    if (stride <= 1 || kernel != stride) {
+        log.trace("Expected non-overlapping MaxPool windows, got kernel {0} and stride {1}", kernel, stride);
+        return false;
+    }
+
+    constexpr auto alignment = VPU::NCEInvariant::VPU_SPATIAL_ALIGNMENT;
+    if (length <= 0 || length % alignment != 0 || (length / alignment) % stride != 0) {
+        log.trace("Cannot split length {0} into aligned rows of complete windows with stride {1}", length, stride);
+        return false;
+    }
+
+    const auto isZero = [](int64_t pad) {
+        return pad == 0;
+    };
+    if (!llvm::all_of(parseIntArrayAttr<int64_t>(origOp.getPadsBegin()), isZero) ||
+        !llvm::all_of(parseIntArrayAttr<int64_t>(origOp.getPadsEnd()), isZero)) {
+        log.trace("Cannot reshape strided MaxPool with padding");
+        return false;
+    }
+
+    return true;
+}
 
 //
 // isAvgPoolSupportedElementType
