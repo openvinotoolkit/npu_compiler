@@ -1,0 +1,106 @@
+<?xml version="1.0" ?>
+<net name="floor_div_mod_i32_dynamic" version="11">
+    <rt_info/>
+    <layers>
+        <layer id="0" name="dividend" type="Parameter" version="opset1">
+            <data shape="1,1,1,1..10" element_type="i32"/>
+            <output>
+                <port id="0" precision="I32" names="dividend">
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>-1</dim>
+                </port>
+            </output>
+        </layer>
+        <layer id="1" name="divisor" type="Parameter" version="opset1">
+            <data shape="1,1,1,1" element_type="i32"/>
+            <output>
+                <port id="0" precision="I32" names="divisor">
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                </port>
+            </output>
+        </layer>
+        <layer id="2" name="floor_div" type="Divide" version="opset1">
+            <data auto_broadcast="numpy" m_pythondiv="true"/>
+            <input>
+                <port id="0" precision="I32">
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>-1</dim>
+                </port>
+                <port id="1" precision="I32">
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                </port>
+            </input>
+            <output>
+                <port id="2" precision="I32">
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>-1</dim>
+                </port>
+            </output>
+        </layer>
+        <layer id="3" name="floor_div_result" type="Result" version="opset1">
+            <input>
+                <port id="0" precision="I32">
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>-1</dim>
+                </port>
+            </input>
+        </layer>
+        <layer id="4" name="floor_mod" type="FloorMod" version="opset1">
+            <data auto_broadcast="numpy"/>
+            <input>
+                <port id="0" precision="I32">
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>-1</dim>
+                </port>
+                <port id="1" precision="I32">
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                </port>
+            </input>
+            <output>
+                <port id="2" precision="I32">
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>-1</dim>
+                </port>
+            </output>
+        </layer>
+        <layer id="5" name="floor_mod_result" type="Result" version="opset1">
+            <input>
+                <port id="0" precision="I32">
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>1</dim>
+                    <dim>-1</dim>
+                </port>
+            </input>
+        </layer>
+    </layers>
+    <edges>
+        <edge from-layer="0" from-port="0" to-layer="2" to-port="0"/>
+        <edge from-layer="1" from-port="0" to-layer="2" to-port="1"/>
+        <edge from-layer="2" from-port="2" to-layer="3" to-port="0"/>
+        <edge from-layer="0" from-port="0" to-layer="4" to-port="0"/>
+        <edge from-layer="1" from-port="0" to-layer="4" to-port="1"/>
+        <edge from-layer="4" from-port="2" to-layer="5" to-port="0"/>
+    </edges>
+</net>

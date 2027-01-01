@@ -1731,6 +1731,110 @@ mlir::Operation* NGraphImporter::parseNode(mlir::OpBuilder& builder,
     return op;
 }
 
+namespace {
+
+// The NPU Divide and Mod kernels on signed integers round toward zero, while OpenVINO FloorMod and Divide with
+// pythondiv=true round down. The two results differ only when the remainder is nonzero and the operands have opposite
+// signs. Such operations are imported as the truncating operation plus a correction selected by that condition:
+//   r = Mod(x, y), fix = (r != 0) && ((r < 0) != (y < 0)) = (r < 0 && y > 0) || (r > 0 && y < 0)
+//   floor_div = Divide(x, y) - (fix ? 1 : 0), floor_mod = r + (fix ? y : 0)
+// where (fix ? 1 : 0) is Convert(fix) and (fix ? y : 0) is Convert(fix) * y. Only si32 and si64 (converted to si32
+// later) are corrected, the other types keep the operation unchanged.
+//
+// Only operands with static shapes are corrected. Dynamic shapes are a preview feature, and the operations of the
+// correction do not compile for all of them: e.g. with a bounded batch, ConvertBatchedLayerTo1N fails on the
+// IE.ShapeCast it needs for the added Subtract / Multiply / Add. With a dynamic operand the operation keeps the
+// lowering it had before, whose result still rounds toward zero, and a warning says so.
+bool isFloorCorrectionRequired(mlir::Value dividend, mlir::Value divisor, StringRef nodeName, Logger log) {
+    const auto dividendType = mlir::cast<vpux::NDTypeInterface>(dividend.getType());
+    const auto elemType = dividendType.getElementType();
+    if (!elemType.isSignedInteger(32) && !elemType.isSignedInteger(64)) {
+        return false;
+    }
+
+    const auto divisorType = mlir::cast<vpux::NDTypeInterface>(divisor.getType());
+    if (!dividendType.getShape().isStatic() || !divisorType.getShape().isStatic()) {
+        log.warning("'{0}': signed integer division rounding down is not supported with dynamic shapes, the result "
+                    "still rounds toward zero",
+                    nodeName);
+        return false;
+    }
+
+    // An operand without elements leaves nothing to round, and the [1, ..., 1] zero constants of the correction would
+    // turn its zero extent into 1 when they are broadcast against it
+    return dividendType.getNumElements() != 0 && divisorType.getNumElements() != 0;
+}
+
+// Zero constant with the element type of `like` and all dimensions equal to 1, so that it broadcasts against `like`
+mlir::Value createZeroLike(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value like) {
+    const auto likeType = mlir::cast<vpux::NDTypeInterface>(like.getType());
+    const auto zeroType =
+            mlir::RankedTensorType::get(SmallVector<int64_t>(likeType.getRank(), 1), likeType.getElementType());
+    if (likeType.getElementType().isSignedInteger(64)) {
+        return Const::createConst(builder, loc, zeroType, ArrayRef<int64_t>(int64_t(0)));
+    }
+    return Const::createConst(builder, loc, zeroType, ArrayRef<int32_t>(int32_t(0)));
+}
+
+// Returns an integer tensor that is 1 where the truncating result must be corrected and 0 elsewhere.
+// Its shape is the broadcast of `remainder` and `divisor`.
+mlir::Value buildFloorCorrectionMask(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value remainder,
+                                     mlir::Value divisor, IE::AutoBroadcastTypeAttr autob) {
+    const auto numpy = IE::AutoBroadcastTypeAttr::get(builder.getContext(), IE::AutoBroadcastType::NUMPY);
+
+    const auto remainderZero = createZeroLike(builder, appendLoc(loc, "zero_rem"), remainder);
+    const auto divisorZero = createZeroLike(builder, appendLoc(loc, "zero_div"), divisor);
+
+    auto remainderNegative =
+            IE::LessOp::create(builder, appendLoc(loc, "rem_negative"), remainder, remainderZero, numpy);
+    auto remainderPositive =
+            IE::GreaterOp::create(builder, appendLoc(loc, "rem_positive"), remainder, remainderZero, numpy);
+    auto divisorNegative = IE::LessOp::create(builder, appendLoc(loc, "div_negative"), divisor, divisorZero, numpy);
+    auto divisorPositive = IE::GreaterOp::create(builder, appendLoc(loc, "div_positive"), divisor, divisorZero, numpy);
+
+    auto negativeRemainder = IE::AndOp::create(builder, appendLoc(loc, "rem_neg_div_pos"),
+                                               remainderNegative.getOutput(), divisorPositive.getOutput(), autob);
+    auto positiveRemainder = IE::AndOp::create(builder, appendLoc(loc, "rem_pos_div_neg"),
+                                               remainderPositive.getOutput(), divisorNegative.getOutput(), autob);
+    auto fix = IE::LogicalOrOp::create(builder, appendLoc(loc, "floor_fix"), negativeRemainder.getOutput(),
+                                       positiveRemainder.getOutput(), numpy);
+
+    const auto elemType = mlir::cast<vpux::NDTypeInterface>(remainder.getType()).getElementType();
+    return convertToElemType(builder, appendLoc(loc, "floor_fix_int"), fix.getOutput(), elemType);
+}
+
+// floor(x / y) = trunc(x / y) - (fix ? 1 : 0)
+mlir::Value buildFloorDivide(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value dividend, mlir::Value divisor,
+                             IE::AutoBroadcastTypeAttr autob) {
+    const auto numpy = IE::AutoBroadcastTypeAttr::get(builder.getContext(), IE::AutoBroadcastType::NUMPY);
+
+    auto quotient = IE::DivideOp::create(builder, appendLoc(loc, "trunc_div"), dividend, divisor, autob);
+    auto remainder = IE::ModOp::create(builder, appendLoc(loc, "trunc_mod"), dividend, divisor, autob);
+    const auto fix = buildFloorCorrectionMask(builder, loc, remainder.getOutput(), divisor, autob);
+
+    return IE::SubtractOp::create(builder, loc, quotient.getOutput(), fix, numpy, /*post_op=*/nullptr,
+                                  /*clamp=*/nullptr, /*outputPadding=*/nullptr, /*inputPadding=*/nullptr)
+            .getOutput();
+}
+
+// floor(x mod y) = (x trunc_mod y) + (fix ? y : 0)
+mlir::Value buildFloorMod(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value dividend, mlir::Value divisor,
+                          IE::AutoBroadcastTypeAttr autob) {
+    const auto numpy = IE::AutoBroadcastTypeAttr::get(builder.getContext(), IE::AutoBroadcastType::NUMPY);
+
+    auto remainder = IE::ModOp::create(builder, appendLoc(loc, "trunc_mod"), dividend, divisor, autob);
+    const auto fix = buildFloorCorrectionMask(builder, loc, remainder.getOutput(), divisor, autob);
+
+    auto correction = IE::MultiplyOp::create(builder, appendLoc(loc, "floor_mod_fix"), fix, divisor, autob,
+                                             /*post_op=*/nullptr, /*clamp=*/nullptr, /*outputPadding=*/nullptr,
+                                             /*inputPadding=*/nullptr);
+    return IE::AddOp::create(builder, loc, remainder.getOutput(), correction.getOutput(), numpy, /*post_op=*/nullptr,
+                             /*clamp=*/nullptr, /*outputPadding=*/nullptr, /*inputPadding=*/nullptr)
+            .getOutput();
+}
+
+}  // namespace
+
 mlir::Operation* NGraphImporter::parseNode(mlir::OpBuilder& builder, const std::shared_ptr<ov::opset7::Add>& origNode) {
     static_assert(std::is_same<std::decay<decltype(*origNode)>::type, ov::op::v1::Add>::value,
                   "opset operation mismatch");
@@ -1758,11 +1862,20 @@ mlir::Operation* NGraphImporter::parseNode(mlir::OpBuilder& builder,
                       origNode->get_friendly_name(), inputs.size());
 
     const auto& autob = origNode->get_autob();
+    const auto autobAttr = importBroadcastType(autob.m_type);
+    const auto loc = createLocation(origNode);
 
-    auto op = IE::DivideOp::create(builder, createLocation(origNode), inputs[0], inputs[1],
-                                   importBroadcastType(autob.m_type));
-    addOutputs(origNode, op);
-    return op;
+    // IE.Divide rounds toward zero for integers, so Divide with pythondiv=true needs the floor correction
+    if (!origNode->is_pythondiv() ||
+        !isFloorCorrectionRequired(inputs[0], inputs[1], origNode->get_friendly_name(), _log)) {
+        auto op = IE::DivideOp::create(builder, loc, inputs[0], inputs[1], autobAttr);
+        addOutputs(origNode, op);
+        return op;
+    }
+
+    const auto floorQuotient = buildFloorDivide(builder, loc, inputs[0], inputs[1], autobAttr);
+    addOutputs(origNode, std::vector<mlir::Value>{floorQuotient});
+    return floorQuotient.getDefiningOp();
 }
 
 mlir::Operation* NGraphImporter::parseNode(mlir::OpBuilder& builder,
@@ -1792,11 +1905,19 @@ mlir::Operation* NGraphImporter::parseNode(mlir::OpBuilder& builder,
                       origNode->get_friendly_name(), inputs.size());
 
     const auto& autob = origNode->get_autob();
+    const auto autobAttr = importBroadcastType(autob.m_type);
+    const auto loc = createLocation(origNode);
 
-    auto op = IE::FloorModOp::create(builder, createLocation(origNode), inputs[0], inputs[1],
-                                     importBroadcastType(autob.m_type));
-    addOutputs(origNode, op);
-    return op;
+    // The eltwise_floor_mod kernel rounds toward zero for integers, so they are imported as Mod + correction
+    if (!isFloorCorrectionRequired(inputs[0], inputs[1], origNode->get_friendly_name(), _log)) {
+        auto op = IE::FloorModOp::create(builder, loc, inputs[0], inputs[1], autobAttr);
+        addOutputs(origNode, op);
+        return op;
+    }
+
+    const auto floorRemainder = buildFloorMod(builder, loc, inputs[0], inputs[1], autobAttr);
+    addOutputs(origNode, std::vector<mlir::Value>{floorRemainder});
+    return floorRemainder.getDefiningOp();
 }
 
 mlir::Operation* NGraphImporter::parseNode(mlir::OpBuilder& builder, const std::shared_ptr<ov::opset1::Mod>& origNode) {
