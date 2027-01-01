@@ -229,6 +229,39 @@ public:
 };
 
 //
+// MaxPool8LayoutInfoOpModelForSW
+//
+
+class MaxPool8LayoutInfoOpModelForSW final :
+        public IE::LayoutInfoOpInterface::FallbackModel<MaxPool8LayoutInfoOpModelForSW> {
+    static ArrayRef<DimsOrder> getSupportedLayouts(mlir::Operation* op) {
+        // The 3720 max_pool8 kernel can mix channels when writing NHWC rows (#480).
+        // Keep width contiguous for 4D pooling until the kernel is fixed.
+        static const DimsOrder layouts37XX[] = {DimsOrder::CHW, DimsOrder::HWC, DimsOrder::NCHW, DimsOrder::NCDHW,
+                                                DimsOrder::NDHWC};
+        static const DimsOrder layouts[] = {DimsOrder::CHW,  DimsOrder::HWC,   DimsOrder::NCHW,
+                                            DimsOrder::NHWC, DimsOrder::NCDHW, DimsOrder::NDHWC};
+        if (config::getArch(op) == config::ArchKind::NPU37XX) {
+            return layouts37XX;
+        }
+        return layouts;
+    }
+
+public:
+    static void inferLayoutInfo(mlir::Operation* op, IE::LayerLayoutInfo& info) {
+        VPU::inferLayoutInfoSameInOutSpecificDimsOrder(info, getSupportedLayouts(op));
+    }
+
+    mlir::LogicalResult verifyLayout(mlir::Operation* op) const {
+        return VPU::verifySameInOutSpecificDimsOrder(op, getSupportedLayouts(op));
+    }
+
+    IE::LayerLayoutInfo getLayoutInfo(mlir::Operation* op) const {
+        return IE::getLayoutInfo(op);
+    }
+};
+
+//
 // SpaceToDepthLayoutInfoOpModelForSW
 //
 
@@ -592,7 +625,7 @@ void redirectLayoutOpInterfacesForVPU(mlir::DialectRegistry& registry) {
         VPU::DeformablePSROIPoolingOp::attachInterface<vpux::VPU::SameInOutDimsOrderOpModelForSW_CHW_HWC_NCHW_NHWC>(
                 *ctx);
         VPU::MaxPoolOp::attachInterface<vpux::VPU::SameInOutDimsOrderOpModelForSW_CHW_HWC_NCHW_NHWC_NCDHW_NDHWC>(*ctx);
-        VPU::MaxPool8Op::attachInterface<vpux::VPU::SameInOutDimsOrderOpModelForSW_CHW_HWC_NCHW_NHWC_NCDHW_NDHWC>(*ctx);
+        VPU::MaxPool8Op::attachInterface<MaxPool8LayoutInfoOpModelForSW>(*ctx);
 
         VPU::DetectionOutputOp::attachInterface<vpux::VPU::AnyDimsOrderOpModelForSW>(*ctx);
         VPU::EmbeddingBagOffsetsSumOp::attachInterface<vpux::VPU::AnyDimsOrderOpModelForSW>(*ctx);
@@ -866,7 +899,7 @@ void redirectLayoutOpInterfacesForIE(mlir::DialectRegistry& registry) {
                 /*FallbackHWImplOpType=*/vpux::VPU::SameInOutDimsOrderOpModel_NHWC>>(*ctx);
         IE::MaxPool8Op::attachInterface<
                 vpux::VPU::LayoutInfoOpModelForHW<IE::MaxPool8Op,
-                /*FallbackSWImplOpType=*/vpux::VPU::SameInOutDimsOrderOpModelForSW_CHW_HWC_NCHW_NHWC_NCDHW_NDHWC,
+                /*FallbackSWImplOpType=*/MaxPool8LayoutInfoOpModelForSW,
                 /*FallbackHWImplOpType=*/vpux::VPU::SameInOutDimsOrderOpModel_NHWC>>(*ctx);
         IE::AvgPoolOp::attachInterface<
                 vpux::VPU::LayoutInfoOpModelForHW<IE::AvgPoolOp,
