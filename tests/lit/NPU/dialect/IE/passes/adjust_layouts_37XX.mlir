@@ -109,3 +109,24 @@ func.func @main(%arg0: tensor<1x16x30x25xf16>) -> tensor<1x16x30x25xf16> {
 }
 
 }
+
+// -----
+
+#NHWC = affine_map<(d0, d1, d2, d3) -> (d0, d2, d3, d1)>
+
+// CHECK-LABEL: @MaxPool8ChannelPreservation
+module @MaxPool8ChannelPreservation {
+func.func @main(%arg0: tensor<1x64x111x111xf16, {order = #NHWC}>) -> tensor<1x64x55x55xf16> {
+    %values, %indices = IE.MaxPool8(%arg0) {
+        axis = 2 : i64, dilations = [1, 1], index_element_type = si32, kernel_size = [3, 3],
+        pads_begin = [0, 0], pads_end = [0, 0], rounding_type = #IE.rounding_type<CEIL>, strides = [2, 2]
+    } : tensor<1x64x111x111xf16, {order = #NHWC}> -> tensor<1x64x55x55xf16>, tensor<1x64x55x55xsi32>
+    return %values : tensor<1x64x55x55xf16>
+
+    // CHECK:      [[INPUT:%.+]] = IE.Reorder(%arg0) {dstOrder = #NCHW}
+    // CHECK-SAME: -> tensor<1x64x111x111xf16>
+    // CHECK:      [[VALUES:%[^,]+]], {{%.+}} = IE.MaxPool8([[INPUT]])
+    // CHECK-SAME: -> tensor<1x64x55x55xf16>, tensor<1x64x55x55xsi32>
+    // CHECK:      return [[VALUES]] : tensor<1x64x55x55xf16>
+}
+}
