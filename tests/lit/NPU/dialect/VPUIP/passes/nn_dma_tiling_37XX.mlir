@@ -216,3 +216,33 @@ func.func @AvoidChangeMemSpaceForDistributedBufferTypeOutput(%input: !Input_DDR,
 
     // CHECK:      return [[OUTPUT_BUF_0]] : !VPUIP.DistributedBuffer<1x256x360x3xf16, #NHWC, @CMX_NN, {mode = "DUPLICATED", num_clusters = 2 : i64, alignment = [1, 16, 1, 1]}>
 }
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+!Source = memref<1x3x2x4xf16, {order = #NCHW, strides = [192, 64, 16, 2]}, @DDR>
+!Destination = memref<1x3x2x4xf16, [@CMX_NN, 0]>
+
+// A distributed ::2, ::2 view needs a third stride after unrolling over height.
+// CHECK-LABEL: @SplitSteppedClusterCopy
+func.func @SplitSteppedClusterCopy() -> !Destination {
+    %src = VPURT.DeclareBuffer <DDR> <0> -> !Source
+    %dst = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> !Destination
+    %bar = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+
+    VPURT.Task updates(%bar : !VPURT.Barrier) {
+        %v = VPUIP.NNDMA inputs(%src : !Source) outputs(%dst : !Destination) -> !Destination
+    }
+    return %dst : !Destination
+}
+
+// CHECK: [[IN0:%.+]] = VPURT.DeclareBuffer <DDR> <0> -> memref<1x1x2x4xf16, {order = #NCHW, strides = [192, 64, 16, 2]}, @DDR>
+// CHECK: [[IN1:%.+]] = VPURT.DeclareBuffer <DDR> <128> -> memref<1x1x2x4xf16, {order = #NCHW, strides = [192, 64, 16, 2]}, @DDR>
+// CHECK: [[IN2:%.+]] = VPURT.DeclareBuffer <DDR> <256> -> memref<1x1x2x4xf16, {order = #NCHW, strides = [192, 64, 16, 2]}, @DDR>
+// CHECK: [[OUT0:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<1x1x2x4xf16, {order = #NCHW, strides = [24, 8, 4, 1]}, [@CMX_NN, 0]>
+// CHECK: [[OUT1:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <16> -> memref<1x1x2x4xf16, {order = #NCHW, strides = [24, 8, 4, 1]}, [@CMX_NN, 0]>
+// CHECK: [[OUT2:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <32> -> memref<1x1x2x4xf16, {order = #NCHW, strides = [24, 8, 4, 1]}, [@CMX_NN, 0]>
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[IN0]] : {{.*}} outputs([[OUT0]] :
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[IN1]] : {{.*}} outputs([[OUT1]] :
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[IN2]] : {{.*}} outputs([[OUT2]] :
+// CHECK-NOT: VPUIP.NNDMA
