@@ -37,6 +37,46 @@ Byte getDmaSize(VPUIP::CopyOp copyOp) {
     return static_cast<Byte>(getCompactSize(copyOp.getInput()));
 }
 
+// Memory dimensions with a gap below them, from minor to major. A dimension of size one is never stepped over, so its
+// stride is ignored.
+SmallVector<int64_t> getStrideBreaks(NDTypeInterface type) {
+    const auto shape = type.getMemShape();
+    const auto strides = type.getMemStrides();
+
+    SmallVector<int64_t> breaks;
+    auto compactStride = type.getElemTypeSize();
+    for (int64_t ind = type.getRank() - 1; ind >= 0; --ind) {
+        const auto dim = MemDim(ind);
+        if (shape[dim] == 1) {
+            continue;
+        }
+        if (strides[dim] != compactStride) {
+            breaks.push_back(ind);
+        }
+        compactStride = strides[dim] * shape[dim];
+    }
+    return breaks;
+}
+
+// NPU37XX has a single plane count for both sides of a DMA and at most two strides per side. When one side needs two
+// strides, a gap farther out on the other side cannot be represented.
+bool needsPlaneSplit(VPUIP::CopyOp copyOp, config::ArchKind arch) {
+    if (!config::isArchVPUX3XXX(arch)) {
+        return false;
+    }
+
+    const auto src = getStrideBreaks(mlir::cast<NDTypeInterface>(VPUIP::extractDataType(copyOp.getInput())));
+    const auto dst = getStrideBreaks(mlir::cast<NDTypeInterface>(VPUIP::extractDataType(copyOp.getOutput())));
+    const size_t maxStrides = VPUIP::DMA::getEngineLimits(arch).getMaxStrideCount();
+    if (src.size() > maxStrides || dst.size() > maxStrides) {
+        return true;
+    }
+    if (src.empty() || dst.empty()) {
+        return false;
+    }
+    return (src.size() > 1 && src.back() > dst.back()) || (dst.size() > 1 && dst.back() > src.back());
+}
+
 bool isLegalCopyOp(VPUIP::CopyOp copyOp) {
     // Distributed type is currently not needed as large DMAs to CMX are already handled by previous tiling pass and
     // size of CMX is nevertheless smaller then DMA limit
@@ -44,14 +84,15 @@ bool isLegalCopyOp(VPUIP::CopyOp copyOp) {
         return true;
     }
 
-    const auto& dmaEngineLimits = VPUIP::DMA::getEngineLimits(config::getArch(copyOp));
+    const auto arch = config::getArch(copyOp);
+    const auto& dmaEngineLimits = VPUIP::DMA::getEngineLimits(arch);
 
     // If tensor size is greater than max plane size, its no longer legal operation
     if (getDmaSize(copyOp) > Byte(dmaEngineLimits.getMaxLength())) {
         return false;
     }
 
-    return !VPUIP::isSplitNeededForLargePlanesNum(copyOp);
+    return !VPUIP::isSplitNeededForLargePlanesNum(copyOp) && !needsPlaneSplit(copyOp, arch);
 };
 
 bool isLegalCopyOpWithConcatOp(VPUIP::CopyOp copyOp) {
@@ -150,7 +191,8 @@ SmallVector<mlir::Value> CopyOpTiling::createTiles(VPUIP::CopyOp origOp, mlir::P
     const auto maybeTileDim = VPUIP::getCopyDMATilingDim(origOp);
     VPUX_THROW_UNLESS(maybeTileDim.has_value(), "Unable to find a dim to tile over it");
     auto tileDim = maybeTileDim.value();
-    if (VPUIP::isSplitNeededForLargePlanesNum(origOp)) {
+    const bool splitPlanes = needsPlaneSplit(origOp, _arch);
+    if (!splitPlanes && VPUIP::isSplitNeededForLargePlanesNum(origOp)) {
         tileDim = VPUIP::getCopyDMATilingDimForLargePlaneNum(origOp);
     }
 
@@ -166,7 +208,8 @@ SmallVector<mlir::Value> CopyOpTiling::createTiles(VPUIP::CopyOp origOp, mlir::P
     const auto dmaMaxLength = dmaEngineLimits.getMaxLength();
     const auto dmaMaxNumPlanes = dmaEngineLimits.getMaxNumPlanes() - 1;
 
-    const int64_t numPlanesPerTile = std::clamp(dmaMaxLength / singlePlaneSize.count(), int64_t(1), dmaMaxNumPlanes);
+    const int64_t numPlanesPerTile =
+            splitPlanes ? 1 : std::clamp(dmaMaxLength / singlePlaneSize.count(), int64_t(1), dmaMaxNumPlanes);
 
     SmallVector<mlir::Value> concatInputs;
     auto currentOffset = SmallVector<int64_t>(origInputShape.size(), 0);

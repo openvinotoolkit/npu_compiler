@@ -1067,3 +1067,203 @@ func.func @RecursiveSplitCopyWithLargeSinglePlaneSize(%arg0: memref<2x64x288x576
 
     // CHECK: return [[CONCAT_2]]
 }
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+// CHECK-LABEL: func.func @SplitPaddedBatchDestination(
+// CHECK-SAME: [[SRC:%[^:]+]]: {{.+}}, [[DST:%[^:]+]]:
+func.func @SplitPaddedBatchDestination(
+        %src: memref<2x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}>,
+        %dst: memref<2x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}>)
+        -> memref<2x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}> {
+    %c = VPUIP.Copy inputs(%src : memref<2x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}>)
+                    outputs(%dst : memref<2x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}>)
+                    -> memref<2x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}>
+    return %c : memref<2x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}>
+
+    // CHECK: [[S0:%.+]] = VPUIP.SubView [[SRC]] [0, 0, 0, 0] [1, 7, 2, 2]
+    // CHECK: [[D0:%.+]] = VPUIP.SubView [[DST]] [0, 0, 0, 0] [1, 7, 2, 2]
+    // CHECK: [[R0:%.+]] = VPUIP.Copy inputs([[S0]]
+    // CHECK-SAME: outputs([[D0]]
+    // CHECK: [[S1:%.+]] = VPUIP.SubView [[SRC]] [1, 0, 0, 0] [1, 7, 2, 2]
+    // CHECK: [[D1:%.+]] = VPUIP.SubView [[DST]] [1, 0, 0, 0] [1, 7, 2, 2]
+    // CHECK: [[R1:%.+]] = VPUIP.Copy inputs([[S1]]
+    // CHECK-SAME: outputs([[D1]]
+    // CHECK: [[VIEW:%.+]] = VPUIP.ConcatView inputs([[R0]], [[R1]] :
+    // CHECK: return [[VIEW]]
+}
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+// CHECK-LABEL: func.func @SplitPaddedBatchSource(
+// CHECK-SAME: [[SRC:%[^:]+]]: {{.+}}, [[DST:%[^:]+]]:
+func.func @SplitPaddedBatchSource(
+        %src: memref<2x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}>,
+        %dst: memref<2x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}>)
+        -> memref<2x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}> {
+    %c = VPUIP.Copy inputs(%src : memref<2x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}>)
+                    outputs(%dst : memref<2x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}>)
+                    -> memref<2x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}>
+    return %c : memref<2x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}>
+
+    // CHECK: [[S0:%.+]] = VPUIP.SubView [[SRC]] [0, 0, 0, 0] [1, 7, 2, 2]
+    // CHECK: [[D0:%.+]] = VPUIP.SubView [[DST]] [0, 0, 0, 0] [1, 7, 2, 2]
+    // CHECK: [[R0:%.+]] = VPUIP.Copy inputs([[S0]]
+    // CHECK-SAME: outputs([[D0]]
+    // CHECK: [[S1:%.+]] = VPUIP.SubView [[SRC]] [1, 0, 0, 0] [1, 7, 2, 2]
+    // CHECK: [[D1:%.+]] = VPUIP.SubView [[DST]] [1, 0, 0, 0] [1, 7, 2, 2]
+    // CHECK: [[R1:%.+]] = VPUIP.Copy inputs([[S1]]
+    // CHECK-SAME: outputs([[D1]]
+    // CHECK: [[VIEW:%.+]] = VPUIP.ConcatView inputs([[R0]], [[R1]] :
+    // CHECK: return [[VIEW]]
+}
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+// CHECK-LABEL: func.func @KeepCompatiblePlaneStride(
+// CHECK-SAME: [[SRC:%[^:]+]]: {{.+}}, [[DST:%[^:]+]]:
+func.func @KeepCompatiblePlaneStride(
+        %src: memref<2x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}>,
+        %dst: memref<2x7x2x2xf16, {order = #NCHW, strides = [112, 16, 2, 1]}>)
+        -> memref<2x7x2x2xf16, {order = #NCHW, strides = [112, 16, 2, 1]}> {
+    %c = VPUIP.Copy inputs(%src : memref<2x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}>)
+                    outputs(%dst : memref<2x7x2x2xf16, {order = #NCHW, strides = [112, 16, 2, 1]}>)
+                    -> memref<2x7x2x2xf16, {order = #NCHW, strides = [112, 16, 2, 1]}>
+    return %c : memref<2x7x2x2xf16, {order = #NCHW, strides = [112, 16, 2, 1]}>
+
+    // CHECK-NOT: VPUIP.SubView
+    // CHECK: [[COPY:%.+]] = VPUIP.Copy inputs([[SRC]]
+    // CHECK-SAME: outputs([[DST]]
+    // CHECK-NOT: VPUIP.Copy
+    // CHECK: return [[COPY]]
+}
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+// CHECK-LABEL: func.func @IgnoreUnusedBatchStride(
+// CHECK-SAME: [[SRC:%[^:]+]]: {{.+}}, [[DST:%[^:]+]]:
+func.func @IgnoreUnusedBatchStride(
+        %src: memref<1x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}>,
+        %dst: memref<1x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}>)
+        -> memref<1x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}> {
+    %c = VPUIP.Copy inputs(%src : memref<1x7x2x2xf16, {order = #NCHW, strides = [2821, 403, 13, 1]}>)
+                    outputs(%dst : memref<1x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}>)
+                    -> memref<1x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}>
+    return %c : memref<1x7x2x2xf16, {order = #NCHW, strides = [64, 4, 2, 1]}>
+
+    // CHECK-NOT: VPUIP.SubView
+    // CHECK: [[COPY:%.+]] = VPUIP.Copy inputs([[SRC]]
+    // CHECK-SAME: outputs([[DST]]
+    // CHECK-NOT: VPUIP.Copy
+    // CHECK: return [[COPY]]
+}
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+// The source needs three strides even though the destination has only one gap.
+// CHECK-LABEL: func.func @SplitThreeSourceStrides(
+// CHECK-SAME: [[SRC:%[^:]+]]: {{.+}}, [[DST:%[^:]+]]:
+func.func @SplitThreeSourceStrides(
+        %src: memref<2x2x2x1xf16, {order = #NCHW, strides = [18, 6, 2, 1]}>,
+        %dst: memref<2x2x2x1xf16, {order = #NCHW, strides = [6, 2, 1, 1]}>)
+        -> memref<2x2x2x1xf16, {order = #NCHW, strides = [6, 2, 1, 1]}> {
+    %c = VPUIP.Copy inputs(%src : memref<2x2x2x1xf16, {order = #NCHW, strides = [18, 6, 2, 1]}>)
+                    outputs(%dst : memref<2x2x2x1xf16, {order = #NCHW, strides = [6, 2, 1, 1]}>)
+                    -> memref<2x2x2x1xf16, {order = #NCHW, strides = [6, 2, 1, 1]}>
+    return %c : memref<2x2x2x1xf16, {order = #NCHW, strides = [6, 2, 1, 1]}>
+
+    // CHECK: [[S0:%.+]] = VPUIP.SubView [[SRC]] [0, 0, 0, 0] [1, 2, 2, 1]
+    // CHECK: [[D0:%.+]] = VPUIP.SubView [[DST]] [0, 0, 0, 0] [1, 2, 2, 1]
+    // CHECK: [[R0:%.+]] = VPUIP.Copy inputs([[S0]]
+    // CHECK-SAME: outputs([[D0]]
+    // CHECK: [[S1:%.+]] = VPUIP.SubView [[SRC]] [1, 0, 0, 0] [1, 2, 2, 1]
+    // CHECK: [[D1:%.+]] = VPUIP.SubView [[DST]] [1, 0, 0, 0] [1, 2, 2, 1]
+    // CHECK: [[R1:%.+]] = VPUIP.Copy inputs([[S1]]
+    // CHECK-SAME: outputs([[D1]]
+    // CHECK: [[VIEW:%.+]] = VPUIP.ConcatView inputs([[R0]], [[R1]] :
+    // CHECK: return [[VIEW]]
+}
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+// The stride limit applies independently to the destination.
+// CHECK-LABEL: func.func @SplitThreeDestinationStrides(
+// CHECK-SAME: [[SRC:%[^:]+]]: {{.+}}, [[DST:%[^:]+]]:
+func.func @SplitThreeDestinationStrides(
+        %src: memref<2x2x2x1xf16, {order = #NCHW, strides = [6, 2, 1, 1]}>,
+        %dst: memref<2x2x2x1xf16, {order = #NCHW, strides = [18, 6, 2, 1]}>)
+        -> memref<2x2x2x1xf16, {order = #NCHW, strides = [18, 6, 2, 1]}> {
+    %c = VPUIP.Copy inputs(%src : memref<2x2x2x1xf16, {order = #NCHW, strides = [6, 2, 1, 1]}>)
+                    outputs(%dst : memref<2x2x2x1xf16, {order = #NCHW, strides = [18, 6, 2, 1]}>)
+                    -> memref<2x2x2x1xf16, {order = #NCHW, strides = [18, 6, 2, 1]}>
+    return %c : memref<2x2x2x1xf16, {order = #NCHW, strides = [18, 6, 2, 1]}>
+
+    // CHECK: [[S0:%.+]] = VPUIP.SubView [[SRC]] [0, 0, 0, 0] [1, 2, 2, 1]
+    // CHECK: [[D0:%.+]] = VPUIP.SubView [[DST]] [0, 0, 0, 0] [1, 2, 2, 1]
+    // CHECK: [[R0:%.+]] = VPUIP.Copy inputs([[S0]]
+    // CHECK-SAME: outputs([[D0]]
+    // CHECK: [[S1:%.+]] = VPUIP.SubView [[SRC]] [1, 0, 0, 0] [1, 2, 2, 1]
+    // CHECK: [[D1:%.+]] = VPUIP.SubView [[DST]] [1, 0, 0, 0] [1, 2, 2, 1]
+    // CHECK: [[R1:%.+]] = VPUIP.Copy inputs([[S1]]
+    // CHECK-SAME: outputs([[D1]]
+    // CHECK: [[VIEW:%.+]] = VPUIP.ConcatView inputs([[R0]], [[R1]] :
+    // CHECK: return [[VIEW]]
+}
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+// Only the unused channel stride differs. The copy should stay intact.
+// CHECK-LABEL: func.func @SkipSingletonChannelStride(
+// CHECK-SAME: [[SRC:%[^:]+]]: {{.+}}, [[DST:%[^:]+]]:
+func.func @SkipSingletonChannelStride(
+        %src: memref<2x1x2x2xf16, {order = #NCHW, strides = [12, 6, 3, 1]}>,
+        %dst: memref<2x1x2x2xf16, {order = #NCHW, strides = [12, 12, 3, 1]}>)
+        -> memref<2x1x2x2xf16, {order = #NCHW, strides = [12, 12, 3, 1]}> {
+    %c = VPUIP.Copy inputs(%src : memref<2x1x2x2xf16, {order = #NCHW, strides = [12, 6, 3, 1]}>)
+                    outputs(%dst : memref<2x1x2x2xf16, {order = #NCHW, strides = [12, 12, 3, 1]}>)
+                    -> memref<2x1x2x2xf16, {order = #NCHW, strides = [12, 12, 3, 1]}>
+    return %c : memref<2x1x2x2xf16, {order = #NCHW, strides = [12, 12, 3, 1]}>
+
+    // CHECK-NOT: VPUIP.SubView
+    // CHECK: [[COPY:%.+]] = VPUIP.Copy inputs([[SRC]]
+    // CHECK-SAME: outputs([[DST]]
+    // CHECK-NOT: VPUIP.Copy
+    // CHECK: return [[COPY]]
+}
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+// Crop [2,3,6,6] and append a zero channel. The two batch planes are aligned.
+// CHECK-LABEL: func.func @KeepCompatibleCroppedSingleton(
+// CHECK-SAME: [[SRC:%[^:]+]]: {{.+}}, [[DST:%[^:]+]]:
+func.func @KeepCompatibleCroppedSingleton(
+        %src: memref<2x1x4x4xf16, {order = #NCHW, strides = [108, 36, 6, 1]}>,
+        %dst: memref<2x1x4x4xf16, {order = #NCHW, strides = [32, 16, 4, 1]}>)
+        -> memref<2x1x4x4xf16, {order = #NCHW, strides = [32, 16, 4, 1]}> {
+    %c = VPUIP.Copy inputs(%src : memref<2x1x4x4xf16, {order = #NCHW, strides = [108, 36, 6, 1]}>)
+                    outputs(%dst : memref<2x1x4x4xf16, {order = #NCHW, strides = [32, 16, 4, 1]}>)
+                    -> memref<2x1x4x4xf16, {order = #NCHW, strides = [32, 16, 4, 1]}>
+    return %c : memref<2x1x4x4xf16, {order = #NCHW, strides = [32, 16, 4, 1]}>
+
+    // CHECK-NOT: VPUIP.SubView
+    // CHECK: [[COPY:%.+]] = VPUIP.Copy inputs([[SRC]]
+    // CHECK-SAME: outputs([[DST]]
+    // CHECK-NOT: VPUIP.Copy
+    // CHECK: return [[COPY]]
+}

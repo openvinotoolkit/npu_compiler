@@ -73,28 +73,27 @@ public:
         unsigned int previous_stride = static_cast<unsigned int>(vpux::getElemTypeSize(ndType).count());
         unsigned int total_length_in_bits = previous_stride;
 
-        // In case of plane stride dimension at (dims-1)
-        plane_dim_ = dims - 1;
+        plane_dim_ = 0;
         for (unsigned int dim = 0, level = 0; dim < dims; ++dim) {
             const unsigned int crt_size = checked_cast<unsigned int>(sizes[Dim(order[dim])]);
-            unsigned int crt_stride = bit_strides(Dim(order[dim]));
+            const unsigned int crt_stride = bit_strides(Dim(order[dim]));
             total_length_in_bits *= crt_size;
 
-            if (previous_size * previous_stride < crt_stride) {
-                if (sizes[Dim(order[dim])] == 1) {
-                    if (dim + 1 == dims) {
-                        continue;
-                    }
+            // The stride of a dimension of size one is never used
+            if (crt_size == 1) {
+                continue;
+            }
 
-                    crt_stride = bit_strides(Dim(order[dim + 1]));
-                }
-
+            // A stepped slice can end before its last step, so the next stride may also be smaller than the product
+            if (previous_size * previous_stride != crt_stride) {
                 VPUX_THROW_UNLESS(level < SimplifiedTensorLayout::STRIDING_LEVELS, "Max striding levels exceeded");
 
                 *rt_strides[level] = crt_stride;
                 *rt_dims[level] = (previous_size * previous_stride) / (level ? *rt_strides[level - 1] : CHAR_BIT);
                 if (level == (SimplifiedTensorLayout::STRIDING_LEVELS - 1)) {
-                    plane_dim_ = dim;
+                    // The sorted position can differ from the memory position when a dimension of size one has a
+                    // large stride
+                    plane_dim_ = ndType.getDimsOrder().toMemDim(Dim(order[dim])).ind();
                 }
                 ++level;
             }
@@ -187,11 +186,14 @@ void vpux::VPUMI37XX::NNDMAOp::serialize(elf::writer::BinaryDataSection<uint8_t>
     const auto getPlaneStride = [&](mlir::Value value, unsigned int dim) -> uint32_t {
         const auto ndType = mlir::cast<vpux::NDTypeInterface>(value.getType());
         const auto memStride = ndType.getMemStrides();
-        const auto reversedDim = ndType.getRank() - 1 - dim;
-        return checked_cast<uint32_t>(Byte(memStride[MemDim(reversedDim)]).count());
+        return checked_cast<uint32_t>(Byte(memStride[MemDim(dim)]).count());
     };
 
     if (!hasDescriptor && getAccelerationMode() == vpux::VPUIP::DMAAccMode::DISABLE) {
+        VPUX_THROW_UNLESS(
+                !src_plane_stride || !dst_plane_stride || src_layout.plane_count() == dst_layout.plane_count(),
+                "Source and destination need different plane counts: {0} and {1}", src_layout.plane_count(),
+                dst_layout.plane_count());
         if (!!src_plane_stride ^ !!dst_plane_stride) {
             // For the case that src-stride-level=2 and dst-stride-level=1 or vice verse, we can't simply
             // calculate plane stride with 'size/num_planes' because src or dst is with stride.
@@ -219,6 +221,11 @@ void vpux::VPUMI37XX::NNDMAOp::serialize(elf::writer::BinaryDataSection<uint8_t>
             dst_width = size;
             dst_stride = size;
         }
+
+        // Every plane must hold a whole number of lines on both sides
+        VPUX_THROW_UNLESS(num_planes == 1 || (src_width && dst_width && size % src_width == 0 && size % dst_width == 0),
+                          "A plane of {0} bytes cannot be split into lines of {1} source and {2} destination bytes",
+                          size, src_width, dst_width);
     }
 
     if (hasDescriptor) {
