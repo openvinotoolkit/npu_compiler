@@ -55,56 +55,29 @@ bool resetBasePtrs(const vpux::config::ArchKind arch) {
     return arch >= config::ArchKind::NPU40XX;
 }
 
-mlir::FailureOr<Shape> inferShapeFromStrides(vpux::NDTypeInterface originType, StridesRef strides) {
-    const auto origShape = originType.getShape();
-    const auto dimsOrder = originType.getDimsOrder();
-    const auto memShape = dimsOrder.toMemoryOrder(origShape);
-    const auto memStrides = dimsOrder.toMemoryOrder(strides);
-
-    MemShape inferShape(memShape.raw());
-
-    for (int64_t i = static_cast<int64_t>(memStrides.size()) - 2; i >= 0; i--) {
-        const auto curStride = memStrides[MemDim(i)].count();
-        const auto prevStride = memStrides[MemDim(i + 1)].count();
-        if (curStride % prevStride != 0) {
-            return mlir::failure();
-        }
-        inferShape[MemDim(i + 1)] = curStride / prevStride;
-    }
-
-    return dimsOrder.toLogicalOrder(inferShape);
-}
-
-// Assueme the case: NCE output logic shape is [1, 16, 4, 3], then slice to [1, 2, 4, 3], NCE output layout is NCWH,
-// Before unroll, the DMA will copy shape [1, 2, 4, 3] data from CMX to DDR, input strides = [192, 12, 1, 4].
-// In the case that tiling happend on H, each NCE output is [1, 16, 2, 3], then the strides
-// should be [96, 6, 1, 2]. The function will update strides. If the type is not a distributed tensor, there is no need
-// to update. The function also has some assumption that we could infer a shape a from the strides, because for above
-// case, shape [1, 16, 4, 3] had been lost in this pass we could infer shape from the strides[192, 12, 1, 4]. But if the
-// strides is [193, 12, 1, 4](maybe not a real case), we could no infer a shape, there will be a throw
-
+// Tiling a dimension shortens it by the same ratio for every dimension outside it. The strides of the view need not
+// divide each other (for example, reading every other row, or every other element from rows of five), but an outer
+// stride must span a whole number of tiled extents.
 mlir::FailureOr<Strides> adaptStrides(StridesRef origStrides, ShapeRef subShape, vpux::NDTypeInterface originType) {
-    const auto origShape = originType.getShape();
-    const auto dimsOrder = originType.getDimsOrder();
-    const auto inferShape = inferShapeFromStrides(originType, origStrides);
-    if (mlir::failed(inferShape)) {
-        return mlir::failure();
-    }
-
-    auto newShape = inferShape.value();
-    for (int64_t i = 0; i < static_cast<int64_t>(origShape.size()); i++) {
-        if (origShape[Dim(i)] != subShape[Dim(i)]) {
-            if (origShape[Dim(i)] != newShape[Dim(i)]) {
+    const auto shape = originType.getShape();
+    const auto order = originType.getDimsOrder();
+    auto result = Strides(origStrides.raw());
+    for (int64_t i = 1; i < static_cast<int64_t>(order.numDims()); ++i) {
+        const auto tiled = order.dimAt(i);
+        if (shape[tiled] == subShape[tiled]) {
+            continue;
+        }
+        const auto span = origStrides[tiled].count() * shape[tiled];
+        for (int64_t j = 0; j < i; ++j) {
+            const auto outer = order.dimAt(j);
+            if (span != 0 && origStrides[outer].count() % span == 0) {
+                result[outer] = result[outer] / shape[tiled] * subShape[tiled];
+            } else if (shape[outer] != 1) {
                 return mlir::failure();
             }
-            newShape[Dim(i)] = subShape[Dim(i)];
         }
     }
-
-    const auto newMemShape = dimsOrder.toMemoryOrder(newShape);
-    const auto memStrides =
-            StrideReqs::compact(dimsOrder.numDims()).calcStrides(originType.getElemTypeSize(), newMemShape);
-    return dimsOrder.toLogicalOrder(memStrides);
+    return result;
 }
 
 // Need to adapt when a non-compact stride appears on a higher-order memory dim than the tiling dim,

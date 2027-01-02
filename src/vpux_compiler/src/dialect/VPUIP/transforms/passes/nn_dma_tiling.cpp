@@ -7,6 +7,7 @@
 #include "vpux/compiler/dialect/VPUIP/IR/ops.hpp"
 #include "vpux/compiler/dialect/VPUIP/transforms/passes.hpp"
 #include "vpux/compiler/dialect/VPUIP/utils/convert_to_dma_utils.hpp"
+#include "vpux/compiler/dialect/VPUIP/utils/dma_strides.hpp"
 #include "vpux/compiler/dialect/VPUIP/utils/utils.hpp"
 #include "vpux/compiler/dialect/VPURT/IR/task.hpp"
 #include "vpux/compiler/dialect/config/IR/resources.hpp"
@@ -45,7 +46,7 @@ public:
     mlir::LogicalResult matchAndRewrite(VPUIP::NNDMAOp nndmaOp, mlir::PatternRewriter& rewriter) const final;
 
 private:
-    void createTiles(VPUIP::NNDMAOp nndmaOp, mlir::PatternRewriter& rewriter, Logger log) const;
+    void createTiles(VPUIP::NNDMAOp nndmaOp, mlir::PatternRewriter& rewriter, Logger log, bool splitPlanes) const;
 
 private:
     Logger _log;
@@ -79,7 +80,8 @@ Byte getDmaSize(VPUIP::NNDMAOp nndmaOp) {
     return static_cast<Byte>(getCompactSize(nndmaOp.getInput()));
 }
 
-void SplitNNDMARewriter::createTiles(VPUIP::NNDMAOp nndmaOp, mlir::PatternRewriter& rewriter, Logger log) const {
+void SplitNNDMARewriter::createTiles(VPUIP::NNDMAOp nndmaOp, mlir::PatternRewriter& rewriter, Logger log,
+                                     bool splitPlanes) const {
     // Currently, tiling is implemented only for 4D shapes.
     const auto origInputShape = getShape(nndmaOp.getInput());
     const auto origOutputShape = getShape(nndmaOp.getOutput());
@@ -89,7 +91,7 @@ void SplitNNDMARewriter::createTiles(VPUIP::NNDMAOp nndmaOp, mlir::PatternRewrit
     const auto maybeTileDim = VPUIP::getCopyDMATilingDim(nndmaOp);
     VPUX_THROW_UNLESS(maybeTileDim.has_value(), "Unable to find a dim to tile over it");
     auto tileDim = maybeTileDim.value();
-    if (VPUIP::isSplitNeededForLargePlanesNum(nndmaOp)) {
+    if (!splitPlanes && VPUIP::isSplitNeededForLargePlanesNum(nndmaOp)) {
         tileDim = VPUIP::getCopyDMATilingDimForLargePlaneNum(nndmaOp);
     }
 
@@ -110,7 +112,7 @@ void SplitNNDMARewriter::createTiles(VPUIP::NNDMAOp nndmaOp, mlir::PatternRewrit
     VPUX_THROW_WHEN(desiredPlanesPerTileAmount == 0,
                     "Couldn't split a NNDMAOp with single plane size greater than plane size limit");
 
-    auto numPlanesPerTile = std::min(desiredPlanesPerTileAmount, dmaMaxNumPlanes);
+    auto numPlanesPerTile = splitPlanes ? 1 : std::min(desiredPlanesPerTileAmount, dmaMaxNumPlanes);
 
     // Adjust numPlanesPerTile for even split, which provides better performance
     auto numTiles = numPlanesOfFullShape / numPlanesPerTile;
@@ -202,12 +204,13 @@ mlir::LogicalResult SplitNNDMARewriter::matchAndRewrite(VPUIP::NNDMAOp nndmaOp, 
     bool needSplitForLargeTensorSize = getDmaSize(nndmaOp) > Byte(dmaMaxLength);
     bool needSplitForLargePlanesNum = VPUIP::isSplitNeededForLargePlanesNum(nndmaOp);
 
-    if (!needSplitForLargeTensorSize && !needSplitForLargePlanesNum) {
+    const bool splitPlanes = VPUIP::needsPlaneSplit(nndmaOp.getInput(), nndmaOp.getOutputBuff(), _arch);
+    if (!needSplitForLargeTensorSize && !needSplitForLargePlanesNum && !splitPlanes) {
         return mlir::failure();
     }
 
     _log.trace("Process NNDMA op : {0}", nndmaOp);
-    createTiles(nndmaOp, rewriter, _log);
+    createTiles(nndmaOp, rewriter, _log, splitPlanes);
 
     return mlir::success();
 }

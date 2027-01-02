@@ -9,6 +9,7 @@
 #include "vpux/compiler/dialect/VPUIP/IR/dialect.hpp"
 #include "vpux/compiler/dialect/VPUIP/IR/ops.hpp"
 #include "vpux/compiler/dialect/VPUIP/transforms/passes.hpp"
+#include "vpux/compiler/dialect/VPUIP/utils/dma_strides.hpp"
 #include "vpux/compiler/dialect/VPUIP/utils/utils.hpp"
 #include "vpux/compiler/dialect/config/IR/utils.hpp"
 #include "vpux/compiler/dialect/const/ops.hpp"
@@ -44,14 +45,16 @@ bool isLegalCopyOp(VPUIP::CopyOp copyOp) {
         return true;
     }
 
-    const auto& dmaEngineLimits = VPUIP::DMA::getEngineLimits(config::getArch(copyOp));
+    const auto arch = config::getArch(copyOp);
+    const auto& dmaEngineLimits = VPUIP::DMA::getEngineLimits(arch);
 
     // If tensor size is greater than max plane size, its no longer legal operation
     if (getDmaSize(copyOp) > Byte(dmaEngineLimits.getMaxLength())) {
         return false;
     }
 
-    return !VPUIP::isSplitNeededForLargePlanesNum(copyOp);
+    return !VPUIP::isSplitNeededForLargePlanesNum(copyOp) &&
+           !VPUIP::needsPlaneSplit(copyOp.getInput(), copyOp.getOutput(), arch);
 };
 
 bool isLegalCopyOpWithConcatOp(VPUIP::CopyOp copyOp) {
@@ -150,7 +153,8 @@ SmallVector<mlir::Value> CopyOpTiling::createTiles(VPUIP::CopyOp origOp, mlir::P
     const auto maybeTileDim = VPUIP::getCopyDMATilingDim(origOp);
     VPUX_THROW_UNLESS(maybeTileDim.has_value(), "Unable to find a dim to tile over it");
     auto tileDim = maybeTileDim.value();
-    if (VPUIP::isSplitNeededForLargePlanesNum(origOp)) {
+    const bool splitPlanes = VPUIP::needsPlaneSplit(origOp.getInput(), origOp.getOutput(), _arch);
+    if (!splitPlanes && VPUIP::isSplitNeededForLargePlanesNum(origOp)) {
         tileDim = VPUIP::getCopyDMATilingDimForLargePlaneNum(origOp);
     }
 
@@ -166,7 +170,8 @@ SmallVector<mlir::Value> CopyOpTiling::createTiles(VPUIP::CopyOp origOp, mlir::P
     const auto dmaMaxLength = dmaEngineLimits.getMaxLength();
     const auto dmaMaxNumPlanes = dmaEngineLimits.getMaxNumPlanes() - 1;
 
-    const int64_t numPlanesPerTile = std::clamp(dmaMaxLength / singlePlaneSize.count(), int64_t(1), dmaMaxNumPlanes);
+    const int64_t numPlanesPerTile =
+            splitPlanes ? 1 : std::clamp(dmaMaxLength / singlePlaneSize.count(), int64_t(1), dmaMaxNumPlanes);
 
     SmallVector<mlir::Value> concatInputs;
     auto currentOffset = SmallVector<int64_t>(origInputShape.size(), 0);
