@@ -1221,3 +1221,158 @@ func.func @AdjustSizeAlignmentHigherBatches(%output: !Output_CMX) -> !Output_CMX
     //CHECK: [[DDR1_0:%.+]] = VPURT.DeclareBuffer <DDR> <0> {swizzlingKey = 5 : i64} -> memref<128x384x3x3xi8, {order = #NHWC, swizzlingScheme = #VPUIP.SwizzlingSchemeAttr<key = 5 : i64, sizeAlignment = 512 : i64>}, @DDR>
     //CHECK: [[DDR1_1:%.+]] = VPURT.DeclareBuffer <DDR> <442368> {swizzlingKey = 5 : i64} -> memref<128x384x3x3xi8, {order = #NHWC, swizzlingScheme = #VPUIP.SwizzlingSchemeAttr<key = 5 : i64, sizeAlignment = 512 : i64>}, @DDR>
 }
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+!Stepped = !VPUIP.DistributedBuffer<
+    1x3x8x4xf16, {order = #NCHW, strides = [192, 64, 8, 2]}, @CMX_NN, {
+    mode = "SEGMENTED",
+    num_tiles = [1, 1, 2, 1],
+    num_clusters = 2 : i64
+}>
+!Result = memref<1x3x8x4xf16, {order = #NCHW}, @DDR>
+
+// Splitting height changes the outer strides. Each read must still skip every other element.
+// CHECK-LABEL: @SteppedWidth
+func.func @SteppedWidth() -> !Result {
+    %src = VPURT.DeclareBuffer <CMX_NN> <0> -> !Stepped
+    %dst = VPURT.DeclareBuffer <DDR> <0> -> !Result
+    %bar = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+
+    VPURT.Task updates(%bar : !VPURT.Barrier) {
+        %dma = VPUIP.NNDMA <{port = 0 : i64}> inputs(%src : !Stepped) outputs(%dst : !Result) -> !Result
+    }
+
+    return %dst : !Result
+}
+
+// CHECK: [[SRC0:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<1x3x4x4xf16, {order = #NCHW, strides = [96, 32, 8, 2]}, [@CMX_NN, 0]>
+// CHECK: [[SRC1:%.+]] = VPURT.DeclareBuffer <CMX_NN> [1] <0> -> memref<1x3x4x4xf16, {order = #NCHW, strides = [96, 32, 8, 2]}, [@CMX_NN, 1]>
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[SRC0]] :
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[SRC1]] :
+
+// -----
+
+#NWHC = affine_map<(d0, d1, d2, d3) -> (d0, d3, d2, d1)>
+
+!Stepped = !VPUIP.DistributedBuffer<
+    1x4x7x3xf16, {order = #NWHC, strides = [168, 2, 8, 56]}, @CMX_NN, {
+    mode = "SEGMENTED",
+    num_tiles = [1, 1, 2, 1],
+    num_clusters = 2 : i64
+}>
+!Result = memref<1x4x7x3xf16, {order = #NWHC}, @DDR>
+
+// Splitting height changes the outer strides. Each read must still skip every other element.
+// CHECK-LABEL: @SteppedChannels
+func.func @SteppedChannels() -> !Result {
+    %src = VPURT.DeclareBuffer <CMX_NN> <0> -> !Stepped
+    %dst = VPURT.DeclareBuffer <DDR> <0> -> !Result
+    %bar = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+
+    VPURT.Task updates(%bar : !VPURT.Barrier) {
+        %dma = VPUIP.NNDMA <{port = 0 : i64}> inputs(%src : !Stepped) outputs(%dst : !Result) -> !Result
+    }
+
+    return %dst : !Result
+}
+
+// CHECK: [[SRC0:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<1x4x4x3xf16, {order = #NWHC, strides = [96, 2, 8, 32]}, [@CMX_NN, 0]>
+// CHECK: [[SRC1:%.+]] = VPURT.DeclareBuffer <CMX_NN> [1] <0> -> memref<1x4x3x3xf16, {order = #NWHC, strides = [72, 2, 8, 24]}, [@CMX_NN, 1]>
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[SRC0]] :
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[SRC1]] :
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+!Stepped = !VPUIP.DistributedBuffer<
+    1x3x8x3xf16, {order = #NCHW, strides = [120, 40, 5, 2]}, @CMX_NN, {
+    mode = "SEGMENTED",
+    num_tiles = [1, 1, 2, 1],
+    num_clusters = 2 : i64
+}>
+!Result = memref<1x3x8x3xf16, {order = #NCHW}, @DDR>
+
+// Splitting height changes the outer strides. Each read must still skip every other element.
+// CHECK-LABEL: @ShortLastStep
+func.func @ShortLastStep() -> !Result {
+    %src = VPURT.DeclareBuffer <CMX_NN> <0> -> !Stepped
+    %dst = VPURT.DeclareBuffer <DDR> <0> -> !Result
+    %bar = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+
+    VPURT.Task updates(%bar : !VPURT.Barrier) {
+        %dma = VPUIP.NNDMA <{port = 0 : i64}> inputs(%src : !Stepped) outputs(%dst : !Result) -> !Result
+    }
+
+    return %dst : !Result
+}
+
+// CHECK: [[SRC0:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<1x3x4x3xf16, {order = #NCHW, strides = [60, 20, 5, 2]}, [@CMX_NN, 0]>
+// CHECK: [[SRC1:%.+]] = VPURT.DeclareBuffer <CMX_NN> [1] <0> -> memref<1x3x4x3xf16, {order = #NCHW, strides = [60, 20, 5, 2]}, [@CMX_NN, 1]>
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[SRC0]] :
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[SRC1]] :
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+!Stepped = !VPUIP.DistributedBuffer<
+    1x2x13x4xf16, {order = #NCHW, strides = [312, 208, 8, 2]}, @CMX_NN, {
+    mode = "SEGMENTED",
+    num_tiles = [1, 1, 2, 1],
+    num_clusters = 2 : i64
+}>
+!Result = memref<1x2x13x4xf16, {order = #NCHW}, @DDR>
+
+// The channel stride spans two full heights because every other channel is read.
+// CHECK-LABEL: @SteppedChannelsAndWidth
+func.func @SteppedChannelsAndWidth() -> !Result {
+    %src = VPURT.DeclareBuffer <CMX_NN> <0> -> !Stepped
+    %dst = VPURT.DeclareBuffer <DDR> <0> -> !Result
+    %bar = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+
+    VPURT.Task updates(%bar : !VPURT.Barrier) {
+        %dma = VPUIP.NNDMA <{port = 0 : i64}> inputs(%src : !Stepped) outputs(%dst : !Result) -> !Result
+    }
+
+    return %dst : !Result
+}
+
+// CHECK: [[SRC0:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<1x2x7x4xf16, {order = #NCHW, strides = [168, 112, 8, 2]}, [@CMX_NN, 0]>
+// CHECK: [[SRC1:%.+]] = VPURT.DeclareBuffer <CMX_NN> [1] <0> -> memref<1x2x6x4xf16, {order = #NCHW, strides = [144, 96, 8, 2]}, [@CMX_NN, 1]>
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[SRC0]] :
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[SRC1]] :
+
+// -----
+
+#NCHW = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+!Stepped = !VPUIP.DistributedBuffer<
+    1x3x2x5xf16, {order = #NCHW, strides = [45, 15, 10, 1]}, @CMX_NN, {
+    mode = "SEGMENTED",
+    num_tiles = [1, 1, 1, 2],
+    num_clusters = 2 : i64
+}>
+!Result = memref<1x3x2x5xf16, {order = #NCHW}, @DDR>
+
+// Reading two of three rows makes the channel stride one and a half times the row stride.
+// CHECK-LABEL: @SteppedHeightSplitWidth
+func.func @SteppedHeightSplitWidth() -> !Result {
+    %src = VPURT.DeclareBuffer <CMX_NN> <0> -> !Stepped
+    %dst = VPURT.DeclareBuffer <DDR> <0> -> !Result
+    %bar = VPURT.DeclareVirtualBarrier -> !VPURT.Barrier
+
+    VPURT.Task updates(%bar : !VPURT.Barrier) {
+        %dma = VPUIP.NNDMA <{port = 0 : i64}> inputs(%src : !Stepped) outputs(%dst : !Result) -> !Result
+    }
+
+    return %dst : !Result
+}
+
+// CHECK: [[SRC0:%.+]] = VPURT.DeclareBuffer <CMX_NN> [0] <0> -> memref<1x3x2x3xf16, {order = #NCHW, strides = [27, 9, 6, 1]}, [@CMX_NN, 0]>
+// CHECK: [[SRC1:%.+]] = VPURT.DeclareBuffer <CMX_NN> [1] <0> -> memref<1x3x2x2xf16, {order = #NCHW, strides = [18, 6, 4, 1]}, [@CMX_NN, 1]>
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[SRC0]] :
+// CHECK: VPUIP.NNDMA {{.*}} inputs([[SRC1]] :
